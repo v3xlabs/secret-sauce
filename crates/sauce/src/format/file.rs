@@ -37,6 +37,8 @@ pub struct ParseError {
 
 /// The fields of a `.sauce.yaml` file, decoded and not checked by any key.
 pub struct File {
+    /// The format number: 2 for a file whose facts have an issuer, else 1.
+    pub format: u8,
     pub name: Name,
     pub commitment: [u8; 32],
     pub facts: Vec<u8>,
@@ -68,7 +70,11 @@ impl File {
             lines: text.lines().peekable(),
             number: 0,
         };
-        lines.line("sauce: 1")?;
+        let format = match lines.next("sauce: ")? {
+            "1" => 1,
+            "2" => 2,
+            _ => return Err(ParseError { line: lines.number }),
+        };
         let name = lines.next("name: ")?.parse().ok();
         let name = lines.check(name)?;
         let commitment = base64(lines.next("commitment: ")?).and_then(|key| key.try_into().ok());
@@ -116,6 +122,7 @@ impl File {
         }
         lines.check((!entries.is_empty()).then_some(()))?;
         let file = Self {
+            format,
             name,
             commitment,
             facts,
@@ -138,7 +145,7 @@ impl File {
 
 impl fmt::Display for File {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "sauce: 1")?;
+        writeln!(f, "sauce: {}", self.format)?;
         writeln!(f, "name: {}", self.name)?;
         writeln!(f, "commitment: {}", BASE64.encode(self.commitment))?;
         writeln!(f, "facts: {}", BASE64.encode(&self.facts))?;

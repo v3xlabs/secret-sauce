@@ -1,4 +1,4 @@
-# The `.sauce.yaml` file format, version 1
+# The `.sauce.yaml` file format, versions 1 and 2
 
 Secret files end in `.sauce.yaml`.
 This file says what they hold, how they are encrypted, and what they hide.
@@ -36,7 +36,10 @@ generator: 5d1c09e7...
 
 ## The fields
 
-- `sauce` is the format number, and a reader rejects any number other than `1`.
+- `sauce` is the format number.
+  A file whose facts have `issuer` is format 2, and every other file is format 1.
+  Format 2 adds the `issuer` and `input` facts and changes nothing else, so a reader that knows only format 1 refuses such a file at its first line.
+  A reader rejects any other number, and a file whose facts do not match its number.
 - `name` is the name of the secret, in lower case segments that a `/` separates, so it is always a safe relative path.
   It is not the name of the file on disk, and "Encryption" says how it is bound.
 - `commitment` binds the file to one file key, as "Encryption" says.
@@ -69,13 +72,22 @@ A file is at most 1 MiB, so `sauce` refuses to write a file with more readers th
 A reader refuses `facts` or `value` when its length is not a step plus the 16-byte tag, before it decodes the field, as "Padding" says.
 
 The facts are ASCII lines of the form `key: value`, in the order of the list below.
-A fact that is not set has no line, and `formerly` has one line for each former name.
+A fact that is not set has no line, and `input` and `formerly` have one line each for each input and each former name.
 
 - `version` counts the writes of a value.
 - `set` is the date of the last write of a value.
 - `issued` is the date a provider issued the secret, and it is optional.
 - `expires` is the date the secret stops working, and it is optional.
 - `generator` is the SHA-256 digest of the declared generator, and a secret you bring yourself has none.
+- `issuer` is the type of the plugin that the value was set for, a space, and the SHA-256 digest of the issuer declaration at that write, in hex.
+  The type is 1 to 32 characters of `a-z`, `0-9` and `-`, and starts with `a-z`.
+  The digest is over the declaration as JSON with no spaces and with the keys of each object in sorted order, so a change to any key of the declaration changes it.
+  When the provider names the token, such as by an ID, a space and that `ref` follow, as 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`.
+  A file has `generator` or `issuer` or neither, never both.
+- `input` is a key of the issuer declaration where the plugin reads the address or the source of the token from another secret, a space, the name of that secret, a space, and its version at the write of this value.
+  The key is 1 to 32 characters of `a-z`, `0-9`, `-` and `_`, and starts with `a-z`.
+  It follows `issuer`, the keys come in sorted order, and each key comes once.
+  A key where the plugin reads a credential has no line, because a new credential leaves the tokens that the old one made as they are.
 - `formerly` is a former name of the secret, after a rename.
 - `revoke: true` says that a former reader still knows the value.
 
@@ -90,8 +102,10 @@ The bound is `maxLength` when you declared it, else the longest value that the `
 A declared `maxLength` is never shorter than the longest value of its generator.
 `sauce` takes the smallest step that holds the bound, and it refuses a secret that is longer than its bound.
 
-The step of `facts` is the smallest step that holds the former names and every other fact at its longest.
-So the step stays the same when an optional fact comes or goes, and it is 256 bytes unless the former names are many or long.
+The step of `facts` is the smallest step that holds the former names, the inputs and every other fact at its longest.
+A file of format 1 counts `generator`, and a file of format 2 counts `issuer` at a type of 32 characters and a `ref` of 64, because the format number shows which of the two a file can hold.
+So the step stays the same when an optional fact comes or goes.
+It is 256 bytes for a file of format 1 and 1 KiB for a file of format 2, unless the former names or the inputs are many or long.
 
 From the size of `value`, a reader of the repository learns its step, and so only the range of the bound you declared.
 An API key, a password, a phone number, a port and a boolean all take the 256-byte step, and their `value` fields have the same length.
@@ -109,6 +123,7 @@ A `.sauce.yaml` file follows age where it can.
   The message is one public-key encrypted session key packet and then one integrity protected encrypted data packet, and a reader refuses any other packets before it runs gpg.
   The encrypted data holds the 16 bytes of the file key with no literal data packet around them, and a reader takes them with `gpg --unwrap` and refuses any other length, so gpg reads no packet inside the message.
 - HKDF-SHA-256 derives three separate 32-byte outputs from the file key, the key of `value`, the key of `facts` and `commitment`, with the labels `secret-sauce/1/value`, `secret-sauce/1/facts` and `secret-sauce/1/commitment`.
+  Format 2 keeps these labels, because the format number is in the associated data.
 - `value` and `facts` are each one ChaCha20-Poly1305 message with a nonce of 12 zero bytes.
 
 The zero nonce is safe because a key encrypts one message only.
@@ -147,6 +162,7 @@ These parts are different from age.
 
 Anybody with the repository and no key sees these.
 
+- The format number, and so whether the last write of a secret recorded an issuer, but not its type.
 - `name`, and so which secrets exist.
 - The `for` and the public key of each reader, and so which hosts read which secret.
 - The number and the types of the stanzas.
@@ -154,7 +170,7 @@ Anybody with the repository and no key sees these.
 - The steps of `value` and of `facts`.
 - `commitment`, which changes with each write and shows nothing about the secret.
 
-They do not see the value or any fact.
+They do not see the value or the content of any fact.
 Every reader of a secret, host or admin, can read all of its facts.
 
 Git keeps every earlier file, with the date of each commit.

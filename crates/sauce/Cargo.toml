@@ -28,5 +28,6 @@ sha2 = { workspace = true }
 ssh-key = { workspace = true, features = ["alloc", "ed25519"] }
 subtle = { workspace = true }
 thiserror = { workspace = true }
+ureq = { workspace = true, features = ["rustls"] }
 x509-cert = { workspace = true }
 zeroize = { workspace = true, features = ["alloc"] }

@@ -1,7 +1,7 @@
 //! `sauce import`: secrets from a sops file, through the `sops` program on PATH.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt,
     fs::{self, File},
     io::{self, Read as _, Write as _},
@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::{
     certificate::{self, Certificate},
     gpg,
+    issuer::input,
     make::Recipe,
     manifest::{Machines, RuleError, Secret},
     publish, spinner,
@@ -186,7 +187,7 @@ pub fn import(
                 Some((name, _)) if !names.insert(name) => {
                     Step::Refuse(format!("{key:?}: an earlier sops key also maps to {name}"))
                 }
-                Some((name, secret)) => step(key, name, secret, root, &mut values, dry_run),
+                Some((name, _)) => step(key, name, &secrets, root, &mut values, dry_run),
             }
         } else {
             Step::Refuse(format!("{key:?}: the mapping names this sops key twice"))
@@ -334,11 +335,12 @@ fn stage(steps: &[Step<'_>]) -> Result<Vec<PathBuf>, ImportError> {
 fn step<'a>(
     key: &'a str,
     name: &'a Name,
-    secret: &Secret<'_>,
+    secrets: &BTreeMap<Name, Secret<'_>>,
     root: &Path,
     values: &mut [(String, serde_json::Value)],
     dry_run: bool,
 ) -> Step<'a> {
+    let secret = &secrets[name];
     let mut found = values.iter_mut().filter(|(other, _)| other == key);
     let value = match (found.next(), found.next()) {
         (None, _) => return Step::Refuse(format!("{key:?}: the sops file has no such key")),
@@ -393,6 +395,14 @@ fn step<'a>(
             return Step::Refuse(format!("{key:?}: cannot read {}: {error}", path.display()));
         }
     }
+    if secret.definition.issuer.is_some() {
+        return Step::Refuse(format!(
+            "{key:?}: {name} has an issuer; run `sauce set {name}` to enter its token"
+        ));
+    }
+    if let Err(problem) = input::inspect(secrets, name, &value) {
+        return Step::Refuse(format!("{key:?}: the value of {name} {problem}"));
+    }
     if dry_run {
         return match format::validate_readers(&secret.readers) {
             Ok(()) => Step::Preview { key, name },
@@ -405,6 +415,7 @@ fn step<'a>(
         issued: None,
         expires: certificate::expires(value.expose(), bound).and_then(Certificate::date),
         generator: None,
+        issuer: None,
         formerly: Vec::new(),
         revoke: false,
     };

@@ -1,6 +1,6 @@
 use std::{
-    fs,
-    io::{self, IsTerminal as _, Write as _},
+    fmt, fs,
+    io::{self, BufRead as _, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -11,7 +11,7 @@ use crate::{
     files::{declared_files, sauce_files},
     manifest::{FolderError, Machines, RuleError, checked_path},
     publish::{self, PublishError},
-    rotate::{confirm, matches},
+    rotate::matches,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -198,4 +198,21 @@ fn already_removed(removed: &[String]) -> String {
     } else {
         format!("it had removed {}", removed.join(", "))
     }
+}
+
+fn confirm(
+    intro: &str,
+    items: impl IntoIterator<Item = impl fmt::Display>,
+    question: &str,
+) -> io::Result<bool> {
+    let mut stderr = io::stderr().lock();
+    writeln!(stderr, "{intro}")?;
+    for item in items {
+        writeln!(stderr, "  {item}")?;
+    }
+    write!(stderr, "{question} [y/N] ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(answer.trim() == "y")
 }

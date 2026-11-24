@@ -55,6 +55,7 @@ fn seal(dir: &Path, machine: &str, name: &str, value: &str) -> PathBuf {
         issued: None,
         expires: None,
         generator: None,
+        issuer: None,
         formerly: Vec::new(),
         revoke: false,
     };

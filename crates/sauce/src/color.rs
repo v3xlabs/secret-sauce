@@ -56,6 +56,19 @@ pub enum Color {
     BrightMagenta,
     Indexed(u8),
     Rgb([u8; 3]),
+    Bold,
+    Dim,
+    /// Blue and underlined, for a link.
+    Link,
+}
+
+/// The fixed color of a provider, which its host has on every line, in 24-bit color and as an index of a 256-color terminal.
+///
+/// A terminal with the 16 basic colors shows the host in bold with no color, because those colors are states and folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Brand {
+    pub rgb: [u8; 3],
+    pub index: u8,
 }
 
 /// The colors that a terminal shows, or none when the output is not a terminal, which is also the default.
@@ -65,6 +78,8 @@ pub struct Palette(Option<Depth>);
 /// The color of each folder in one listing.
 pub struct Folders {
     colors: BTreeMap<String, Color>,
+    /// Whether the stream shows colors, so that a name with no folder is bold too.
+    active: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +123,28 @@ impl Palette {
         }
     }
 
+    /// `text` in the color of a provider, or in bold when the terminal has only the basic colors or the provider has no color.
+    pub fn brand(self, brand: Option<Brand>, text: impl fmt::Display) -> impl fmt::Display {
+        let color = self.0.map(|depth| match (depth, brand) {
+            (Depth::TrueColor, Some(brand)) => Color::Rgb(brand.rgb),
+            (Depth::Indexed, Some(brand)) => Color::Indexed(brand.index),
+            _ => Color::Bold,
+        });
+        Painted { color, text }
+    }
+
+    /// `url` in blue and underlined, and also a hyperlink of OSC 8, which a terminal without them ignores.
+    pub fn link(self, url: &str) -> impl fmt::Display {
+        fmt::from_fn(move |f| match self.0 {
+            Some(_) => write!(
+                f,
+                "\x1b]8;;{url}\x1b\\{}\x1b]8;;\x1b\\",
+                self.paint(Color::Link, url)
+            ),
+            None => f.write_str(url),
+        })
+    }
+
     /// Gives each folder of `names` its own color, so that the same names in the same order get the same colors on every run.
     ///
     /// `names` are the rows in the order that they show.
@@ -117,6 +154,7 @@ impl Palette {
         let Some(depth) = self.0 else {
             return Folders {
                 colors: BTreeMap::new(),
+                active: false,
             };
         };
         let rows: Vec<&str> = names.into_iter().map(|name| split(name).0).collect();
@@ -156,7 +194,10 @@ impl Palette {
             .into_iter()
             .map(|(folder, slot)| (folder.to_owned(), slots[slot]))
             .collect();
-        Folders { colors }
+        Folders {
+            colors,
+            active: true,
+        }
     }
 }
 
@@ -173,6 +214,19 @@ impl Folders {
                     text: folder
                 }
             )
+        })
+    }
+
+    /// `name` in bold, with its folder in its color.
+    pub fn strong(&self, name: &str) -> impl fmt::Display {
+        let (folder, file) = split(name);
+        let color = self.colors.get(folder).copied();
+        let active = self.active;
+        fmt::from_fn(move |f| match (active, color) {
+            (false, _) => f.write_str(name),
+            // 39 takes the color off and keeps the bold.
+            (true, Some(color)) => write!(f, "\x1b[1;{color}m{folder}\x1b[39m{file}\x1b[0m"),
+            (true, None) => write!(f, "\x1b[1m{name}\x1b[0m"),
         })
     }
 }
@@ -245,6 +299,9 @@ impl fmt::Display for Color {
             Self::BrightMagenta => f.write_str("95"),
             Self::Indexed(index) => write!(f, "38;5;{index}"),
             Self::Rgb([red, green, blue]) => write!(f, "38;2;{red};{green};{blue}"),
+            Self::Bold => f.write_str("1"),
+            Self::Dim => f.write_str("2"),
+            Self::Link => f.write_str("4;34"),
         }
     }
 }

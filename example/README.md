@@ -75,16 +75,16 @@ sauce generate
 ```
 
 ```
-created backup/ssh-key & backup/ssh-key.pub
-created hedgedoc/db-password
-created hedgedoc/session-secret
-created kanidm/idm-admin-password
-created restic/password
-created sso/hedgedoc
-created sso/miniflux
-Set these secrets manually:
-  sauce set ddclient/api-token
-Generated: 7 created, 0 re-encrypted, 1 needs a value.
+✓ Created backup/ssh-key, backup/ssh-key.pub
+✓ Created hedgedoc/db-password
+✓ Created hedgedoc/session-secret
+✓ Created kanidm/idm-admin-password
+✓ Created restic/password
+✓ Created sso/hedgedoc
+✓ Created sso/miniflux
+✓ 7 created
+! 1 secret has no value. Set it with:
+    sauce set ddclient/api-token
 ```
 
 Each secret is encrypted for the admin keys and for the machines that read it, so this needs no private key.
@@ -102,8 +102,9 @@ sauce set ddclient/api-token --expires 2027-05-15
 ```
 
 ```
-Value of ddclient/api-token:
-set ddclient/api-token, version 1
+  API token for the DNS zone example.com, made in the dashboard of the DNS provider.
+? ddclient/api-token:
+✓ Saved ddclient/api-token (v1, expires 2027-05-15)
 ```
 
 `sauce set` also reads the value from a pipe, as it is, with no newline removed.
@@ -148,7 +149,7 @@ note: API token for the DNS zone example.com, made in the dashboard of the DNS p
 machines: notes
 readers: admin, notes
 version: 1
-set: 2026-11-18
+set: 2026-11-24
 expires: 2027-05-15
 made by: sauce set
 
@@ -160,7 +161,7 @@ To edit it: sauce edit ddclient/api-token
 
 With the key of an admin, `sauce list` opens the facts and shows how long ago each value was set and how long until it expires.
 If the recorded set date is ahead of today's UTC date, `SET` shows that date instead of an age.
-It marks `⚠` for a secret that needs attention in `sauce status`.
+It marks `!` for a secret that needs attention in `sauce status`.
 
 ```sh
 sauce list
@@ -169,7 +170,7 @@ sauce list
 ```
 NAME                       MACHINES        MADE BY               SET    EXPIRES  STATE
 backup/ssh-key             backup,offsite  ssh-ed25519           today           ✓
-ddclient/api-token         notes           set                   today  in 178d  ✓
+ddclient/api-token         notes           set                   today  in 172d  ✓
 hedgedoc/db-password       notes           alphanum, 40<48       today           ✓
 hedgedoc/session-secret    notes           base64url, 32 B       today           ✓
 kanidm/idm-admin-password  notes           alphanum, 40<48       today           ✓
@@ -185,7 +186,7 @@ sauce status
 ```
 
 ```
-Nothing needs attention.
+✓ Nothing needs attention.
 ```
 
 It lists a secret with no file, a file that no machine declares, and a file whose readers differ from the declaration.
@@ -236,12 +237,11 @@ sauce rotate 'sso/*'
 ```
 
 ```
-These secrets get a new value:
   sso/hedgedoc
   sso/miniflux
-Rotate them? [y/N] y
-rotated sso/hedgedoc, version 2
-rotated sso/miniflux, version 2
+? Rotate these 2 secrets? [y/N] y
+✓ Rotated sso/miniflux (v2)
+✓ Rotated sso/hedgedoc (v2)
 ```
 
 In a pattern, `*` stands for any text, `/` included, and an exact name rotates with no question.

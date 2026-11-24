@@ -171,12 +171,25 @@ fn write_facts(
             writeln!(out, "{label}: {date}")?;
         }
     }
-    let made_by = match facts.generator {
-        None => String::from("sauce set"),
-        Some(digest) if Some(digest) == secret.definition.digest() => {
+    let made_by = match (&facts.issuer, facts.generator) {
+        (Some(issuer), _) => {
+            let declared = secret
+                .definition
+                .issuer
+                .as_ref()
+                .is_some_and(|declaration| declaration.digest() == issuer.declaration());
+            let differs = if declared {
+                ""
+            } else {
+                " (the declaration changed since)"
+            };
+            format!("sauce set, for the {} issuer{differs}", issuer.r#type())
+        }
+        (None, None) => String::from("sauce set"),
+        (None, Some(digest)) if Some(digest) == secret.definition.digest() => {
             secret.definition.declaration().unwrap_or_default()
         }
-        Some(_) => String::from("a generator that differs from the declaration now"),
+        (None, Some(_)) => String::from("a generator that differs from the declaration now"),
     };
     writeln!(out, "made by: {made_by}")?;
     for former in &facts.formerly {
@@ -189,6 +202,8 @@ fn write_facts(
     let generator = secret.definition.generator.as_ref();
     if generator.is_some_and(|generator| generator.keypair.is_some()) {
         writeln!(out, "To replace it: sauce rotate {name}")?;
+    } else if secret.definition.issuer.is_some() {
+        writeln!(out, "To replace it: sauce set {name}")?;
     } else {
         writeln!(out, "To edit it: sauce edit {name}")?;
     }

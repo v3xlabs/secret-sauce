@@ -4,7 +4,8 @@ use age::{secrecy::ExposeSecret as _, x25519::Identity};
 use age_core::format::FileKey;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as BASE64};
 use sauce::format::{
-    Facts, Key, Name, Opener, ReadError, Reader, Value, WriteError, look, read, write,
+    Facts, InputVersion, Issuer, Key, Name, Opener, ReadError, Reader, Value, WriteError, look,
+    read, write,
 };
 
 const NAME: &str = "kanidm/oauth2/freshrss";
@@ -22,6 +23,7 @@ fn facts(expires: Option<&str>) -> Facts {
         issued: None,
         expires: expires.map(|date| date.parse().expect("a valid date")),
         generator: Some([7; 32]),
+        issuer: None,
         formerly: vec![name("freshrss/oauth2")],
         revoke: false,
     }
@@ -143,6 +145,54 @@ fn an_expiry_date_does_not_change_the_length_of_facts() {
         line(&with, "facts: ").len(),
         line(&without, "facts: ").len()
     );
+}
+
+#[test]
+fn a_file_with_an_issuer_is_format_2_and_opens_under_no_other_number() {
+    let admin = Identity::generate();
+    let readers = [reader("admin", &admin)];
+    let issued = Facts {
+        generator: None,
+        issuer: Some(
+            Issuer::new("home-assistant-token", [9; 32])
+                .unwrap()
+                .with_inputs(vec![InputVersion::new("url", name("home/url"), 3).unwrap()]),
+        ),
+        ..facts(None)
+    };
+    let referenced = Facts {
+        issuer: Some(
+            Issuer::new("cloudflare-token", [9; 32])
+                .unwrap()
+                .with_reference("0123456789abcdef0123456789abcdef")
+                .unwrap(),
+        ),
+        ..issued.clone()
+    };
+    let text = write_for(b"github_pat_x", 252, &issued, &readers);
+    let plain = write_for(b"github_pat_x", 252, &facts(None), &readers);
+    let with_reference = write_for(b"github_pat_x", 252, &referenced, &readers);
+    assert_eq!(line(&text, "sauce: "), "sauce: 2");
+    assert_eq!(line(&plain, "sauce: "), "sauce: 1");
+    assert_eq!(
+        line(&text, "facts: ").len(),
+        line(&with_reference, "facts: ").len()
+    );
+    let (_, opened) = read(&with_reference, &name(NAME), Opener::Age(&admin)).unwrap();
+    assert_eq!(opened, referenced);
+
+    let (_, opened) = read(&text, &name(NAME), Opener::Age(&admin)).unwrap();
+    assert_eq!(opened, issued);
+    let downgraded = text.replacen("sauce: 2\n", "sauce: 1\n", 1);
+    assert!(matches!(
+        read(&downgraded, &name(NAME), Opener::Age(&admin)),
+        Err(ReadError::Decrypt)
+    ));
+    let upgraded = plain.replacen("sauce: 1\n", "sauce: 2\n", 1);
+    assert!(matches!(
+        read(&upgraded, &name(NAME), Opener::Age(&admin)),
+        Err(ReadError::Decrypt)
+    ));
 }
 
 #[test]

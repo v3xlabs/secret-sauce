@@ -66,7 +66,8 @@ def parse_file(text):
             raise ValueError("invalid file field")
         return line[len(prefix):]
 
-    if field("sauce: ") != "1":
+    format_number = field("sauce: ")
+    if format_number not in ("1", "2"):
         raise ValueError("unsupported format")
     name = field("name: ")
     if not re.fullmatch(NAME, name):
@@ -124,7 +125,7 @@ def parse_file(text):
         entries.append((host, public, stanzas))
     if not entries:
         raise ValueError("missing readers")
-    return name, commitment, facts, value, entries
+    return format_number, name, commitment, facts, value, entries
 
 
 def derive(key, salt, label):
@@ -162,7 +163,7 @@ def unpad(data):
     return data[4:4 + size]
 
 
-def check_facts(data):
+def check_facts(data, format_number):
     text = data.decode("ascii")
     lines = text.splitlines(keepends=True)
     if len(lines) < 2 or any(not line.endswith("\n") for line in lines):
@@ -170,12 +171,13 @@ def check_facts(data):
     version = lines.pop(0).removeprefix("version: ").removesuffix("\n")
     if not re.fullmatch(r"0|[1-9][0-9]*", version) or int(version) > 4294967295:
         raise ValueError("invalid version")
-    order = {"set": 0, "issued": 1, "expires": 2, "generator": 3, "formerly": 4, "revoke": 5}
+    order = {"set": 0, "issued": 1, "expires": 2, "generator": 3, "issuer": 4, "input": 5, "formerly": 6, "revoke": 7}
     previous = -1
+    input_keys = []
     for line in lines:
         key, value = line[:-1].split(": ", 1)
         index = order[key]
-        if index < previous or (index == previous and key != "formerly") or (previous == -1 and key != "set"):
+        if index < previous or (index == previous and key not in ("input", "formerly")) or (previous == -1 and key != "set"):
             raise ValueError("invalid facts order")
         if key in ("set", "issued", "expires"):
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
@@ -186,11 +188,25 @@ def check_facts(data):
                 datetime.date.fromisoformat(value)
         elif key == "generator" and not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("invalid generator")
+        elif key == "issuer" and not re.fullmatch(r"[a-z][a-z0-9-]{0,31} [0-9a-f]{64}( [A-Za-z0-9._-]{1,64})?", value):
+            raise ValueError("invalid issuer")
+        elif key == "input":
+            if previous not in (order["issuer"], order["input"]):
+                raise ValueError("input without issuer")
+            match = re.fullmatch(rf"([a-z][a-z0-9_-]{{0,31}}) ({NAME}) (0|[1-9][0-9]*)", value)
+            if not match or int(match[3]) > 4294967295 or (input_keys and match[1] <= input_keys[-1]):
+                raise ValueError("invalid input")
+            input_keys.append(match[1])
         elif key == "formerly" and not re.fullmatch(NAME, value):
             raise ValueError("invalid former name")
         elif key == "revoke" and value != "true":
             raise ValueError("invalid revoke")
         previous = index
+    keys = [line.split(": ", 1)[0] for line in lines]
+    if "generator" in keys and "issuer" in keys:
+        raise ValueError("both generator and issuer")
+    if ("issuer" in keys) != (format_number == "2"):
+        raise ValueError("issuer does not match the format number")
     return data
 
 
@@ -205,17 +221,17 @@ def main():
         data = file.read(LARGEST_FILE + 1)
     if len(data) > LARGEST_FILE:
         raise ValueError("file larger than 1 MiB")
-    name, commitment, facts, value, entries = parse_file(data.decode("ascii"))
+    format_number, name, commitment, facts, value, entries = parse_file(data.decode("ascii"))
     if args.name is not None and args.name != name:
         raise ValueError("name does not match")
     key = unwrap(identity(args.key), entries, commitment)
-    fields = [b"1", name.encode(), commitment]
+    fields = [format_number.encode(), name.encode(), commitment]
     for host, public, _ in entries:
         fields.extend((host.encode(), public.encode()))
     aad = b"".join(len(field).to_bytes(8, "big") + field for field in fields)
     facts = unpad(ChaCha20Poly1305(derive(key, None, b"secret-sauce/1/facts")).decrypt(NONCE, facts, aad))
     value = unpad(ChaCha20Poly1305(derive(key, None, b"secret-sauce/1/value")).decrypt(NONCE, value, aad))
-    facts = check_facts(facts)
+    facts = check_facts(facts, format_number)
     output = b"name: " + name.encode() + b"\n" + facts
     output += b"value: " + value + b"\n" if args.print_value else f"length: {len(value)}\n".encode()
     sys.stdout.buffer.write(output)

@@ -15,7 +15,7 @@ use super::{Name, Reader};
 const STEPS: [usize; 7] = [256, 1024, 4096, 8192, 16384, 32768, 65536];
 
 /// The bytes of the length that starts the padded bytes.
-const LENGTH_BYTES: usize = 4;
+pub const LENGTH_BYTES: usize = 4;
 
 /// The bytes of the ChaCha20-Poly1305 tag at the end of each sealed field.
 pub const TAG_BYTES: usize = 16;
@@ -87,6 +87,7 @@ pub fn is_sealed_length(length: usize) -> bool {
 /// An age recipient never has the spelling of a GPG fingerprint, so the field needs no mark of its type.
 /// Each field has its length before it, as 8 bytes, most significant byte first.
 pub fn associated_data<'a>(
+    format: u8,
     name: &Name,
     commitment: &[u8; 32],
     readers: impl IntoIterator<Item = &'a Reader>,
@@ -97,7 +98,7 @@ pub fn associated_data<'a>(
         data.extend_from_slice(&length.to_be_bytes());
         data.extend_from_slice(bytes);
     };
-    field(b"1");
+    field(format.to_string().as_bytes());
     field(name.as_str().as_bytes());
     field(commitment);
     for reader in readers {

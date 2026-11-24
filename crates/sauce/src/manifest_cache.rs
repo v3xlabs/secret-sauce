@@ -20,7 +20,7 @@ use crate::{
 };
 
 // Bump when the stored declarations or evaluator arguments change.
-const CACHE_SCHEMA: u32 = 3;
+const CACHE_SCHEMA: u32 = 4;
 
 #[derive(Deserialize, Serialize)]
 struct Cached {

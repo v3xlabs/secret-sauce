@@ -1,6 +1,7 @@
 //! `sauce edit`: the values of the matching secrets in one YAML buffer, in one run of `$EDITOR`.
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
     fmt::Write as _,
@@ -22,6 +23,7 @@ use crate::{
     certificate::{self, Certificate},
     gpg,
     identity::{Admin, IdentityError, OpenError},
+    issuer::input,
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
     publish::{self, PublishError, Update},
@@ -60,6 +62,8 @@ pub enum EditError {
     Everything,
     #[error("{0} is a key pair, and `sauce rotate {0}` makes a new one with its public key")]
     KeyPair(Name),
+    #[error("{0} has an issuer; run `sauce set {0}` to enter a new token")]
+    Issuer(Name),
     #[error("secret {name}: {source}")]
     Recipe {
         name: Name,
@@ -203,6 +207,8 @@ impl Opened<'_> {
                 set: Date::today(),
                 expires: certificate.map_or(stored.facts.expires, Certificate::date),
                 generator: None,
+                // `plan` leaves out a secret with an issuer, so the old record no longer matches any declaration.
+                issuer: None,
                 revoke: false,
                 ..stored.facts.clone()
             },
@@ -212,6 +218,7 @@ impl Opened<'_> {
                 issued: None,
                 expires: certificate.and_then(Certificate::date),
                 generator: None,
+                issuer: None,
                 formerly: Vec::new(),
                 revoke: false,
             },
@@ -338,7 +345,7 @@ pub fn edit(
 
     // The editor is needed only once a value opens, so a pattern that leaves out every match says why with no editor set.
     let session = environment()?;
-    let changed = edit_buffer(&session, shown, &opened, &names)?;
+    let changed = edit_buffer(&session, shown, &opened, &names, &secrets)?;
     if changed.is_empty() {
         println!("No value changed.");
         return Ok(());
@@ -371,19 +378,28 @@ fn plan<'a>(
     if exact && matches!(recipe, Some(Recipe::Ed25519)) {
         return Err(EditError::KeyPair(name.clone()));
     }
+    let issuer = secret.definition.issuer.is_some();
+    if exact && issuer {
+        return Err(EditError::Issuer(name.clone()));
+    }
     let bound = secret.definition.bound(recipe.as_ref());
     let path = secret.path(name, root)?;
     let text = match format::load(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return match (recipe, exact) {
-                (None, _) => Ok(Plan::Open(Planned {
+                (None, _) if !issuer => Ok(Plan::Open(Planned {
                     name,
                     secret,
                     bound,
                     path,
                     text: None,
                 })),
+                (None, _) => Ok(Plan::LeaveOut(buffer::left_out(
+                    name,
+                    "no file yet",
+                    &format!("sauce set {name}"),
+                ))),
                 (Some(_), true) => Err(EditError::Missing(name.clone())),
                 (Some(_), false) => Ok(Plan::LeaveOut(buffer::left_out(
                     name,
@@ -409,6 +425,13 @@ fn plan<'a>(
             name,
             "key pair",
             &format!("sauce rotate {name}"),
+        )));
+    }
+    if issuer {
+        return Ok(Plan::LeaveOut(buffer::left_out(
+            name,
+            "issuer",
+            &format!("sauce set {name}"),
         )));
     }
     Ok(Plan::Open(Planned {
@@ -535,6 +558,7 @@ fn edit_buffer<'a>(
     mut shown: Zeroizing<String>,
     opened: &'a [Opened<'a>],
     names: &[&Name],
+    secrets: &BTreeMap<Name, Secret<'_>>,
 ) -> Result<Vec<(&'a Opened<'a>, Zeroizing<String>)>, EditError> {
     let mut body_before: Option<Zeroizing<String>> = None;
     let mut errors_before = 0;
@@ -548,7 +572,7 @@ fn edit_buffer<'a>(
             }
             Some(_) => below_problems(text, errors_before),
         };
-        let mut problems = match check(body, opened, names) {
+        let mut problems = match check(body, opened, names, secrets) {
             Ok(changed) => return Ok(changed),
             Err(problems) => problems,
         };
@@ -601,6 +625,7 @@ fn check<'a>(
     text: &str,
     opened: &'a [Opened<'a>],
     names: &[&Name],
+    secrets: &BTreeMap<Name, Secret<'_>>,
 ) -> Result<Vec<(&'a Opened<'a>, Zeroizing<String>)>, Vec<Problem>> {
     let (found, mut problems) = buffer::parse(text, names);
     let mut changed = Vec::new();
@@ -635,6 +660,12 @@ fn check<'a>(
                 line,
                 format!("{name} must start with {prefix}"),
             ));
+            continue;
+        }
+        if let Err(problem) =
+            input::inspect(secrets, &name, &Value::from(value.as_bytes().to_vec()))
+        {
+            problems.push(Problem::at(line, format!("{name} {problem}")));
             continue;
         }
         changed.push((opened, value));

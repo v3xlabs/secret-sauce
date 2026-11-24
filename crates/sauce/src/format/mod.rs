@@ -6,7 +6,10 @@ mod name;
 mod seal;
 mod value;
 
-pub use facts::{Date, DateError, Facts};
+pub use facts::{
+    Date, DateError, Facts, InputKeyError, InputVersion, Issuer, IssuerReferenceError,
+    IssuerTypeError,
+};
 pub use file::{Key, ParseError, Reader, is_valid};
 pub use name::{Name, NameError};
 pub use value::Value;
@@ -50,6 +53,8 @@ pub enum WriteError {
     TooLong(usize),
     #[error("the facts do not fit in the largest step")]
     Facts,
+    #[error("the facts have both a generator and an issuer, and a file has one of them or neither")]
+    Origin,
     #[error("a file needs at least one reader")]
     NoReaders,
     #[error(
@@ -90,12 +95,15 @@ pub enum ReadError {
     Decrypt,
     #[error("`facts` or `value` has padding that is not valid")]
     Padding,
-    #[error("the decrypted facts are not in the format")]
+    #[error(
+        "the decrypted facts are not in the format, or have an issuer in a file of format 1, or none in a file of format 2"
+    )]
     Facts,
 }
 
 /// Writes the text of a file for these readers, with public keys only.
 ///
+/// The file is format 2 when the facts have an issuer, else format 1.
 /// `bound` is the longest value in bytes that the declaration of the secret allows, and it chooses the step of `value`.
 /// `pgp` wraps the file key for the fingerprint of each GPG reader, and only for those.
 pub fn write(
@@ -110,12 +118,16 @@ pub fn write(
     if value.expose().len() > bound {
         return Err(WriteError::TooLong(bound));
     }
+    if facts.generator.is_some() && facts.issuer.is_some() {
+        return Err(WriteError::Origin);
+    }
     let facts_step = seal::step(facts::longest(facts)).ok_or(WriteError::Facts)?;
     let recipients = checked_recipients(readers)?.collect::<Result<Vec<_>, _>>()?;
 
     let file_key = FileKey::init_with_mut(|key| OsRng.fill_bytes(key));
     let keys = Keys::new(&file_key);
-    let associated_data = seal::associated_data(name, &keys.commitment, readers);
+    let format = if facts.issuer.is_some() { 2 } else { 1 };
+    let associated_data = seal::associated_data(format, name, &keys.commitment, readers);
     let mut entries = Vec::with_capacity(readers.len());
     for (reader, recipient) in readers.iter().zip(&recipients) {
         let wrap = if let Some(recipient) = recipient {
@@ -139,6 +151,7 @@ pub fn write(
     let facts = seal::pad(facts::print(facts).as_bytes(), facts_step);
     let value = seal::pad(value.expose(), value_step);
     let file = File {
+        format,
         name: name.clone(),
         commitment: keys.commitment,
         facts: seal::seal(&keys.facts, &associated_data, &facts),
@@ -208,7 +221,7 @@ pub fn read(text: &str, name: &Name, opener: Opener<'_>) -> Result<(Value, Facts
     let value = seal::open(&keys.value, &associated_data, &file.value).ok_or(ReadError::Decrypt)?;
     let facts = seal::unpad(&facts).ok_or(ReadError::Padding)?;
     let value = seal::unpad(&value).ok_or(ReadError::Padding)?;
-    let facts = parse_facts(facts)?;
+    let facts = parse_facts(&file, facts)?;
     Ok((Value::from(value.to_vec()), facts))
 }
 
@@ -251,13 +264,14 @@ fn unlock(text: &str, name: &Name, opener: Opener<'_>) -> Result<(File, Keys), R
 
 fn associated_data(file: &File) -> Vec<u8> {
     let readers = file.entries.iter().map(|entry| &entry.reader);
-    seal::associated_data(&file.name, &file.commitment, readers)
+    seal::associated_data(file.format, &file.name, &file.commitment, readers)
 }
 
-fn parse_facts(unpadded: &[u8]) -> Result<Facts, ReadError> {
+fn parse_facts(file: &File, unpadded: &[u8]) -> Result<Facts, ReadError> {
     std::str::from_utf8(unpadded)
         .ok()
         .and_then(facts::parse)
+        .filter(|facts| facts.issuer.is_some() == (file.format == 2))
         .ok_or(ReadError::Facts)
 }
 
@@ -270,6 +284,15 @@ pub fn look(text: &str) -> Result<(Name, Vec<Reader>), ParseError> {
         file.name,
         file.entries.into_iter().map(|entry| entry.reader).collect(),
     ))
+}
+
+/// The longest value that the step of the `value` of a file holds, which as a bound keeps that step, read with no key.
+pub fn value_bound(text: &str) -> Result<usize, ParseError> {
+    let file = File::parse(text)?;
+    Ok(file
+        .value
+        .len()
+        .saturating_sub(seal::TAG_BYTES + seal::LENGTH_BYTES))
 }
 
 /// Whether the `value` of a file has the step that `bound` chooses, read with no key.

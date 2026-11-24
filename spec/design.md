@@ -94,6 +94,8 @@ You paste it in with `sauce set`.
 sauce.secrets."github/pat" = { };
 ```
 
+When a provider issues the value, `issuer` says which provider and what the token needs, as "Issuers" says.
+
 For a larger value, declare its maximum length in bytes.
 The bound selects the padding step, and `sauce` refuses a longer value.
 
@@ -297,9 +299,10 @@ The agent adds the declaration on a branch.
 You check the branch out and run `sauce generate`.
 The agent never sees a secret and never runs `sauce`.
 
-`sauce rotate 'kanidm/*'` makes new values for every matching secret that has a `generator`.
+`sauce rotate 'kanidm/*'` makes new values for every matching secret that has a `generator`, and for every matching secret whose issuer has a provider that makes tokens.
 It skips secrets with `once` and secrets you brought yourself.
-It shows what it is about to do and asks first.
+A pattern lists the secrets and asks once with `[y/N]`; with no terminal it refuses unless `--yes` is given.
+An exact name is the intent, so `sauce rotate <name>` asks nothing.
 
 `sauce set <name>` takes a value from a hidden prompt.
 `sauce edit 'asterisk/*'` opens the matching secrets in one `$EDITOR` buffer, as "Editing in one buffer" says.
@@ -326,6 +329,348 @@ When one fails, the secrets that `sauce` listed as imported keep their file, and
 With the lock held, each checks that every file still holds the text that it read, and writes nothing when another writer changed one.
 A key pair and its `.pub` file change together, and when one rename fails, `sauce` puts back every file that it already replaced.
 
+## Issuers
+
+A token that a provider issues, such as a GitHub token, can say what it is and what it needs.
+
+```nix
+sauce.secrets."github/pat".issuer = {
+  type = "github-pat";
+  account = "v3xlabs";
+  repositories = [ "teapot" ];
+  permissions = { contents = "read"; issues = "write"; pull_requests = "write"; };
+  days = 90;
+};
+```
+
+`type` names the plugin, and `days` is the lifetime of the token.
+Every other key belongs to the plugin, and `sauce` passes it on as JSON, so a new plugin needs no change to the NixOS option.
+The evaluation refuses `issuer` next to `generator` or `once`, because `sauce` does not make the value.
+
+A plugin is a type that implements the `Plugin` trait in `crates/sauce/src/issuer/mod.rs`, with one entry in the list of built-in plugins in that file.
+A small plugin is one file, such as `github_pat.rs`.
+Cloudflare and OpenRouter have three, `<name>.rs` for the plugin, `<name>_api.rs` for the requests and replies of the provider, and `<name>_settings.rs` for the keys of the declaration.
+The HTTP client, the references between secrets, and the reply types are shared modules in the same folder.
+`type`, `brand`, `describe` and `inspect` have no default.
+Every other hook has one for a plugin that does not support it: a query answers `None` or an empty list, and `plan` says that the token needs a new one.
+A hook that makes a request panics by default, because `sauce` calls it only after the matching query says that the plugin supports it, except `can_roll` and `roll`, which say that the provider cannot roll.
+
+These hooks make no request:
+
+- `describe` says what the token is and lists the steps that make it by hand, or refuses a declaration that the plugin cannot use.
+- `inspect` refuses a value whose shape is not a token of that type.
+- `expires` reads the expiry from the value, as a JWT says it.
+- `reads` lists the keys of the declaration where the plugin reads the value of another secret.
+- `host` gives the one host that a check goes to, and `base` the base address that one credential serves, which is the host unless the plugin says otherwise. A plugin with no `host` has no check.
+- `credential` names the credential in the words of the provider, for a plugin that makes tokens by API.
+- `link` builds the address of a page where a person authorizes the token, and a plugin with a link has a `host`.
+- `plan` says whether a changed declaration reaches the token in place or needs a new token.
+- `check_url` gives the request that asks an address what answers there, for a provider that the user hosts, and does not send it.
+- `keys_page` and `no_reference` word the errors about a token whose record has no `ref`.
+
+These hooks make a request, and `sauce` calls them only when it may use the network:
+
+- `check` asks the provider whether it takes the value, and gives the expiry when the provider says it. Only a plugin with a `host` is asked.
+- `can_roll` asks the server whether it can give a token a new value in place, with no credential.
+- `make`, `roll`, `update` and `revoke` take a credential, as "Making, updating and revoking a token" says. `make` has the provider make the token, `roll` gives it a new value in place, `update` changes it in place to a changed declaration and keeps its value, and `revoke` ends it for good. `update` is called only when `plan` says in place.
+- `redeem` turns the code that the page of a `link` shows into the token.
+
+Every command that reads the manifests asks `describe` of each declaration, so a declaration that the plugin cannot use stops the command before it writes anything.
+
+On a terminal, `sauce set github/pat` prints what the token is and the steps right before it asks for the value, and then sends the value to GitHub, because the command names the secret.
+
+```
+$ sauce set github/pat
+github/pat  fine-grained GitHub token, v3xlabs, 90 days
+Manual steps:
+  1. Open https://github.com/settings/personal-access-tokens/new?name=github%2Fpat&target_name=v3xlabs&expires_in=90&contents=read&issues=write&pull_requests=write
+  2. Under Repository access, choose Only select repositories, and pick teapot.
+  3. Generate the token and copy it.
+? Paste token for github/pat:
+→ Checking github/pat at api.github.com… done
+✓ Saved github/pat (v1, expires 2027-02-22)
+```
+
+It checks the shape of the value first, and then the value with the provider.
+A value whose shape is wrong never leaves the machine.
+A provider that refuses the value stops `sauce set`, and so does a request that fails, and no file changes.
+The expiry is the first date of `--expires`, the provider, the token itself, a certificate in the value, and `days` after the `--issued` date or after today.
+The same token set again with no date from `--expires` or the provider keeps the expiry it had, also one from `sauce expire`, because the provider did not renew it.
+The facts keep the type and a digest of the declaration, as `spec/format.md` says, and the `ref` of the token when the provider names it in a reply to `make` or `check`.
+`sauce status` names a token whose declaration changed after it was set, and a value that was set before its secret had an issuer.
+`sauce get` says which issuer the token was set for, and `sauce list` shows the type in MADE BY.
+`sauce edit` skips a secret with an issuer, and `sauce import` refuses one, because `sauce set` is the command that checks a new token.
+An edit of a value whose secret no longer has an issuer drops the old record.
+
+| Type | Token | What `sauce` does |
+|---|---|---|
+| `github-pat` | A fine-grained GitHub personal access token | `sauce set` prints a link to the token page with the name, the description, the account, the expiry and the permissions filled in, and names the repositories to pick, because the link cannot select them. Takes a value that starts with `github_pat_`. `days` is required, from 1 to 366, because GitHub gives a link with no expiry 30 days. `check` sends `GET https://api.github.com/user`, where 401 means the token does not work, and the header `GitHub-Authentication-Token-Expiration` gives the expiry. GitHub makes no token by API, so `update` plans a new token, and `rotate` and `revoke` refuse it. |
+| `home-assistant-token` | A long-lived access token of Home Assistant | Needs `url = { secret = "<name>"; }`, the secret that holds the address of Home Assistant. Prints the Security tab of the profile at that address, built from its scheme, host, port and path with no query or fragment, and the steps Long-lived access tokens, Create token, with the name of the secret and the date of today as the name of the token, because Home Assistant refuses a name that another token of the user has, so a new token can come while the old one still works. Takes an HS256 JWT, and reads the expiry from its `exp` claim with no network and no check of the signature, and refuses an `exp` after the year 9999, which the facts cannot hold. `days` can only be 3650, the lifetime that the profile page gives. |
+| `npm-token` | A granular npm access token | `sauce set` prints the `npm login` line and the `npm token create` line, both with `--registry=https://registry.npmjs.org/`, so a registry in the npm config cannot receive the password. The second has the name, every package, the permission and the expiry, and it sets `packages-all`, `orgs-permission`, `cidr` and `bypass-2fa` to their defaults, so an `.npmrc` cannot add them to the token. No flag clears `scopes` and `orgs`, so a step says to use a folder with no `.npmrc` and to check `~/.npmrc`. The steps end with entering the password and completing npm's two-factor challenge. `packages`, which needs one package at least and at most 50, because npm gives a token no more packages and scopes, `permission`, which is `read-only` or `read-write`, and `days` are required, and `days` is at most 90 for `read-write`, because npm gives a token with write access no more. A package, or a secret name, of `null` or `false` is refused, because npm reads those words as null, in quotes or not. Takes a value that starts with `npm_`. |
+| `crates-io-token` | A crates.io API token | `sauce set` prints the steps of the token page with the name, the expiry, the scopes to tick and the crates to add as patterns, and has no link that fills them. `scopes` is required, and `sauce` refuses a scope that the token page does not offer. `crates` is every crate when it is not set, and each pattern is `*` or a crate name of at most 64 characters that starts with a letter, with one `*` at its end if you like. With no `days` the steps choose No expiration. Takes a value that is `cio` and 32 letters or digits. |
+| `telegram-bot-token` | A Telegram bot token | `sauce set` explains how @BotFather gives the token: `/mybots` shows the token that a bot has, `/newbot` makes a bot, and `/token` replaces the token of a bot, which ends the old one, and the steps say so before that step. It takes no key and no `days`, because the token does not expire. Takes a value that is the id of the bot below 2^54, a colon, and a secret, in at most 80 bytes. |
+| `discord-bot-token` | A Discord bot token | `sauce set` explains the Developer Portal page of the application. It says to enter the current token if you have it, that Discord shows a token only when it resets the token, and that a reset ends the old token, so a running bot fails until the next deploy. It prints the install URL `https://discord.com/oauth2/authorize?client_id=<id>&scope=bot&permissions=<n>` when `permissions` is set, and it refuses `permissions = null`. `application`, the id of the application as a string from 1 to 2^64-1, is required. It takes no `days`, because the token does not expire. Takes a value of visible ASCII only, because a copy of the `Bot ` header is not a token. |
+| `cloudflare-token` | A Cloudflare user API token for zones | `sauce set` offers to make the token with a Cloudflare API token with the API Tokens Edit permission, else prints a link to the dashboard page with the name and the permissions filled in, and names the zones, the IP ranges and the end date to pick. Takes a value that starts with `cfut_`, or one of 40 characters from before 2026. `check` sends `GET https://api.cloudflare.com/client/v4/user/tokens/verify`, which gives the status, the expiry and the ID of the token. `make` sends `POST /user/tokens`, `update` sends `PUT /user/tokens/<id>`, and `revoke` sends `DELETE /user/tokens/<id>`, with the permission groups that `GET /user/tokens/permission_groups` names. |
+| `mattermost-token` | A personal access token of Mattermost, of a bot or of the user of the credential | Needs `url = { secret = "<name>"; }`, the address of the server, and takes `credential = { secret = "<name>"; }` for the personal access token of a System Admin and `bot`, the username of the bot. `sauce set` of the address asks `GET <url>/api/v4/system/ping`, which needs no login, and prints the version in `X-Version-Id`. `sauce set` offers to make the token, else names the steps under Integrations, Bot Accounts, or under Profile, Security, Personal Access Tokens with no `bot`, and the description `<name> <YYYY-MM-DD>`. Takes 26 characters of `a-z` and `0-9`. `check` sends `GET /api/v4/users/me`. `make` finds the bot with `GET /api/v4/users/username/<bot>`, refuses a user whose `is_bot` is not true, and sends `POST /api/v4/users/<id>/tokens`, which answers 200 in Mattermost 11.10.1, with `expires_at` from server 11.9 on. `rotate` sends `POST /api/v4/users/tokens/rotate` from server 11.10 on, which keeps the ID and ends the old value at once, and else makes a new token. `revoke` sends `POST /api/v4/users/tokens/revoke`. The ID of the token is the `ref`. |
+| `openrouter-key` | An OpenRouter API key | Takes `credential = { secret = "<name>"; }` for the management key, which OpenRouter calls a management API key, `limit`, a credit limit in USD above 0 and below 1000000 with at most two decimals, `limit_reset`, which is `daily`, `weekly` or `monthly` and needs a `limit`, and `days`, the expiry. `sauce set` offers to make the key with the management key, then with a link, else prints the steps of the keys page with the name, the limit, the reset and the expiry to set. Takes a value that is `sk-or-v1-` and 64 lowercase hex characters. `check` sends `GET https://openrouter.ai/api/v1/key`, where 401 means the key does not work, as does `is_management_key`, because a management key makes no completion request, and the reply gives the expiry and no hash, so a check records no `ref`. `make` sends `POST /keys` with the name, the limit, the reset and `expires_at`, and the hash that the reply gives is the `ref`. `update` sends `PATCH /keys/<hash>` with the name, the limit and the reset, with `null` for a limit and a reset that the declaration leaves out, and it never sends an expiry, so a new `days` plans a new key. `revoke` sends `DELETE /keys/<hash>`. The link is `https://openrouter.ai/auth` with the PKCE challenge, the name as `key_label`, the `limit`, and the `expiration` that is the longest of 1, 7, 30, 90, 180 and 365 days that is not longer than `days`, with a note when that is shorter, and the page has no reset to fill. `POST /auth/keys` turns the code and the verifier into the key, and then `GET /key` with the new key reads its expiry, which is the only date that the facts take for a key from a link. |
+
+`account` is the user or organization that owns the repositories, and with no `account` the token is for your own account.
+`description` fills the description of the token, and `permissions` maps each GitHub permission to `read`, `write` or `admin`.
+`sauce` knows the permissions of the GitHub docs and the levels that each one takes, and it refuses any other name or level, and an account or a repository name with other characters than GitHub allows.
+
+```nix
+sauce.secrets."cloudflare/acme".issuer = {
+  type = "cloudflare-token";
+  zones = [ "023e105f4ecef8ad9ca31a8372d0c353" ];
+  permissions = [ "Zone Read" "DNS Write" ];
+  ips = [ "203.0.113.4/32" ];
+  days = 90;
+};
+```
+
+`zones` lists the zone IDs, 32 lowercase hex characters each, because the token that makes tokens cannot list zones by name.
+`permissions` lists zone permission groups by the names that Cloudflare gives them, words of letters and digits that end in `Read`, `Write`, `Edit` or `Purge`, and the link turns each name into its short key, such as `dns` and `edit` for `DNS Write`.
+The dashboard drops a key that it does not know with no error, so the steps also say to check the permissions on the page.
+`ips` is optional, a list of IP ranges in CIDR notation that the token works from, and `days` is optional, with no expiry when it is absent.
+
+A set `{ secret = "<name>"; }` anywhere inside `issuer` refers to another secret, such as the address of a server that the plugin needs.
+`sauce` reads the references from the manifests of all machines, and a plugin names the keys where it reads one, each with a role.
+A `url` is the address of the provider, and a `credential` is a token that can make, change or end the token.
+A later role, `source`, is a value that the token is made from, and no plugin reads one yet.
+Every command that reads the manifests refuses a loop of references, a reference to a secret that no machine declares, and a reference at a key where the plugin reads none.
+`sauce generate` lists the secrets to set in an order where each comes after the secrets that it refers to, and among the secrets whose references are all listed it takes the first name.
+On a terminal, `sauce generate` then walks through every secret with an issuer that has no value yet, in that order.
+Each one gets a header line with its name and what the token is, and one question: `? Create <name> at <host>? [Y/n]` when its declaration names a credential and its provider has a fixed host, else `? Set up <name>? [Y/n]`.
+A yes or Enter runs the same flow as `sauce set <name>`, chain included, and n or the end of the input skips the secret with `○ Skipped <name>`.
+A value or a choice that `sauce set` refuses prints its error and the same `○ Skipped` line, and the walk goes on to the next secret.
+Any other error stops the walk, and it names the files that `sauce generate` wrote before it.
+With no terminal it asks nothing.
+The run ends with one `✓` line of the counts that are not zero, such as `✓ 7 created, 2 saved`, and a `!` line that names the secrets that still have no value, each with its `sauce set` command.
+`github-pat` reads no reference, and `home-assistant-token` reads the address of Home Assistant at `url`.
+
+The plugin gets the values of the references in a separate `inputs` object, by key, and the declaration keeps the references, so the digest in the facts changes with a reference and not with a value.
+The admin opens each value on the workstation with the admin key, and a machine that reads the token does not read the secrets that it refers to unless it declares them.
+
+`sauce set` of a secret whose references have no value asks for each of them first on a terminal, in the order of `sauce generate`, and checks each one before the next.
+The prompt of a reference says which secret needs it, `? homeassistant/url (required by homeassistant/token):`, after the `note` of the reference, so no line explains the order.
+With no terminal, it stops at the first secret with no value, because stdin holds one value only.
+Each secret of the chain is written when its value is given, so a chain that stops later keeps them, and the error ends with `Saved <files> before it stopped.` in place of `Nothing changed.`.
+
+```nix
+sauce.secrets."homeassistant/url".note = "The address of Home Assistant, such as https://home.example.org:8123";
+sauce.secrets."homeassistant/token".issuer = {
+  type = "home-assistant-token";
+  url = { secret = "homeassistant/url"; };
+  days = 3650;
+};
+```
+
+```
+$ sauce set homeassistant/token
+  The address of Home Assistant, such as https://home.example.org:8123
+? homeassistant/url (required by homeassistant/token):
+✓ Saved homeassistant/url (v1)
+homeassistant/token  Home Assistant token, home.example.org:8123, 3650 days
+Manual steps:
+  1. Open https://home.example.org:8123/profile/security, the Security tab of your profile.
+  2. Under Long-lived access tokens, choose Create token, and name it homeassistant/token 2026-11-24. Home Assistant refuses a name that another of your tokens has.
+  3. The old token works until you delete it.
+  4. Copy the token. Home Assistant shows it one time only.
+? Paste token for homeassistant/token:
+✓ Saved homeassistant/token (v1, expires 2035-11-22)
+```
+
+A value at a `url` key must be an `https` address with a host, such as `https://home.example.org:8123`, or an `http` address of `localhost` or `127.0.0.1`, because a request there never leaves the machine.
+`sauce set`, `sauce edit` and `sauce import` check a new value of a secret by the roles in which the declarations read it.
+`sauce set` of a token also checks each stored input by its role when it opens it, before the plugin sees it or anything prints it, because the value can be older than the reference.
+A failed check stops the command with the name of the secret and the role, and never with the value.
+The check is the shape of the address only, with no network.
+Each request of a plugin, `check`, `make`, `update` and `revoke`, gets the inputs too, so a plugin of a self-hosted provider sends the token to the address in its `url` input.
+A plugin sends a value to its fixed API host, or to the host of its `url` input after the check of its role, and to no other host.
+The HTTP client of `sauce` uses no proxy setting from the environment for any request, because it talks only to those hosts, and a proxy would see a token that goes to a loopback address in plain HTTP.
+When that `url` input is not the one that the facts of the token kept, because its key, its secret or its version differs or the facts kept none, `sauce check`, `update`, `revoke` and `rotate` send nothing about the token there until you confirm on a terminal.
+They print `! mattermost/url changed from v1 to v2; 127.0.0.1:8065 may not be the server that issued this token.` and ask `? Send and revoke <name> at <host>? [y/N]`, with the verb of the command.
+`--yes` does not confirm it, and with no terminal the command refuses; a `sauce check` of a pattern marks the token `not sent` and asks nothing.
+`sauce check` opens only the `url` inputs and the token, and never a credential.
+When a plugin can ask an address what answers there, `sauce set` of a secret that it reads as its `url` sends that request, unless `--no-network` is given, and the saved line says what answered, such as `✓ Saved mattermost/url (v1, Mattermost 11.10.0)`.
+The request carries the address only, and a failed one stops `sauce set` before the write.
+
+The facts of a token keep the name and the version of each `url` input at its write, as `input` in `spec/format.md`.
+A new credential leaves the tokens that the old one made as they are, so its version is not kept.
+When the version of a `url` input changes, `sauce status` names the token, because it may belong to the old address, and the next `sauce set` of the token clears the mark.
+A reference to another secret than the one in the facts is a changed declaration, which `sauce status` names as such, and no version of the two secrets is compared.
+`sauce set` of the same token keeps the `ref` of its record only when the `url` inputs are the ones that the record kept, with or without the network, so a ref never moves to another address.
+
+### Talking to a provider
+
+`sauce` sends a value to a provider only to the API host that the plugin fixes in its code, or to the host of its checked `url` input.
+A command that names one secret exactly, such as `sauce set <name>`, `sauce check <name>`, `sauce rotate <name>`, `sauce update <name>` or `sauce revoke <name>`, is the intent, so it sends with no question.
+A pattern with `*` asks once on a terminal before the first request, and with no terminal it refuses unless `--yes` is given.
+Every request shows on stderr as one line that stays on the screen, `→ Checking github/pat at api.github.com… done`, which ends in `done`, `rejected` for a token that the provider does not take, `refused` for a reply that says no, or `failed`.
+`sauce set --no-network` sends nothing, and with no terminal `sauce set` sends nothing either, because the value comes from stdin.
+A request follows no redirect and stops after 30 seconds.
+An error about a reply names the request, the status and what is wrong with the reply, such as a missing field, and never text or a value from the reply, because that text can quote the token or the credential.
+`list`, `status` and `get` never use the network, `sauce generate` uses it only in the `sauce set` that it offers on a terminal, and `sauce-install` never runs a plugin.
+
+`sauce check` asks the provider of each secret with an issuer whether it takes the value, and writes no file.
+A name or a pattern with `*`, such as `sauce check 'github/*'`, picks the secrets, and with neither it takes them all.
+A pattern lists the hosts and asks once, no by default, so Enter sends nothing, and then prints one row for each token.
+
+```
+$ sauce check
+  2 tokens go to api.github.com
+? Send them to check them? [y/N] y
+✓ github/pat  api.github.com  works, expires 2027-02-22
+  the file says 2027-02-23; run sauce expire github/pat 2027-02-22
+✗ github/ci   api.github.com  rejected
+error: 1 of 2 tokens did not pass the check
+hint: run sauce set github/ci
+```
+
+A secret with no file, a value of the wrong shape, a refused value and a failed request each count as a secret that did not pass, and the exit status is 1 when one did not.
+
+### Making, updating and revoking a token
+
+A provider that makes tokens by API needs a credential: a token or key that can make, change and revoke tokens.
+Each plugin names it in the words of its provider.
+`cloudflare-token` needs a Cloudflare API token with the API Tokens Edit permission, which only the Create additional tokens template gives, as "Create tokens via API" of the Cloudflare docs says.
+`mattermost-token` needs a personal access token of a Mattermost System Admin, as "Personal access tokens" of the Mattermost docs says.
+`openrouter-key` needs an OpenRouter management key with Read/write access, as "Management API Keys" of the OpenRouter docs says, because a key of the Read only access level gets `403` for every request that creates, changes or deletes a key.
+`sauce` asks for the credential at a hidden prompt each time that it needs one, sends it to the API host of the plugin only, and keeps no copy.
+Three dim lines say what the credential must be, where to make one, and where it goes, and the prompt names it in the words of the provider and says what Enter does.
+
+```
+  Create at api.cloudflare.com with an API Tokens Edit token (template: "Create additional tokens").
+  Make one at https://dash.cloudflare.com/profile/api-tokens
+  Sent only to api.cloudflare.com, not saved.
+? Cloudflare API token (Enter for manual steps):
+```
+
+An empty answer, the end of the input and no terminal give no credential.
+For `sauce revoke`, `update` and `rotate`, Enter cancels with `○ Cancelled. Nothing was sent.`, and no terminal is an error.
+
+A declaration can name the secret that holds the credential instead, with `credential = { secret = "<name>"; }`.
+The plugin reads it as an input of the role `credential`, so `sauce set` asks for that secret first in the chain when it has no value.
+`sauce set`, `rotate`, `update` and `revoke` open it with the key of the admin, send it to the API host of the plugin only, and do not ask for it.
+A machine reads the credential only when it declares that secret itself.
+
+```nix
+sauce.secrets."cloudflare/api-tokens-edit".note = "A Cloudflare API token with the API Tokens Edit permission, from the Create additional tokens template";
+sauce.secrets."cloudflare/acme".issuer = {
+  type = "cloudflare-token";
+  credential = { secret = "cloudflare/api-tokens-edit"; };
+  zones = [ "023e105f4ecef8ad9ca31a8372d0c353" ];
+  permissions = [ "Zone Read" "DNS Write" ];
+  days = 90;
+};
+```
+
+On a terminal, `sauce set cloudflare/acme` prints the header line, then asks for the credential.
+
+```
+$ sauce set cloudflare/acme
+cloudflare/acme  Cloudflare token, 1 zone, Zone Read and DNS Write, 90 days
+  Create at api.cloudflare.com with an API Tokens Edit token (template: "Create additional tokens").
+  Make one at https://dash.cloudflare.com/profile/api-tokens
+  Sent only to api.cloudflare.com, not saved.
+? Cloudflare API token (Enter for manual steps):
+→ Creating cloudflare/acme at api.cloudflare.com… done
+✓ Saved cloudflare/acme (v1, expires 2027-02-22)
+```
+
+With a declared credential it asks nothing and makes the token, because the command names it.
+After a pasted credential, the provider makes the token, and the facts keep today as `issued`, its expiry, and its ID as the `ref`.
+After Enter, `sauce` prints `Manual steps:` with the steps, right before `? Paste token for cloudflare/acme:`, and checks the pasted token as for any issuer, so the check also records the ID.
+
+A plugin with a link asks a question after that Enter: `? Create openrouter/acme with a link from openrouter.ai? [Y/n]`.
+Its credential prompt says so, `(Enter for the link)`, and a no to the link leads to the steps.
+After a yes, `sauce` prints a link to a page of the provider, where you authorize the key and the page shows a code, and it asks for the code at a hidden prompt, `? Code from openrouter.ai (Enter for manual steps):`, where an empty answer, the end of the input and no terminal skip the link.
+The link carries the S256 challenge of a PKCE verifier that `sauce` makes from the random generator of the system, and the verifier stays in memory and goes to the provider only with the code.
+The provider turns the code and the verifier into the key, and the facts keep today as `issued`.
+The expiry in the facts is the one that `GET /key` reports for the new key, because the person can change the expiry on the page, and it is none when the provider reports none, and never the lifetime from `days`.
+After the key is made, the saved line names the expiry, or a `!` line says that the read of the expiry failed, and then the facts keep no expiry.
+OpenRouter gives no hash of the key with the code, and `GET /key` gives none either, so a key from a link has no `ref`, and `update` and `revoke` refuse it.
+Only `make` with a management key and `sauce rotate` give OpenRouter keys a `ref`.
+
+`sauce update <name>` brings the token to a changed declaration with one of two plans that the plugin picks, and prints the plan before any request.
+`update in place` changes the token at the provider and keeps its value, so no machine needs a deploy, and then writes the new record with the same version.
+
+```
+$ sauce update cloudflare/acme
+cloudflare/acme  update in place at api.cloudflare.com (value unchanged)
+→ Updating cloudflare/acme at api.cloudflare.com… done
+✓ Updated cloudflare/acme at api.cloudflare.com (value unchanged, no deploy needed)
+```
+
+The token keeps the exact expiry and the status that the provider has for it.
+The lifetime changes when `days` differs from the lifetime that the facts show, from `issued` to `expires`, when the declaration has no `days` and the facts have an expiry, and when it has `days` and the facts have none.
+Then the token expires `days` from now, to the second, or has no expiry when the declaration has no `days`, and the facts take today as `issued`.
+Facts with an expiry and no `issued`, such as of a token made by hand, show no lifetime to compare, so a declaration with `days` keeps the expiry, and `sauce rotate` gives a token of the new lifetime.
+`requires a new token` says why the declaration needs a new value, such as `(mattermost-token cannot update in place)`, with `hint: run sauce set <name>`.
+A plugin plans a new token for a changed lifetime when its provider takes the expiry of a token only when it makes the token, and it plans an update in place for everything else that changed.
+OpenRouter is such a provider, so a new expiry, or no expiry, is a new key, and a new name, limit or reset changes the key in place.
+`--dry-run` prints the plan and `Dry run. Nothing was sent.`, and sends and writes nothing.
+A token that matches its declaration gets `✓ <name> is up to date`.
+A value with no record, from before its secret had an issuer or from `sauce import`, gets the declaration now as its record after a yes.
+A record that names no token, because the value was set with no check, stops `update` and `revoke`, and the error says that a `sauce set` with the check records it.
+A provider that names no token in its replies to a check, such as OpenRouter, gives a reason of its own instead, on a dim line, and the hint names the page where you change or delete such a token, with no advice to set it again, because a check cannot record a `ref` there.
+For OpenRouter the reason is that it gives no key ID for a key made by a link or pasted by hand, and only a key that `make` or `sauce rotate` made with a management key has a `ref`.
+
+`sauce rotate` of a secret whose provider makes tokens has the provider make a new token, and the old one keeps working, so the machines keep working until the deploy.
+After a new token, when the record before it named a token, a hint says that the previous token still works, and gives `sauce revoke <name> --previous` to run after the deploy of the machines that read it; after `sauce revoke` the record names none, so no hint shows.
+A plugin whose provider can give a token a new value in place, keeping its ID, does that instead, and then the old value stops working at once, so `sauce rotate` prints `! Rotating in place at <host> invalidates the current token immediately.` before the request and `! notes still has the old value. Deploy notes now.` after it, and `sauce revoke --previous` refuses the earlier value, which has the same ID.
+`sauce rotate <name>` asks nothing, because the command names the secret; a pattern asks once for the batch.
+A batch runs in the reverse order of the references, so a secret that uses a credential comes before the credential, and a roll of the credential cannot end the value that the batch opened for it.
+A roll needs a record of the same declaration, so after a change such as another `bot`, `sauce rotate` makes a new token for the declaration of now, and `sauce revoke <name> --previous` revokes the old one after the deploy.
+After the deploy, `sauce revoke <name> --previous` revokes the token of the latest earlier value in git that differs from the value now.
+`sauce revoke <name>` revokes the token of the value now.
+`sauce revoke <name>` names one secret, so it asks no question, and before the request a `!` line names the machines that read the token and fail until the next rotate and deploy.
+`sauce revoke <name>` then writes the same value and version, for the readers and in the padding step of the file, with no `ref` in its record, so no command sends the ID of the revoked token again, and `sauce rotate` makes a new token; `--previous` changes no file.
+
+```
+$ sauce revoke cloudflare/acme
+! notes uses this token. It fails at api.cloudflare.com until you rotate and deploy.
+→ Revoking token 00000000000000000000000000000003 at api.cloudflare.com… done
+✓ Revoked cloudflare/acme
+hint: get a new value with sauce rotate cloudflare/acme
+```
+Every command that reads the manifests refuses a secret whose `maxLength` cannot hold the longest token that the provider makes, so no token is made for a value that the file would refuse.
+The same commands refuse a `days` whose expiry ends after the year 9999, which a fact cannot write, in the plugins that make tokens by API.
+When the write of `sauce set` fails after the provider made a token, `sauce` writes nothing, and the error names the ID of the token, which no file records, so you revoke it on the page of the provider.
+`sauce rotate` checks every file, that it can stage a replacement beside it, its facts and its readers before the first request, and then writes each secret right after its own new value, so the secrets before a failure keep their new value.
+When it stops, the error names the files that it saved, the secrets that keep their old value, and a token that the provider made or rolled that no file records.
+An error before any request ends in `Nothing changed.`, and a failed roll never does, because the provider may have ended the old value already: it says that the current token may already be invalid, where to check it, and that no file was saved.
+`sauce set` names a made token that has no ID, such as an OpenRouter key from a link, by its label, which is the name of the secret, and the error says that it has no reference and gives the page where you delete it, `https://openrouter.ai/settings/keys` for OpenRouter.
+
+## Terminal output
+
+Each event is one line that starts with a mark: a green `✓` for something done, a yellow `!` for a warning, a red `✗` for one item of a run that failed, and a dim `○` for a secret that was skipped or has no value.
+A question starts with a bold `?` and names the verb, the secret and the host, with the default in capitals, such as `? Create acme_cloudflare_token at api.cloudflare.com? [Y/n]`.
+A request to a provider is one line on stderr that starts with `→`, says what happens in the present tense, and ends in `done`, `rejected`, `refused` or `failed`, so the line stays on the screen after the reply.
+A result says what happened in the past tense, such as `✓ Saved cloudflare/acme (v1, expires 2027-02-22)`, with the details dim in brackets.
+No line narrates what `sauce` is about to do.
+A command that stops prints one `error:` line in red, with dim lines for detail, and a `hint:` line only when there is a command to run or a page to open.
+
+A secret name is bold, and its folder has the color that `sauce list` gives it.
+A link is blue and underlined, and also an OSC 8 hyperlink, which a terminal without them ignores.
+The host of a provider, and its type in the MADE BY column of `sauce list`, have the color of the provider, so each line that sends something off the machine shows where it goes.
+Each built-in plugin has a fixed color, which reads on a dark and on a light background with a contrast of at least 3 to 1, and no two plugins share one.
+
+| Type | Color | 24-bit | 256 colors |
+|---|---|---|---|
+| `cloudflare-token` | Cloudflare orange | `#e06d10` | 166 |
+| `github-pat` | GitHub purple | `#8250df` | 98 |
+| `mattermost-token` | Mattermost blue | `#1c58d9` | 26 |
+| `openrouter-key` | teal | `#0e8a7e` | 30 |
+| `discord-bot-token` | Discord blurple | `#5865f2` | 63 |
+| `home-assistant-token` | Home Assistant blue | `#038fc7` | 31 |
+| `telegram-bot-token` | Telegram blue | `#229ed9` | 33 |
+| `npm-token` | npm red | `#cb3837` | 167 |
+| `crates-io-token` | Rust brown | `#8b5a2b` | 94 |
+
+A terminal with the 16 basic colors shows a host in bold with no color, because green, yellow and red are states and the other basic colors are folder colors, and so does a type that this `sauce` does not know.
+`NO_COLOR`, a `TERM` of `dumb` and output that is not a terminal turn every color off, for stdout and stderr each on its own.
+
 ## Looking without leaking
 
 `sauce search` is a fuzzy picker over the names of your secrets.
@@ -339,6 +684,20 @@ You get the value only when you ask for it, with `--copy`, `--print` or `--exec`
 
 `sauce status` lists what needs attention.
 That is tokens that have expired or are about to, secrets that are declared but not created, and secrets that no host uses any more.
+Each row has three columns: the secret after its mark, what is wrong in a few words, and the command that fixes it, dim.
+Failures come first, then warnings, then the secrets with no value.
+
+```
+$ sauce status
+✗ github/pat                      expired 3 days ago       sauce set github/pat
+! acme_cloudflare_token           declaration changed      sauce update acme_cloudflare_token
+! mattermost/admin-token          mattermost/url v1 to v2  sauce set mattermost/admin-token
+! voice-channel/cloudflare-token  expires in 11 days       sauce rotate voice-channel/cloudflare-token
+○ ddclient/api-token              unset                    sauce set ddclient/api-token
+```
+
+The fix of a changed declaration comes from the plan of `sauce update`, from the same function: `sauce update` when the provider changes the token in place, and `sauce set` when the declaration needs a new token, such as a new lifetime of an OpenRouter key.
+The fix of an expiry is `sauce rotate` when `sauce` makes the value, with a generator or a provider that makes tokens, and `sauce set` else.
 
 `sauce list`, `sauce get`, `sauce status` and `sauce search` can reuse a private cache of declarations, and check the flake fingerprint, Nix version and settings at the same time.
 A changed declaration triggers a new evaluation, and commands that write secrets always evaluate live unless given `--manifest`.
@@ -658,12 +1017,13 @@ Only someone who can already write secrets can give such a value, and the value 
 ## What it is not
 
 - Not a home-manager module.
-- Not interactive service API calling.
+- Not a program that calls service APIs on its own.
 - Not nix-darwin ready at first, maybe later.
 - Not a forced naming structure or ruleset.
 - Not a runner of generator scripts at first, the built-in generators replace the `openssl rand` pipe.
 
-On the second point, `sauce` does not ask GitHub or kanidm for a token.
+On the second point, `sauce` talks to a provider only for a secret with an `issuer`, only to the API host of its plugin or the checked address of its `url` input, as "Talking to a provider" says.
+The plugins that make, change or end a token do it only with a credential that you paste each time, or that a secret named in the declaration holds.
 A secret that two of your services share is generated one time and both read it.
 
 ## Limits worth knowing

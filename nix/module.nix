@@ -38,6 +38,18 @@ let
 
   once = types.submodule { options = textRecipeOptions; };
 
+  # Every key but `type` and `days` belongs to the plugin, so a new plugin needs no change here.
+  issuer = types.submodule {
+    freeformType = (pkgs.formats.json { }).type;
+    options = {
+      type = mkOption {
+        type = types.str;
+        description = "The plugin that knows the provider of the token, such as `github-pat`.";
+      };
+      days = optional (types.ints.between 1 65535) "The lifetime of the token in days, which `sauce set` stores as its expiry when the provider gives none.";
+    };
+  };
+
   delivery = own: path: {
     owner = mkOption {
       type = types.str;
@@ -79,6 +91,7 @@ let
       options = {
         generator = optional generator "How `sauce` makes the value, and makes it again on `sauce rotate`.";
         once = optional once "How `sauce` makes the value one time.";
+        issuer = optional issuer "The provider that issues the value, and what the token needs. A set `{ secret = \"<name>\"; }` anywhere inside refers to another secret, `sauce` refuses one at a key where the plugin reads none, and `sauce set` asks first for one that has no value.";
         maxLength = optional (types.ints.between 1 65532) "The maximum length in bytes of the value, which sets its padding step. With `generator` or `once` it must hold the longest value that they make.";
         note = optional types.str "Text that `sauce` shows next to the secret.";
         file = optional types.path "The `.sauce.yaml` file of the secret.";
@@ -200,6 +213,7 @@ let
     || lib.any (field: secret.${field} != null) [
       "generator"
       "once"
+      "issuer"
       "maxLength"
       "note"
       "file"
@@ -213,6 +227,10 @@ let
     in
     if secret.generator != null && secret.once != null then
       throw "sauce.secrets.\"${name}\" sets both generator and once, and a secret can have one of them or neither."
+    else if secret.issuer != null && recipe != null then
+      throw "sauce.secrets.\"${name}\" sets issuer and ${
+        if secret.generator != null then "generator" else "once"
+      }, and a value that a provider issues is not one that sauce makes."
     else if recipe != null && recipe.min != null && prefixLength recipe >= recipe.min then
       throw "sauce.secrets.\"${name}\" has a prefix of ${toString (prefixLength recipe)} bytes and a min of ${toString recipe.min}, and min and max count the prefix, so no random characters are left."
     else if secret.maxLength != null && longest != null && longest > secret.maxLength then
@@ -222,6 +240,12 @@ let
         file = fileOf name secret;
         generator = if secret.generator == null then null else present secret.generator;
         once = if secret.once == null then null else present secret.once;
+        # Only `days` is an option of this module, so a null that the plugin gets stays for the plugin to refuse.
+        issuer =
+          if secret.issuer == null then
+            null
+          else
+            lib.filterAttrs (key: value: key != "days" || value != null) secret.issuer;
         inherit (secret) maxLength note;
       };
 

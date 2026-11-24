@@ -1,18 +1,21 @@
 use std::{
-    io::{self, BufRead as _, IsTerminal as _, Write as _},
+    collections::BTreeMap,
+    io,
     path::{Path, PathBuf},
 };
 
 use sauce::format::{self, Date, Facts, Name, Reader};
 
 use crate::{
-    color::{Color, Palette},
     gpg,
     identity::{Admin, IdentityError, OpenError},
+    issuer::{self, Inputs, Role, input},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
     publish::{self, PublishError, Update, public_path},
     readers::{self, ReaderChange},
+    say::{self, Mark, Paint, Say},
+    set::{self, Dates, SetError},
     spinner,
 };
 
@@ -56,7 +59,7 @@ pub enum GenerateError {
     Publish(#[from] PublishError),
     #[error("cannot ask on the terminal: {0}")]
     Prompt(#[source] io::Error),
-    #[error("reader changes not approved; no files changed")]
+    #[error("reader changes not approved\nNothing changed.")]
     NotConfirmed,
     #[error(
         "{name} has a value longer than its bound of {bound} bytes, so sauce generate does not encrypt it again; give it a shorter value with `sauce set {name}`, or raise its maxLength"
@@ -66,6 +69,14 @@ pub enum GenerateError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
+    #[error(transparent)]
+    Set(#[from] Box<SetError>),
+    /// An error that stops the walk after `sauce generate` wrote files.
+    #[error("{source}\nSaved {} before it stopped.", .written.join(" and "))]
+    Stopped {
+        source: Box<SetError>,
+        written: Vec<String>,
+    },
 }
 
 /// What `sauce generate` does with one secret.
@@ -95,6 +106,8 @@ struct Creation<'a> {
 }
 
 /// Creates the file of every secret that `sauce` can make and that has none, and re-encrypts every file whose readers changed.
+///
+/// On a terminal it then offers `sauce set` for each secret with an issuer that still has no file, in the order of the references.
 pub fn generate(
     machines: &Machines,
     root: &Path,
@@ -102,11 +115,15 @@ pub fn generate(
     dry_run: bool,
 ) -> Result<(), GenerateError> {
     let secrets = machines.secrets()?;
+    let order =
+        crate::issuer::order(&secrets, false).expect("the manifest check ordered the secrets");
     let mut creations = Vec::new();
     let mut changes = Vec::new();
     let mut unset = Vec::new();
     let reading = spinner::Step::secrets("Reading", secrets.len());
-    for (name, secret) in &secrets {
+    // In this order, `sauce set` of each secret in `unset` finds the secrets that it refers to set.
+    for name in order {
+        let secret = &secrets[name];
         match step(name, secret, root)? {
             Step::Create(path, recipe) => creations.push(Creation {
                 name,
@@ -121,7 +138,7 @@ pub fn generate(
     }
 
     drop(reading);
-    let palette = Palette::stdout();
+    let say = Say::new(&secrets);
     if dry_run {
         let readers = creations
             .iter()
@@ -137,32 +154,158 @@ pub fn generate(
         for creation in &creations {
             let public =
                 matches!(creation.recipe, Recipe::Ed25519).then(|| public_path(&creation.path));
-            print_created(creation.name, public.as_deref(), root, palette);
+            print_created(creation.name, public.as_deref(), root, &say.out);
         }
         for change in &changes {
-            print_reencrypted(change.name, palette);
+            print_reencrypted(change.name, &say.out);
         }
-        summarize(creations.len(), changes.len(), &unset, palette);
+        summarize(creations.len(), changes.len(), 0, &unset, &say.out);
         return Ok(());
     }
 
     let readers_change = changes.iter().any(|change| !change.access.is_empty());
     if readers_change
-        && !confirm(&changes, creations.len(), secrets.keys()).map_err(GenerateError::Prompt)?
+        && !confirm(&changes, creations.len(), secrets.keys(), &say.err)
+            .map_err(GenerateError::Prompt)?
     {
         return Err(GenerateError::NotConfirmed);
     }
-    apply(&creations, &changes, &unset, root, identity, palette)
+    let written = creations
+        .iter()
+        .map(|creation| creation.name)
+        .chain(changes.iter().map(|change| change.name))
+        .map(|name| secrets[name].definition.file.display().to_string())
+        .collect();
+    let (created, reencrypted) = apply(&creations, &changes, root, identity, &say.out)?;
+    let before = unset.len();
+    let unset = if say::terminal() {
+        walk(machines, &secrets, root, identity, unset, written, &say)?
+    } else {
+        unset
+    };
+    summarize(created, reencrypted, before - unset.len(), &unset, &say.out);
+    Ok(())
 }
 
+/// Asks for each secret of `unset` with an issuer and still no file whether `sauce set` sets it up now, yes by default, and gives the secrets of `unset` that still have no file.
+///
+/// `unset` is in the order of the references, so a secret comes after the ones that it needs.
+/// A value or a choice that `sauce set` refuses skips that secret, and any other error stops the walk with the files of `written` and of the walk.
+fn walk<'a>(
+    machines: &Machines,
+    secrets: &BTreeMap<Name, Secret<'_>>,
+    root: &Path,
+    identity: Option<&Path>,
+    unset: Vec<&'a Name>,
+    mut written: Vec<String>,
+    say: &Say,
+) -> Result<Vec<&'a Name>, GenerateError> {
+    let no_dates = Dates {
+        issued: None,
+        expires: None,
+    };
+    let mut walked = false;
+    for &name in &unset {
+        let Some(declaration) = &secrets[name].definition.issuer else {
+            continue;
+        };
+        if has_file(secrets, name, root)? {
+            continue;
+        }
+        let plugin =
+            issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
+        walked = true;
+        println!();
+        set::header(say, name, plugin, declaration, &Inputs::default());
+        let err = &say.err;
+        // A declared credential makes the token with no other question, so the question names what happens.
+        let makes = input::inputs(secrets, declaration)
+            .iter()
+            .any(|input| input.key.role == Role::Credential);
+        let question = match plugin.host(&Inputs::default()).filter(|_| makes) {
+            Some(host) => format!(
+                "Create {} at {}?",
+                err.name(name.as_str()),
+                err.host(plugin, host)
+            ),
+            None => format!("Set up {}?", err.name(name.as_str())),
+        };
+        if !say::ask(err, question, true).map_err(GenerateError::Prompt)? {
+            println!(
+                "{} Skipped {}",
+                say.out.mark(Mark::Skipped),
+                say.out.name(name.as_str())
+            );
+            continue;
+        }
+        match set::set(
+            machines,
+            root,
+            name.as_str(),
+            no_dates,
+            identity,
+            set::Choices {
+                yes: false,
+                network: true,
+                walked: true,
+            },
+        ) {
+            Ok(()) => {}
+            Err(error @ (SetError::Unchanged(_) | SetError::Stopped { .. })) => {
+                say::error(&error);
+                println!(
+                    "{} Skipped {}",
+                    say.out.mark(Mark::Skipped),
+                    say.out.name(name.as_str())
+                );
+            }
+            Err(error) => {
+                for &set in &unset {
+                    if has_file(secrets, set, root)? {
+                        written.push(secrets[set].definition.file.display().to_string());
+                    }
+                }
+                let source = Box::new(error);
+                return Err(if written.is_empty() {
+                    GenerateError::Set(source)
+                } else {
+                    GenerateError::Stopped { source, written }
+                });
+            }
+        }
+    }
+    // Each walked secret starts with a blank line, and so do the counts after the last one.
+    if walked {
+        println!();
+    }
+    let mut still = Vec::new();
+    for name in unset {
+        if !has_file(secrets, name, root)? {
+            still.push(name);
+        }
+    }
+    Ok(still)
+}
+
+/// Whether secret `name` has a file, which a `sauce set` of the walk can have written.
+fn has_file(
+    secrets: &BTreeMap<Name, Secret<'_>>,
+    name: &Name,
+    root: &Path,
+) -> Result<bool, GenerateError> {
+    let path = secrets[name].path(name, root)?;
+    path.try_exists()
+        .map_err(|source| GenerateError::Read { path, source })
+}
+
+/// Writes the files of `creations` and `changes`, and gives how many of each it wrote.
 fn apply(
     creations: &[Creation<'_>],
     changes: &[Change<'_>],
-    unset: &[&Name],
     root: &Path,
     identity: Option<&Path>,
-    palette: Palette,
-) -> Result<(), GenerateError> {
+    out: &Paint,
+) -> Result<(usize, usize), GenerateError> {
     let step = spinner::Step::secrets("Encrypting", creations.len() + changes.len());
     let mut updates = Vec::with_capacity(creations.len() + changes.len());
     for creation in creations {
@@ -173,6 +316,7 @@ fn apply(
             issued: None,
             expires: None,
             generator: creation.secret.definition.digest(),
+            issuer: None,
             formerly: Vec::new(),
             revoke: false,
         };
@@ -232,19 +376,19 @@ fn apply(
     for creation in creations {
         let public =
             matches!(creation.recipe, Recipe::Ed25519).then(|| public_path(&creation.path));
-        print_created(creation.name, public.as_deref(), root, palette);
+        print_created(creation.name, public.as_deref(), root, out);
     }
     for change in changes {
-        print_reencrypted(change.name, palette);
+        print_reencrypted(change.name, out);
     }
-    summarize(creations.len(), changes.len(), unset, palette);
-    Ok(())
+    Ok((creations.len(), changes.len()))
 }
 
-fn print_created(name: &Name, public: Option<&Path>, root: &Path, palette: Palette) {
-    let label = palette.paint(Color::Green, "created");
+fn print_created(name: &Name, public: Option<&Path>, root: &Path, out: &Paint) {
+    let done = out.mark(Mark::Done);
+    let shown = out.name(name.as_str());
     let Some(public) = public else {
-        println!("{label} {name}");
+        println!("{done} Created {shown}");
         return;
     };
     let logical = Path::new(name.as_str());
@@ -254,39 +398,53 @@ fn print_created(name: &Name, public: Option<&Path>, root: &Path, palette: Palet
             .zip(logical.parent())
             .is_some_and(|(dir, prefix)| dir.ends_with(prefix))
     {
-        println!("{label} {name} & {name}.pub");
+        println!(
+            "{done} Created {shown}, {}",
+            out.name(&format!("{name}.pub"))
+        );
     } else {
-        let shown = public.strip_prefix(root).unwrap_or(public);
-        println!("{label} {name} & {}", shown.display());
+        let path = public.strip_prefix(root).unwrap_or(public);
+        println!("{done} Created {shown}, {}", path.display());
     }
 }
 
-fn print_reencrypted(name: &Name, palette: Palette) {
-    println!("{} {name}", palette.paint(Color::Cyan, "re-encrypted"));
+fn print_reencrypted(name: &Name, out: &Paint) {
+    println!(
+        "{} Re-encrypted {}",
+        out.mark(Mark::Done),
+        out.name(name.as_str())
+    );
 }
 
-fn summarize(created: usize, reencrypted: usize, unset: &[&Name], palette: Palette) {
-    if !unset.is_empty() {
-        println!(
-            "{}",
-            palette.paint(Color::Yellow, "Set these secrets manually:")
-        );
-        for name in unset {
-            println!("  sauce set {name}");
-        }
+/// Prints what changed in one line, with no zero count, then the secrets that still have no value and the commands that set them.
+fn summarize(created: usize, reencrypted: usize, set: usize, unset: &[&Name], out: &Paint) {
+    let counts: Vec<String> = [
+        (created, "created"),
+        (reencrypted, "re-encrypted"),
+        (set, "saved"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, word)| format!("{count} {word}"))
+    .collect();
+    if !counts.is_empty() {
+        println!("{} {}", out.mark(Mark::Done), counts.join(", "));
+    } else if unset.is_empty() {
+        println!("{}", out.dim("No files changed."));
     }
-    let unset = unset.len();
-    let needs = if unset == 1 { "needs" } else { "need" };
-    if created == 0 && reencrypted == 0 {
-        if unset == 0 {
-            println!("No files changed.");
-        } else {
-            println!("No files changed. {unset} {needs} a value.");
-        }
-    } else {
-        println!(
-            "Generated: {created} created, {reencrypted} re-encrypted, {unset} {needs} a value."
-        );
+    if unset.is_empty() {
+        return;
+    }
+    let (count, it) = match unset.len() {
+        1 => (String::from("1 secret has"), "it"),
+        count => (format!("{count} secrets have"), "them"),
+    };
+    println!(
+        "{} {count} no value. Set {it} with:",
+        out.mark(Mark::Warning)
+    );
+    for name in unset {
+        println!("    sauce set {}", out.name(name.as_str()));
     }
 }
 
@@ -295,6 +453,7 @@ fn confirm<'a>(
     changes: &'a [Change<'_>],
     pending: usize,
     declared: impl IntoIterator<Item = &'a Name>,
+    err: &Paint,
 ) -> io::Result<bool> {
     readers::print(
         changes.iter().map(|change| (change.name, &change.access)),
@@ -305,20 +464,7 @@ fn confirm<'a>(
         1 => "Apply reader changes and create 1 missing file?".to_owned(),
         count => format!("Apply reader changes and create {count} missing files?"),
     };
-    ask(&question)
-}
-
-/// Asks a yes or no question on the terminal, and gives `false` with no terminal.
-pub fn ask(question: &str) -> io::Result<bool> {
-    let mut stderr = io::stderr().lock();
-    if !(io::stdin().is_terminal() && stderr.is_terminal()) {
-        return Ok(false);
-    }
-    write!(stderr, "{question} [y/N] ")?;
-    stderr.flush()?;
-    let mut answer = String::new();
-    io::stdin().lock().read_line(&mut answer)?;
-    Ok(answer.trim() == "y")
+    say::ask(err, question, false)
 }
 
 fn step<'a>(

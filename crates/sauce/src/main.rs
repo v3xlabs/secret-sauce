@@ -1,8 +1,10 @@
 mod buffer;
 mod certificate;
+mod check;
 mod clipboard;
 mod color;
 mod complete;
+mod credential;
 mod edit;
 mod expire;
 mod files;
@@ -11,17 +13,21 @@ mod get;
 mod gpg;
 mod identity;
 mod import;
+mod issuer;
 mod make;
 mod manifest;
 mod manifest_cache;
 mod publish;
 mod readers;
 mod remove;
+mod revoke;
 mod rotate;
+mod say;
 mod search;
 mod set;
 mod spinner;
 mod status;
+mod update;
 
 use std::{
     borrow::Cow,
@@ -35,13 +41,13 @@ use std::{
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use clap_complete::{CompleteEnv, engine::ArgValueCompleter};
-use sauce::format::{self, Date};
+use sauce::format::{self, Date, Name};
 
 use crate::{
     color::{Color, Palette},
     get::Out,
     identity::Admin,
-    manifest::{Machines, ReadError, ReadManifests},
+    manifest::{Machines, ReadError, ReadManifests, Secret},
     set::Dates,
     spinner::Step,
     status::{Evaluator, Expiry, FactDates, StatusError},
@@ -89,6 +95,9 @@ enum Command {
         /// Approve a change of readers with no question, such as when stdin gives the value.
         #[arg(long)]
         yes: bool,
+        /// Send the value to no provider, and do not ask about it.
+        #[arg(long)]
+        no_network: bool,
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -109,11 +118,14 @@ enum Command {
         #[command(flatten)]
         identity: Identity,
     },
-    /// Make new values for the secrets that match a name or a pattern with `*`, and ask first for a pattern.
+    /// Make new values for the secrets that match a name or a pattern with `*`, and ask first for a pattern. A provider that makes tokens makes a new one, and the old one works until `sauce revoke --previous`.
     Rotate {
         /// A name, or a pattern where `*` stands for any text, such as 'sso/*'.
         #[arg(add = ArgValueCompleter::new(complete::patterns))]
         pattern: String,
+        /// Approve each request that makes or replaces a token with no question, such as with no terminal.
+        #[arg(long)]
+        yes: bool,
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -135,6 +147,43 @@ enum Command {
     },
     /// List what needs attention, one row for each problem, and with the private key of an admin also expiry and revoke.
     Status {
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        identity: Identity,
+    },
+    /// Ask the provider of each secret with an issuer whether it takes the value, for the secrets that match a name or a pattern with `*`, and write no file.
+    Check {
+        /// A name, or a quoted pattern where `*` stands for any text, such as 'github/*'.
+        #[arg(default_value = "*", add = ArgValueCompleter::new(complete::patterns))]
+        pattern: String,
+        /// Send each value with no question, which a command without a terminal needs.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        identity: Identity,
+    },
+    /// Bring the token of a secret to a changed issuer declaration, in place where the provider allows it, and keep its value.
+    Update {
+        #[arg(add = ArgValueCompleter::new(complete::names))]
+        name: String,
+        /// Print the plan, and send and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        identity: Identity,
+    },
+    /// Revoke the token of a secret at its provider for good, and keep the value with no token ID in its record.
+    Revoke {
+        #[arg(add = ArgValueCompleter::new(complete::names))]
+        name: String,
+        /// Revoke the token of the latest earlier value in git, such as after `sauce rotate` and a deploy.
+        #[arg(long)]
+        previous: bool,
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -261,6 +310,40 @@ fn date_cells(
     (set, expires, expiry_color)
 }
 
+/// The state of the file of `name`, and with the key of an admin its dates.
+fn row_mark(
+    evaluator: &mut Evaluator<'_>,
+    admin: bool,
+    root: &Path,
+    name: &Name,
+    secret: &Secret<'_>,
+) -> Result<(Mark, Option<FactDates>), StatusError> {
+    let path = root.join(&secret.definition.file);
+    if !admin {
+        let mark = if path.exists() {
+            Mark::Present
+        } else {
+            Mark::Missing
+        };
+        return Ok((mark, None));
+    }
+    match format::load(&path) {
+        Ok(text) => {
+            let findings = evaluator.check(name, &text, secret);
+            let mark = if !findings.problems.is_empty() {
+                Mark::Warning
+            } else if findings.no_reader {
+                Mark::NoReader
+            } else {
+                Mark::Present
+            };
+            Ok((mark, findings.dates))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Mark::Missing, None)),
+        Err(source) => Err(StatusError::Read { path, source }),
+    }
+}
+
 fn list(
     machines: &ReadManifests,
     root: &Path,
@@ -269,30 +352,17 @@ fn list(
     let secrets = machines.secrets()?;
     let admin = Admin::find_age(identity)?;
     let today = Date::today();
-    let mut evaluator = Evaluator::new(admin.as_ref(), machines.failures().is_some(), today);
+    let mut evaluator = Evaluator::new(
+        admin.as_ref(),
+        &secrets,
+        root,
+        machines.failures().is_some(),
+        today,
+    );
     let step = Step::secrets("Reading", secrets.len());
     let mut rows = Vec::new();
     for (name, secret) in &secrets {
-        let path = root.join(&secret.definition.file);
-        let (mark, dates) = match &admin {
-            None if path.exists() => (Mark::Present, None),
-            None => (Mark::Missing, None),
-            Some(_) => match format::load(&path) {
-                Ok(text) => {
-                    let findings = evaluator.check(name, &text, secret);
-                    let mark = if !findings.problems.is_empty() {
-                        Mark::Warning
-                    } else if findings.no_reader {
-                        Mark::NoReader
-                    } else {
-                        Mark::Present
-                    };
-                    (mark, findings.dates)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (Mark::Missing, None),
-                Err(source) => return Err(StatusError::Read { path, source }.into()),
-            },
-        };
+        let (mark, dates) = row_mark(&mut evaluator, admin.is_some(), root, name, secret)?;
         let (set, expires, expiry_color) = date_cells(dates, today);
         rows.push((
             [
@@ -304,6 +374,12 @@ fn list(
             ],
             mark,
             expiry_color,
+            // The type of an issuer has the color of its provider, so the tokens that a provider makes stand out.
+            secret
+                .definition
+                .issuer
+                .as_ref()
+                .map(|declaration| issuer::find(&declaration.r#type)),
         ));
     }
     drop(step);
@@ -312,13 +388,13 @@ fn list(
     for (width, cell) in widths.iter_mut().zip(HEADER) {
         *width = cell.len();
     }
-    for (cells, _, _) in &rows {
+    for (cells, ..) in &rows {
         for (width, cell) in widths.iter_mut().zip(cells) {
             *width = (*width).max(cell.len());
         }
     }
     let palette = Palette::stdout();
-    let folders = palette.folders(rows.iter().map(|(cells, _, _)| cells[0].as_ref()));
+    let out = say::Say::new(&secrets).out;
     let mut text = String::new();
     let [
         name_width,
@@ -332,18 +408,24 @@ fn list(
         text,
         "{name:name_width$}  {machines:machines_width$}  {made_by:made_by_width$}  {set:set_width$}  {expires:expires_width$}  {state}"
     )?;
-    for ([name, machines, made_by, set, expires], mark, expiry_color) in rows {
-        let (sign, color) = match mark {
-            Mark::Present => ("✓", Color::Green),
-            Mark::NoReader if evaluator.all_inaccessible() => ("✓", Color::Green),
-            Mark::Warning | Mark::NoReader => ("⚠", Color::Yellow),
-            Mark::Missing => ("✗", Color::Red),
+    for ([name, machines, made_by, set, expires], mark, expiry_color, issuer) in rows {
+        let sign = match mark {
+            Mark::Present => say::Mark::Done,
+            Mark::NoReader if evaluator.all_inaccessible() => say::Mark::Done,
+            Mark::Warning | Mark::NoReader => say::Mark::Warning,
+            Mark::Missing => say::Mark::Failed,
         };
         let name_padding = name_width - name.len();
+        let made_by_padding = made_by_width - made_by.len();
+        let made_by = match issuer {
+            Some(plugin) => out.brand(plugin, &made_by).to_string(),
+            None => made_by.into_owned(),
+        };
         write!(
             text,
-            "{}{:name_padding$}  {machines:machines_width$}  {made_by:made_by_width$}  {set:set_width$}  ",
-            folders.name(&name),
+            "{}{:name_padding$}  {machines:machines_width$}  {made_by}{:made_by_padding$}  {set:set_width$}  ",
+            out.name(&name),
+            "",
             ""
         )?;
         let padding = expires_width - expires.len();
@@ -352,7 +434,7 @@ fn list(
         } else {
             text.push_str(&expires);
         }
-        writeln!(text, "{:padding$}  {}", "", palette.paint(color, sign))?;
+        writeln!(text, "{:padding$}  {}", "", out.mark(sign))?;
     }
     io::stdout().write_all(text.as_bytes())?;
     evaluator.finish();
@@ -366,7 +448,7 @@ fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(exit) => exit,
         Err(error) => {
-            eprintln!("error: {error}");
+            say::error(&*error);
             ExitCode::FAILURE
         }
     }
@@ -414,6 +496,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             expires,
             issued,
             yes,
+            no_network,
             source,
             identity,
         } => {
@@ -425,7 +508,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 &name,
                 dates,
                 identity.file.as_deref(),
-                yes,
+                set::Choices {
+                    yes,
+                    network: !no_network,
+                    walked: false,
+                },
             )?)
         }
         Command::Expire {
@@ -455,6 +542,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Rotate {
             pattern,
+            yes,
             source,
             identity,
         } => {
@@ -464,6 +552,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 &root,
                 &pattern,
                 identity.file.as_deref(),
+                yes,
             )?)
         }
         Command::Remove {
@@ -483,6 +572,46 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Status { source, identity } => {
             let (machines, root) = source.load_read()?;
             status::status(&machines, &root, identity.file.as_deref())?;
+            return Ok(manifest_exit(&machines));
+        }
+        Command::Check {
+            pattern,
+            yes,
+            source,
+            identity,
+        } => {
+            let (machines, root) = source.load_read()?;
+            check::check(&machines, &root, &pattern, identity.file.as_deref(), yes)?;
+            return Ok(manifest_exit(&machines));
+        }
+        Command::Update {
+            name,
+            dry_run,
+            source,
+            identity,
+        } => {
+            let evaluate = if dry_run {
+                Machines::eval_read_only
+            } else {
+                Machines::eval
+            };
+            let (machines, root) = source.load(evaluate)?;
+            Ok(update::update(
+                &machines,
+                &root,
+                &name,
+                dry_run,
+                identity.file.as_deref(),
+            )?)
+        }
+        Command::Revoke {
+            name,
+            previous,
+            source,
+            identity,
+        } => {
+            let (machines, root) = source.load_read()?;
+            revoke::revoke(&machines, &root, &name, previous, identity.file.as_deref())?;
             return Ok(manifest_exit(&machines));
         }
         Command::Edit {

@@ -62,6 +62,11 @@ pub struct Update<'a> {
     pub public: Option<String>,
 }
 
+/// The lock of [`lock`] on a checkout, which holds until it drops.
+pub struct Lock {
+    _file: File,
+}
+
 /// How [`swap`] put a staged file in place.
 enum Swapped {
     /// A new file, which a rollback removes.
@@ -81,45 +86,50 @@ enum Old {
 impl Update<'_> {
     /// Fails when the file no longer holds the text that the writer read.
     fn check(&self) -> Result<(), PublishError> {
-        let found = match format::load(self.path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(PublishError::Read {
-                    path: self.path.to_owned(),
-                    source,
-                });
-            }
-        };
-        if found.as_deref() == self.read {
-            Ok(())
-        } else {
-            Err(PublishError::Changed {
-                path: self.path.to_owned(),
-            })
-        }
+        unchanged(self.path, self.read)
     }
 }
 
-/// Writes every update, or none of them.
-///
-/// Under the lock of [`lock`], it checks that no file changed since its writer read it, and then renames the new files in place.
-/// A failed rename puts back every file that this call already replaced, so a key pair and its public key change together.
+impl Lock {
+    /// Fails when the file at `path` no longer holds `read`, the text that the writer read, and `None` for a file that was absent.
+    ///
+    /// A writer that is about to change something outside the checkout, such as a token at a provider, checks its file here first, so that the change and the write happen under one lock.
+    #[expect(
+        clippy::unused_self,
+        reason = "the receiver shows that the caller holds the lock"
+    )]
+    pub fn check(&self, path: &Path, read: Option<&str>) -> Result<(), PublishError> {
+        unchanged(path, read)
+    }
+
+    /// Writes every update, or none of them, under this lock.
+    ///
+    /// It checks that no file changed since its writer read it, and then renames the new files in place.
+    /// A failed rename puts back every file that this call already replaced, so a key pair and its public key change together.
+    #[expect(
+        clippy::unused_self,
+        reason = "the receiver shows that the caller holds the lock"
+    )]
+    pub fn publish(&self, updates: &[Update<'_>]) -> Result<(), PublishError> {
+        updates.iter().try_for_each(Update::check)?;
+        replace(stage_all(updates)?)
+    }
+}
+
+/// Writes every update, or none of them, under the lock of [`lock`], with [`Lock::publish`].
 pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> {
     // With nothing to write, a read-only checkout stays as it is and gets no lock file.
     if updates.is_empty() {
         return Ok(());
     }
-    let _lock = lock(root)?;
-    updates.iter().try_for_each(Update::check)?;
-    replace(stage_all(updates)?)
+    lock(root)?.publish(updates)
 }
 
-/// Takes an exclusive lock on [`LOCK_FILE`] in the folder `root`, which holds until the file drops, so that one `sauce` at a time puts files in place.
+/// Takes an exclusive lock on [`LOCK_FILE`] in the folder `root`, which holds until the [`Lock`] drops, so that one `sauce` at a time puts files in place.
 ///
 /// The file opens for writing, because `flock` on NFS is a write lock that a read-only descriptor cannot take.
 /// One user at a time writes a checkout, so a lock file that this user cannot write stops the write.
-pub fn lock(root: &Path) -> Result<File, PublishError> {
+pub fn lock(root: &Path) -> Result<Lock, PublishError> {
     let path = root.join(LOCK_FILE);
     OpenOptions::new()
         .read(true)
@@ -127,8 +137,29 @@ pub fn lock(root: &Path) -> Result<File, PublishError> {
         .create(true)
         .truncate(false)
         .open(&path)
-        .and_then(|file| file.lock().map(|()| file))
+        .and_then(|file| file.lock().map(|()| Lock { _file: file }))
         .map_err(|source| PublishError::Lock { path, source })
+}
+
+/// Fails when the file at `path` no longer holds `read`.
+fn unchanged(path: &Path, read: Option<&str>) -> Result<(), PublishError> {
+    let found = match format::load(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(PublishError::Read {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    if found.as_deref() == read {
+        Ok(())
+    } else {
+        Err(PublishError::Changed {
+            path: path.to_owned(),
+        })
+    }
 }
 
 /// The `.pub` file next to the file of a key pair.

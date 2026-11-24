@@ -112,23 +112,24 @@
           manifests = pkgs.writeText "manifests.json" (
             builtins.toJSON (lib.mapAttrs (name: _: manifest name) example)
           );
-          longManifests = pkgs.writeText "long-manifests.json" (
-            builtins.toJSON (lib.mapAttrs (name: machine: if name == "notes" then
-              (machine.extendModules {
-                modules = [ { sauce.secrets."ddclient/api-token".maxLength = 4096; } ];
-              }).config.sauce.manifest
-            else manifest name) exampleFlake.nixosConfigurations)
-          );
+          # The manifests of every machine, with `module` added to `notes`.
+          notesManifests =
+            module:
+            pkgs.writeText "notes-manifests.json" (
+              builtins.toJSON (
+                lib.mapAttrs (
+                  name: machine:
+                  if name == "notes" then
+                    (machine.extendModules { modules = [ module ]; }).config.sauce.manifest
+                  else
+                    manifest name
+                ) exampleFlake.nixosConfigurations
+              )
+            );
+          longManifests = notesManifests { sauce.secrets."ddclient/api-token".maxLength = 4096; };
           # `hedgedoc/db-password` makes 40 to 48 characters and takes a value of up to `maxLength` bytes.
           boundManifests =
-            maxLength:
-            pkgs.writeText "bound-${toString maxLength}-manifests.json" (
-              builtins.toJSON (lib.mapAttrs (name: machine: if name == "notes" then
-                (machine.extendModules {
-                  modules = [ { sauce.secrets."hedgedoc/db-password".maxLength = maxLength; } ];
-                }).config.sauce.manifest
-              else manifest name) exampleFlake.nixosConfigurations)
-            );
+            maxLength: notesManifests { sauce.secrets."hedgedoc/db-password".maxLength = maxLength; };
           # `notes` also defines secrets with a prefix, for a token, a salt and a value that the prefix moves to a larger padding step.
           prefixManifests = pkgs.writeText "prefix-manifests.json" (
             builtins.toJSON (lib.mapAttrs (name: machine: if name == "notes" then
@@ -208,6 +209,29 @@
               }
             )
           );
+          # `notes` also declares `secret` with `issuer`.
+          issuerManifestsOf = secret: issuer: notesManifests { sauce.secrets.${secret}.issuer = issuer; };
+          issuerManifests = issuerManifestsOf "github/pat";
+          pat = import ./checks/github-pat.nix;
+          # `notes` also declares `homeassistant/token` with this issuer, and the address that it refers to.
+          homeAssistantManifests = notesManifests {
+            sauce.secrets."homeassistant/url".note = "The address of Home Assistant, such as https://home.example.org:8123";
+            sauce.secrets."homeassistant/token".issuer = import ./checks/home-assistant-token.nix;
+          };
+          cloudflareManifests = issuerManifestsOf "cloudflare/acme";
+          cloudflare = import ./checks/cloudflare-token.nix;
+          # `notes` also declares the Mattermost bot token of the example, its address, and the admin token that makes it.
+          mattermostManifests = notesManifests {
+            sauce.secrets."mattermost/url".note = "The address of the Mattermost server";
+            sauce.secrets."mattermost/admin-token".issuer = {
+              type = "mattermost-token";
+              url.secret = "mattermost/url";
+              days = 365;
+            };
+            sauce.secrets."notes_mattermost_token".issuer = import ./checks/mattermost-token.nix;
+          };
+          openrouterManifests = issuerManifestsOf "openrouter/acme";
+          openrouter = import ./checks/openrouter-key.nix;
 
           facts = [
             {
@@ -416,6 +440,36 @@
                 && !evaluates withContext;
               message = "sauce.identityFile takes a path on the machine, and a Nix path, a store path with or without context, or a string with store context fails the evaluation.";
             }
+            {
+              ok =
+                let
+                  # The issuer of `github/pat` in the manifest of notes, or null when the evaluation fails.
+                  issued =
+                    secret:
+                    let
+                      manifest = (exampleFlake.nixosConfigurations.notes.extendModules {
+                        modules = [ { sauce.secrets."github/pat" = secret; } ];
+                      }).config.sauce.manifest;
+                      result = builtins.tryEval (builtins.deepSeq manifest manifest.secrets."github/pat".issuer);
+                    in
+                    if result.success then result.value else null;
+                in
+                issued { issuer = pat; } == pat
+                && issued { issuer.type = "github-pat"; } == { type = "github-pat"; }
+                && issued { issuer = pat // { days = 0; }; } == null
+                && issued {
+                  issuer = pat;
+                  generator.keypair = "ssh-ed25519";
+                } == null
+                && issued {
+                  issuer = pat;
+                  once = {
+                    encoding = "hex";
+                    bytes = 16;
+                  };
+                } == null;
+              message = "An issuer reaches the manifest as it is declared, with every key of the plugin, and days below 1 or an issuer next to generator or once fails the evaluation.";
+            }
           ];
           failed = lib.filter (fact: !fact.ok) facts;
         in
@@ -439,6 +493,16 @@
             python -c 'from pathlib import Path; s = Path("secret.sauce.yaml").read_text(); i = s.index("      - X25519 ") + len("      - X25519 "); j = s.index(" ", i); Path("damaged.sauce.yaml").write_text(s[:i] + "AA" + s[j:])'
             python tools/sauce-decrypt.py damaged.sauce.yaml example/snakeoil/admin.key --print > actual
             cmp expected actual
+            # A file with an issuer is format 2, and the number is in the associated data, so a file that says 1 does not open.
+            cargo run --offline --quiet --example decrypt_fixture -- example/snakeoil/admin.key issuer > issued.sauce.yaml
+            head -n 1 issued.sauce.yaml | grep -x 'sauce: 2'
+            python tools/sauce-decrypt.py issued.sauce.yaml example/snakeoil/admin.key > actual
+            printf 'name: test/secret\nversion: 4\nset: 2026-11-10\nissued: 2026-11-01\nexpires: 2027-02-10\nissuer: home-assistant-token %s 0123456789abcdef0123456789abcdef\ninput: url home/url 3\nformerly: old/name\nrevoke: true\nlength: 13\n' \
+              0909090909090909090909090909090909090909090909090909090909090909 > expected
+            cmp expected actual
+            sed -i '1s/^sauce: 2$/sauce: 1/' issued.sauce.yaml
+            if python tools/sauce-decrypt.py issued.sauce.yaml example/snakeoil/admin.key > actual; then exit 1; fi
+            test ! -s actual
             python -c 'from pathlib import Path; s = Path("secret.sauce.yaml").read_bytes(); Path("crlf.sauce.yaml").write_bytes(s.replace(b"\n", b"\r\n"))'
             if python tools/sauce-decrypt.py crlf.sauce.yaml example/snakeoil/admin.key > actual; then exit 1; fi
             test ! -s actual
@@ -534,7 +598,7 @@
                 SAUCE_IDENTITY=example/snakeoil/admin.key sauce list $flags 2> stderr | tee with
                 test ! -s stderr
                 [[ $(grep -c '✓$' with) -eq 7 ]]
-                grep -E '^ddclient/api-token +notes +set +(today|1d ago) +in (9|10)d +⚠$' with
+                grep -E '^ddclient/api-token +notes +set +(today|1d ago) +in (9|10)d +!$' with
                 grep -E '^restic/password +notes,offsite +once alphanum, 40<48 +(today|1d ago) +✓$' with
                 if sauce list $flags --identity example/snakeoil/missing.key; then
                   exit 1
@@ -596,13 +660,14 @@
                   'db    fixture   once hex, 16 B                ✗' \
                   | cmp - short
 
-                # The flake of a dry run has an input that needs a lock file, which a run that removes writes and a dry run leaves out.
+                # The flake of a dry run has an input that needs a lock file, which a run that removes writes, and a dry run and sauce list leave out.
                 mkdir "$TMPDIR/dep"
                 printf '{ outputs = _: { }; }\n' > "$TMPDIR/dep/flake.nix"
                 sed -i "s|outputs = { self }:|inputs.dep.url = \"path:$TMPDIR/dep\"; outputs = { self, ... }:|" flake.nix
                 git add flake.nix
                 cp "$TMPDIR/checkout/example/secrets/sso/miniflux.sauce.yaml" leftover.sauce.yaml
                 sauce remove sso/miniflux --dry-run | grep -F leftover.sauce.yaml
+                sauce list > /dev/null 2>&1
                 test ! -e flake.lock
                 test -e leftover.sauce.yaml
                 sauce remove sso/miniflux --yes
@@ -874,7 +939,7 @@
                 [[ $(value ntfy/token) == tk_imported ]]
 
                 jq '.notes.secrets."ntfy/wide".generator.prefix = "ak_"' ${prefixManifests} > changed.json
-                sauce status --manifest changed.json | grep -F 'was made by a declaration other than `generator encoding=alphanum min=253 max=253 prefix="ak_"`'
+                sauce status --manifest changed.json | grep -E '^! ntfy/wide +generator changed +sauce rotate ntfy/wide$'
                 touch $out
               '';
           readers =
@@ -893,6 +958,8 @@
                 flags="--manifest ${manifests}"
                 wider="--manifest ${widerManifests}"
                 export SAUCE_IDENTITY=example/snakeoil/admin.key
+                # `script` gives sauce a terminal, which gets colors, and the greps read plain text.
+                export NO_COLOR=1
                 files() { find example/secrets -type f | sort | xargs sha256sum; }
                 sauce generate $flags
                 printf token | sauce set ddclient/api-token $flags
@@ -903,7 +970,9 @@
                 These readers change. A key that gets access learns a value that exists:
                   offsite (age) age1gxja8jf28w6scdug3ncevhr929uht3qggyhuptedv7sghn52ug4sqzqgt8  gets 1
                     └─ ddclient/api-token
-                error: reader changes not approved; no files changed, and --yes approves them with no terminal
+                error: reader changes not approved
+                hint: add --yes to approve them with no terminal
+                Nothing changed.
                 EOF
                 diff before <(files)
                 if script -qec "sauce set ddclient/api-token $wider" /dev/null <<< n > refused; then exit 1; fi
@@ -911,7 +980,7 @@
                 diff before <(files)
 
                 script -qec "sauce set ddclient/api-token $wider" /dev/null <<< $'y\ntoken' > approved
-                grep -F 'set ddclient/api-token, version 2' approved
+                grep -F '✓ Saved ddclient/api-token (v2)' approved
                 [[ $(sauce get ddclient/api-token --print $wider --identity example/snakeoil/offsite.key) == token ]]
 
                 printf token | sauce set ddclient/api-token --yes $flags 2> error > out
@@ -920,7 +989,7 @@
                   offsite (age) age1gxja8jf28w6scdug3ncevhr929uht3qggyhuptedv7sghn52ug4sqzqgt8  loses 1
                     └─ ddclient/api-token
                 EOF
-                grep -x 'ddclient/api-token is marked revoke, because the value is the same and a former reader knows it' out
+                grep -x '! ddclient/api-token is marked revoke: the value is the same, and a former reader knows it' out
                 sauce get ddclient/api-token $flags | grep -x 'revoke: a former reader knows this value'
 
                 script -qec "sauce set ddclient/api-token $wider" /dev/null <<< $'y\ntoken' > approved
@@ -947,13 +1016,19 @@
                 cd checkout
                 flags="--manifest ${manifests}"
                 export SAUCE_IDENTITY=example/snakeoil/admin.key
+                # `script` gives sauce a terminal, which gets colors, and the greps read plain text.
+                export NO_COLOR=1
                 sauce generate $flags
                 files() { find example/secrets -type f | sort | xargs sha256sum; }
 
                 files > before
                 hedgedoc=$(sauce get sso/hedgedoc --print $flags)
                 miniflux=$(sauce get sso/miniflux --print $flags)
-                echo y | sauce rotate 'sso/*' $flags
+                # A pattern asks first, and with no terminal it takes --yes in place of the answer.
+                if sauce rotate 'sso/*' $flags < /dev/null 2> error; then exit 1; fi
+                grep -F -- '--yes' error
+                diff before <(files)
+                sauce rotate 'sso/*' --yes $flags
                 files > after
                 diff <(sed 's/^[0-9a-f]* *//' before) <(sed 's/^[0-9a-f]* *//' after)
                 grep -vxFf before after | sed 's/^[0-9a-f]* *//' > changed
@@ -968,7 +1043,7 @@
 
                 lastyear=$(( $(date +%Y) - 1 ))-06-01
                 printf token | sauce set ddclient/api-token --expires $lastyear $flags
-                sauce status $flags | grep -E "^ddclient/api-token +expired on $lastyear"
+                sauce status $flags | grep -E "^✗ ddclient/api-token +expired [0-9]+ days ago +sauce set ddclient/api-token$"
 
                 # Only the date changes, and every other fact and the value stay.
                 soon=$(date -u -d '+90 days' +%F)
@@ -1014,12 +1089,12 @@
 
                 files > before
                 sauce generate --dry-run --manifest ${widerManifests} --identity example/snakeoil/missing.key </dev/null > preview
-                grep -Fx 're-encrypted ddclient/api-token' preview
+                grep -Fx '✓ Re-encrypted ddclient/api-token' preview
                 diff before <(files)
 
                 script -qec "sauce generate --manifest ${widerManifests}" /dev/null <<< y
                 script -qec "sauce generate $flags" /dev/null <<< y
-                printf edited-token | sauce set ddclient/api-token $flags | grep -x 'ddclient/api-token is marked revoke, because the value is the same and a former reader knows it'
+                printf edited-token | sauce set ddclient/api-token $flags | grep -x '! ddclient/api-token is marked revoke: the value is the same, and a former reader knows it'
 
                 printf '%s\n' sso/hedgedoc sso/miniflux | diff - <(sauce search sso $flags)
                 if copied=$(sauce get sso/hedgedoc --copy $flags); then
@@ -1112,7 +1187,7 @@
                 export SAUCE_IDENTITY=example/snakeoil/admin.key
                 sauce generate $flags
                 printf token | sauce set ddclient/api-token $flags
-                sauce status $flags | grep -x 'Nothing needs attention.'
+                sauce status $flags | grep -x '✓ Nothing needs attention.'
 
                 # The first character of `value` changes and the file keeps its size, so only the tag of `value` tells.
                 file=example/secrets/hedgedoc/db-password.sauce.yaml
@@ -1122,10 +1197,10 @@
 
                 sauce status $flags > out || true
                 cat out
-                grep -E '^hedgedoc/db-password +cannot be opened: .*does not decrypt' out
+                grep -E '^✗ hedgedoc/db-password +cannot be opened: .*does not decrypt' out
                 sauce list $flags > out || true
                 cat out
-                grep -E '^hedgedoc/db-password .*⚠$' out
+                grep -E '^hedgedoc/db-password .*!$' out
                 if sauce get hedgedoc/db-password $flags 2> out; then exit 1; fi
                 grep -F 'does not decrypt' out
                 touch $out
@@ -1171,17 +1246,31 @@
 
                 # A writer that read the file before another writer changed it writes nothing.
                 mkfifo answer
+                # `script` gives sauce a terminal, which gets colors, and the greps read plain text.
+                export NO_COLOR=1
                 script -qec "sauce set ddclient/api-token $flags" /dev/null < answer > stale 2>&1 &
                 stale=$!
                 exec 8> answer
-                for _ in $(seq 100); do grep -q 'Value of' stale && break; sleep 0.1; done
-                grep -q 'Value of' stale
+                for _ in $(seq 100); do grep -qF '? ddclient/api-token:' stale && break; sleep 0.1; done
+                grep -qF '? ddclient/api-token:' stale
                 printf three | sauce set ddclient/api-token $flags
                 echo four >&8
                 exec 8>&-
                 if wait $stale; then exit 1; fi
                 grep -F 'example/secrets/ddclient/api-token.sauce.yaml changed after sauce read it, and nothing was written' stale
                 [[ $(value) == three ]]
+                test -z "$(find example/secrets -name '*.new' -o -name '*.old')"
+
+                # A rotation of generated secrets writes all of their files or none: the .pub file of the key pair, which comes last, is a folder, so its replacement fails after the others went in place, and they go back.
+                generated="backup/ssh-key hedgedoc/db-password hedgedoc/session-secret kanidm/idm-admin-password sso/hedgedoc sso/miniflux"
+                values() { for name in $generated; do sauce get $name --print $flags; echo; done; }
+                values > before
+                rm example/secrets/backup/ssh-key.pub
+                mkdir example/secrets/backup/ssh-key.pub
+                if sauce rotate '*' --yes $flags > rotated 2>&1; then exit 1; fi
+                cat rotated
+                grep -F 'example/secrets/backup/ssh-key.pub' rotated
+                values | diff before -
                 test -z "$(find example/secrets -name '*.new' -o -name '*.old')"
                 touch $out
               '';
@@ -1392,6 +1481,330 @@
                 [[ $(value ddclient/keep) == other-value ]]
                 touch $out
               '';
+          issuers =
+            pkgs.runCommand "sauce-issuers"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.jq
+                  pkgs.util-linux
+                  pkgs.python3
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                flags="--manifest ${issuerManifests pat}"
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                # `script` gives sauce a terminal, which gets colors, and the greps read plain text.
+                export NO_COLOR=1
+                file=example/secrets/github/pat.sauce.yaml
+                token=github_pat_example
+                files() { find example/secrets -type f | sort | xargs sha256sum; }
+
+                sauce generate $flags | grep -F 'sauce set github/pat'
+                sauce list $flags 2> /dev/null | grep -E '^github/pat +notes +github-pat '
+
+                # --no-network keeps the check offline, so a value from a terminal is saved with no request.
+                script -qec "sauce set github/pat --no-network $flags" /dev/null <<< "$token" > hint
+                if grep -F 'api.github.com' hint; then exit 1; fi
+                head -n 1 $file | grep -x 'sauce: 2'
+                sauce get github/pat $flags > facts
+                grep -x "expires: $(date -u -d '+90 days' +%F)" facts
+                grep -x 'made by: sauce set, for the github-pat issuer' facts
+                [[ $(sauce get github/pat --print $flags) == "$token" ]]
+
+                # The command names the secret, so sauce set sends the value to GitHub with no question; the sandbox has no network, so the request fails, and nothing changes.
+                files > before
+                if script -qec "sauce set github/pat $flags" /dev/null <<< "$token" > sent; then exit 1; fi
+                grep -F '→ Checking' sent
+                diff before <(files)
+
+                # With no terminal a check needs --yes, and a name with no issuer, or a pattern that matches none, is refused.
+                if sauce check $flags; then exit 1; fi
+                if sauce check hedgedoc/db-password --yes $flags; then exit 1; fi
+                if sauce check 'hedgedoc/*' --yes $flags; then exit 1; fi
+                diff before <(files)
+
+                # A value of another shape changes no file, and --expires comes before days.
+                if printf ghp_abcdef | sauce set github/pat $flags; then exit 1; fi
+                diff before <(files)
+                printf %s "$token" | sauce set github/pat --expires 2030-01-02 $flags
+                sauce get github/pat $flags | grep -x 'expires: 2030-01-02'
+
+                # A changed declaration shows in status until the next sauce set.
+                changed="--manifest ${issuerManifests (pat // { days = 60; })}"
+                sauce status $changed | grep -E '^! github/pat .*sauce set github/pat$'
+                # The same token keeps the date it had, because GitHub did not renew it.
+                printf %s "$token" | sauce set github/pat $changed
+                sauce get github/pat $changed | grep -x 'expires: 2030-01-02'
+                printf %s "''${token}2" | sauce set github/pat $changed
+                sauce get github/pat $changed | grep -x "expires: $(date -u -d '+60 days' +%F)"
+                if sauce status $changed | grep -F github/pat; then exit 1; fi
+                printf %s "$token" | sauce set github/pat --issued 2026-01-01 $changed
+                sauce get github/pat $changed | grep -x 'expires: 2026-03-02'
+
+                # A value set before its secret had an issuer is a format 1 file that shows in status, and sauce edit leaves an issuer secret to sauce set.
+                jq 'del(.notes.secrets."github/pat".issuer)' ${issuerManifests pat} > plain.json
+                printf 'plain text' | sauce set github/pat --manifest plain.json
+                head -n 1 $file | grep -x 'sauce: 1'
+                sauce status $flags | grep -E '^! github/pat '
+                if EDITOR=true sauce edit github/pat $flags; then exit 1; fi
+
+                # Every command refuses a declaration that the plugin cannot use, a reference that it does not read, and an issuer next to a generator.
+                refused() {
+                  jq "$1" ${issuerManifests pat} > refused.json
+                  if sauce list --manifest refused.json > /dev/null; then exit 1; fi
+                }
+                refused '.notes.secrets."github/pat".issuer.days = 400'
+                refused '.notes.secrets."github/pat".issuer.type = "gitlab-pat"'
+                refused '.notes.secrets."github/pat".issuer.account = { secret: "hedgedoc/db-password" }'
+                refused '.notes.secrets."github/pat".issuer.account = { secret: "github/owner" }'
+                refused '.notes.secrets."github/pat".generator = { keypair: "ssh-ed25519" }'
+
+                # A provider that makes no token rotates nothing.
+                if sauce rotate github/pat $flags; then exit 1; fi
+
+                # A Home Assistant token refers to its address, which sauce set asks for first on a terminal, and keeps the version of.
+                ha="--manifest ${homeAssistantManifests}"
+                sauce generate $ha | grep -A1 -F 'sauce set homeassistant/url' | grep -F 'sauce set homeassistant/token'
+                b64() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+                hass="$(printf '{"alg":"HS256","typ":"JWT"}' | b64).$(printf '{"iss":"5d6f2a","iat":1764000000,"exp":2079360000}' | b64).$(head -c 32 /dev/zero | tr '\0' x | b64)"
+                files > before
+                if printf %s "$hass" | sauce set homeassistant/token $ha; then exit 1; fi
+                if script -qec "sauce set homeassistant/token $ha" /dev/null <<< 'http://home.example.org' > /dev/null; then exit 1; fi
+                diff before <(files)
+                # A chain that stops after it wrote the address keeps that file.
+                if python ${./checks/pty-answers.py} $'https://home.example.org:8123\nghp_abcdef' sauce set homeassistant/token $ha > stopped; then exit 1; fi
+                test -e example/secrets/homeassistant/url.sauce.yaml
+                test ! -e example/secrets/homeassistant/token.sauce.yaml
+                rm example/secrets/homeassistant/url.sauce.yaml
+                diff before <(files)
+
+                python ${./checks/pty-answers.py} $'https://home.example.org:8123\n'"$hass" sauce set homeassistant/token $ha > chain || { cat chain; exit 1; }
+                test -e example/secrets/homeassistant/url.sauce.yaml
+                sauce get homeassistant/token $ha | grep -x 'expires: 2035-11-22'
+
+                # A new address marks the token in status until the next sauce set of the token.
+                if sauce status $ha | grep -F homeassistant/token; then exit 1; fi
+                printf https://ha.example.org | sauce set homeassistant/url $ha
+                sauce status $ha | grep -E '^! homeassistant/token '
+                printf %s "$hass" | sauce set homeassistant/token $ha
+                if sauce status $ha | grep -F homeassistant/token; then exit 1; fi
+
+                # A stored address that is not one stops the token before its plugin or the terminal sees it, and sauce edit refuses one.
+                jq 'del(.notes.secrets."homeassistant/token".issuer)' ${homeAssistantManifests} > plain.json
+                printf 'http://stored.example.org' | sauce set homeassistant/url --manifest plain.json
+                if printf %s "$hass" | sauce set homeassistant/token $ha > out 2> error; then exit 1; fi
+                if grep -F stored.example.org out error; then exit 1; fi
+                mkdir -m 700 /dev/shm/issuers
+                echo 'printf http://edited.example.org > "$1"' > editor
+                files > before
+                if XDG_RUNTIME_DIR=/dev/shm/issuers EDITOR="sh $PWD/editor" sauce edit homeassistant/url $ha; then exit 1; fi
+                diff before <(files)
+
+                # cloudflare-token: after the manual steps, sauce set sends the pasted token to Cloudflare with no question; the sandbox has no network, so the request fails, and nothing changes.
+                cf="--manifest ${cloudflareManifests cloudflare}"
+                cftoken="cfut_$(printf 'a%.0s' $(seq 48))"
+                files > before
+                if python ${./checks/pty-answers.py} $'\n'"$cftoken" sauce set cloudflare/acme $cf > made; then exit 1; fi
+                grep -F '→ Checking' made
+                diff before <(files)
+                printf %s "$cftoken" | sauce set cloudflare/acme $cf
+                sauce get cloudflare/acme $cf | grep -x "expires: $(date -u -d '+90 days' +%F)"
+
+                # sauce update plans with no network, and an update, a revoke or a rotation needs what only the provider and a credential give.
+                files > before
+                sauce update cloudflare/acme --dry-run $cf
+                changedCf="--manifest ${cloudflareManifests (cloudflare // { permissions = [ "Zone Read" ]; })}"
+                sauce update cloudflare/acme --dry-run $changedCf
+                if sauce update cloudflare/acme $changedCf; then exit 1; fi
+                if sauce revoke cloudflare/acme $cf; then exit 1; fi
+                if sauce rotate cloudflare/acme $cf; then exit 1; fi
+                diff before <(files)
+
+                # Every command refuses a bound that cannot hold a token that the provider makes, before any token is made.
+                jq '.notes.secrets."cloudflare/acme".maxLength = 32' ${cloudflareManifests cloudflare} > short.json
+                if sauce list --manifest short.json > /dev/null; then exit 1; fi
+
+                # A Mattermost bot token comes after its address and the token of its admin in one sauce set, at a stand-in for the server on 127.0.0.1.
+                mm="--manifest ${mattermostManifests}"
+                admin=a0dm1na0dm1na0dm1na0dm1na0
+                python ${./checks/mattermost-stub.py} mm.port $admin 11.10.0.12345.0a1b2c.false 2> mm.log &
+                stub=$!
+                until test -s mm.port; do sleep 0.1; done
+                url="http://127.0.0.1:$(cat mm.port)"
+                bot=example/secrets/notes_mattermost_token.sauce.yaml
+                created() { grep -c '^POST /api/v4/users/bbbbbbbbbbbbbbbbbbbbbbbbbb/tokens$' mm.log || true; }
+                rotated() { grep -c '^POST /api/v4/users/tokens/rotate$' mm.log || true; }
+                # Each answer goes out once its prompt shows, because `script` loses input that it writes ahead of a hidden prompt after the first one.
+                python ${./checks/pty-answers.py} "$url"$'\n\n'"$admin" sauce set notes_mattermost_token $mm > chain || { cat chain mm.log; exit 1; }
+                test -e example/secrets/mattermost/url.sauce.yaml
+                test -e example/secrets/mattermost/admin-token.sauce.yaml
+                test -e $bot
+                grep -Fx 'GET /api/v4/system/ping' mm.log
+                # The admin token that sauce asked for makes the bot token, with no more question.
+                [[ $(created) -eq 1 ]]
+                sauce get notes_mattermost_token $mm | grep -x "expires: $(date -u -d '+90 days' +%F)"
+                sauce check notes_mattermost_token --yes $mm
+                # A pattern asks once for the whole batch, and a request goes out only after y.
+                requests() { grep -c '^GET /api/v4/users/me$' mm.log || true; }
+                seen=$(requests)
+                for answer in n ""; do
+                  python ${./checks/pty-answers.py} "$answer" sauce check 'notes_*' $mm > batch || { cat batch; exit 1; }
+                  [[ $(grep -c '^? ' batch) -eq 1 ]]
+                  [[ $(requests) -eq $seen ]]
+                done
+                python ${./checks/pty-answers.py} y sauce check 'notes_*' $mm > batch || { cat batch; exit 1; }
+                [[ $(requests) -eq $((seen + 1)) ]]
+                # A check reads the address and the token, and never opens the token of the admin.
+                mv example/secrets/mattermost/admin-token.sauce.yaml admin.bak
+                sauce check notes_mattermost_token $mm < /dev/null
+                mv admin.bak example/secrets/mattermost/admin-token.sauce.yaml
+
+                # From server 11.10 a rotation gives the token a new value in place, and sauce revoke revokes it.
+                # The command names the secret, so neither asks, also with no terminal.
+                sauce rotate notes_mattermost_token $mm < /dev/null
+                [[ $(rotated) -eq 1 && $(created) -eq 1 ]]
+                sauce get notes_mattermost_token $mm | grep -x 'version: 2'
+                sauce check notes_mattermost_token $mm < /dev/null
+                # A checkout whose root cannot take the lock file sends no change to the provider: the lock comes after the questions and before the request.
+                changes() { grep -c '^POST' mm.log || true; }
+                sent=$(changes)
+                rm -f .sauce.lock
+                chmod a-w .
+                if sauce rotate notes_mattermost_token $mm < /dev/null 2> error; then exit 1; fi
+                grep -F '.sauce.lock' error
+                if sauce revoke notes_mattermost_token $mm < /dev/null 2> error; then exit 1; fi
+                grep -F '.sauce.lock' error
+                chmod u+w .
+                [[ $(changes) -eq $sent ]]
+                # A changed declaration makes a new token, because a roll keeps the owner and the settings of the old one.
+                jq '.notes.secrets."notes_mattermost_token".issuer.days = 60' ${mattermostManifests} > days.json
+                sauce rotate notes_mattermost_token --manifest days.json < /dev/null
+                [[ $(rotated) -eq 1 && $(created) -eq 2 ]]
+                sauce get notes_mattermost_token $mm > facts
+                grep -x 'version: 3' facts
+                grep -x "expires: $(date -u -d '+60 days' +%F)" facts
+                sauce revoke notes_mattermost_token $mm < /dev/null
+                grep -Fx 'POST /api/v4/users/tokens/revoke' mm.log
+                if sauce check notes_mattermost_token $mm < /dev/null; then exit 1; fi
+                # The record of a revoked token names no token, so the next rotation makes a new one and rolls nothing.
+                sauce rotate notes_mattermost_token $mm < /dev/null
+                [[ $(rotated) -eq 1 && $(created) -eq 3 ]]
+                sauce get notes_mattermost_token $mm | grep -x 'version: 4'
+
+                # A new version of the address keeps the token away from the server until it is confirmed on a terminal, which --yes does not do.
+                printf %s "$url/" | sauce set mattermost/url --no-network $mm
+                requests=$(wc -l < mm.log)
+                if sauce check notes_mattermost_token --yes $mm; then exit 1; fi
+                [[ $(wc -l < mm.log) -eq $requests ]]
+
+                # On a terminal, sauce generate offers sauce set for each secret with an issuer and no value, in the order of the references.
+                rm example/secrets/mattermost/admin-token.sauce.yaml $bot
+                # A refused value skips its secret, and the walk goes on to the next one.
+                python ${./checks/pty-answers.py} $'y\n\nnot-a-token\nn' sauce generate $mm > walk || { cat walk; exit 1; }
+                test ! -e example/secrets/mattermost/admin-token.sauce.yaml
+                grep -F 'Set up notes_mattermost_token?' walk
+                grep -F 'sauce set mattermost/admin-token' walk
+                # Enter takes the default, which sets the secret up.
+                python ${./checks/pty-answers.py} $'\n\n'"$admin"$'\nn' sauce generate $mm > walk || { cat walk; exit 1; }
+                test -e example/secrets/mattermost/admin-token.sauce.yaml
+                grep -F 'sauce set notes_mattermost_token' walk
+                if grep -F 'sauce set mattermost/admin-token' walk; then exit 1; fi
+                # With no terminal it asks nothing and lists the secret.
+                sauce generate $mm < /dev/null > listed
+                if grep -F 'Set up' listed; then exit 1; fi
+                grep -F 'sauce set notes_mattermost_token' listed
+                kill $stub
+
+                # openrouter-key: sauce set asks for a management key, then offers a link, and the pasted key goes to OpenRouter with no question; the sandbox has no network, so the request fails, and nothing changes.
+                or="--manifest ${openrouterManifests openrouter}"
+                orkey="sk-or-v1-$(printf 'a%.0s' $(seq 64))"
+                files > before
+                if python ${./checks/pty-answers.py} $'\nn\n'"$orkey" sauce set openrouter/acme $or > made; then exit 1; fi
+                grep -F '→ Checking' made
+                # The answer n to the link prints none.
+                if grep -F 'https://openrouter.ai/auth' made; then exit 1; fi
+                diff before <(files)
+                printf %s "$orkey" | sauce set openrouter/acme $or
+                sauce get openrouter/acme $or | grep -x "expires: $(date -u -d '+90 days' +%F)"
+
+                # The answer y to the link prints it, and an empty code leaves the key to paste by hand.
+                if python ${./checks/pty-answers.py} $'\ny\n\n'"$orkey" sauce set openrouter/acme $or > linked; then exit 1; fi
+                grep -F 'https://openrouter.ai/auth' linked
+                grep -F '→ Checking' linked
+
+                # sauce update plans a changed limit in place with no network, and with no ref an update, a revoke and a rotation stop before they ask for a management key.
+                files > before
+                sauce update openrouter/acme --dry-run $or
+                changedOr="--manifest ${openrouterManifests (openrouter // { limit = 50; })}"
+                sauce update openrouter/acme --dry-run $changedOr
+                if sauce update openrouter/acme $changedOr; then exit 1; fi
+                if sauce revoke openrouter/acme $or; then exit 1; fi
+                if sauce rotate openrouter/acme $or; then exit 1; fi
+                diff before <(files)
+
+                # sauce status names the fix that sauce update plans: a new limit changes the key in place, and a new lifetime of a key with an issue date needs a new key.
+                printf %s "$orkey" | sauce set openrouter/acme --issued "$(date -u +%F)" $or
+                sauce status $changedOr | grep -E '^! openrouter/acme .*sauce update openrouter/acme$'
+                daysOr="--manifest ${openrouterManifests (openrouter // { days = 30; })}"
+                sauce status $daysOr | grep -E '^! openrouter/acme .*sauce set openrouter/acme$'
+
+                # A declaration can name the secret that holds the management key.
+                jq '.notes.secrets."openrouter/acme".issuer.credential = { secret: "ddclient/api-token" }' ${openrouterManifests openrouter} > credential.json
+                sauce list --manifest credential.json > /dev/null
+                touch $out
+              '';
+          # npm reads the flags of the printed line with no network and no login, so `npm config ls` shows what `npm token create` would take from them.
+          npm-token =
+            pkgs.runCommand "sauce-npm-token"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.jq
+                  pkgs.nodejs
+                  pkgs.util-linux
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                export HOME="$TMPDIR/home" SAUCE_IDENTITY=example/snakeoil/admin.key
+                # `script` gives sauce a terminal, which gets colors, and the greps read plain text.
+                export NO_COLOR=1
+                mkdir "$HOME"
+
+                script -qec "sauce set npm/publish --manifest ${issuerManifestsOf "npm/publish" (import ./checks/npm-token.nix)}" /dev/null <<< npm_example0123456789 | tr -d '\r' > hint
+                cat hint
+                grep -F 'npm login --registry=https://registry.npmjs.org/' hint
+                grep -F 'Open a folder with no .npmrc' hint
+                [[ $(grep -c 'npm token create' hint) -eq 1 ]]
+                line=$(grep -o 'npm token create .*' hint)
+
+                # An .npmrc with the options that the declaration leaves out.
+                printf '%s\n' registry=https://registry.example.test/ packages-all=true orgs-permission=read-write cidr=10.0.0.0/8 bypass-2fa=true > .npmrc
+                npm config ls -l --json | jq -e '.registry == "https://registry.example.test/" and ."packages-all" == true and ."orgs-permission" == "read-write" and .cidr == ["10.0.0.0/8"] and ."bypass-2fa" == true' > /dev/null
+
+                # The shell reads the line as a user would paste it, and npm parses the flags that it leaves.
+                eval "npm config ls -l --json ''${line#npm token create }" > parsed.json
+                jq -e '
+                  .registry == "https://registry.npmjs.org/"
+                  and .name == "npm/publish"
+                  and .packages == ["@example/notes"]
+                  and ."packages-and-scopes-permission" == "read-write"
+                  and .expires == 90
+                  and ."packages-all" == false
+                  and ."orgs-permission" == null
+                  and ."bypass-2fa" == false
+                  and all((.cidr // [])[]; . == null)
+                ' parsed.json
+                touch $out
+              '';
           import =
             pkgs.runCommand "sauce-import"
               {
@@ -1592,7 +2005,7 @@
                 value=$(sauce get hedgedoc/db-password --print $wideFlags --identity $admin)
                 sauce generate $flags --identity $admin < /dev/null > out
                 cat out
-                grep -x 're-encrypted hedgedoc/db-password' out
+                grep -x '✓ Re-encrypted hedgedoc/db-password' out
                 [[ $(stored) -eq 272 ]]
                 [[ $(sauce get hedgedoc/db-password --print $flags --identity $admin) == "$value" ]]
 
@@ -1980,10 +2393,10 @@
 
                 # A list and a status count the subkey fingerprint as the reader that the manifests declare, and the files of the primary fingerprint as another reader.
                 sauce status $subflags --identity $admin > status
-                if grep -E '^ddclient/api-token ' status; then
+                if grep -E '^. ddclient/api-token ' status; then
                   exit 1
                 fi
-                grep -E '^backup/ssh-key +has other readers' status
+                grep -E '^! backup/ssh-key +readers changed +sauce generate$' status
                 sauce list $subflags --identity $admin > list
                 grep -E '^ddclient/api-token .* ✓$' list
                 # gpg lists the session key packet and then exits 2 on the encrypted data, which it cannot parse without the key.

@@ -1,8 +1,9 @@
 use std::{env, fs};
 
 use age::x25519::Identity;
-use sauce::format::{Facts, Key, Reader, Value, write};
+use sauce::format::{Facts, InputVersion, Issuer, Key, Reader, Value, write};
 
+/// Prints a file for the key file of the first argument, and with `issuer` as the second argument a file of format 2.
 fn main() {
     let key = fs::read_to_string(env::args().nth(1).expect("a key file path"))
         .expect("the key file is readable");
@@ -12,12 +13,23 @@ fn main() {
         .expect("the key file has an identity")
         .parse()
         .expect("a valid identity");
+    let issuer = env::args().nth(2).as_deref() == Some("issuer");
     let facts = Facts {
         version: 4,
         set: "2026-11-10".parse().expect("a valid date"),
         issued: Some("2026-11-01".parse().expect("a valid date")),
         expires: Some("2027-02-10".parse().expect("a valid date")),
-        generator: Some([7; 32]),
+        generator: (!issuer).then_some([7; 32]),
+        issuer: issuer.then(|| {
+            Issuer::new("home-assistant-token", [9; 32])
+                .expect("a valid issuer type")
+                .with_inputs(vec![
+                    InputVersion::new("url", "home/url".parse().expect("a valid name"), 3)
+                        .expect("a valid key"),
+                ])
+                .with_reference("0123456789abcdef0123456789abcdef")
+                .expect("a valid ref")
+        }),
         formerly: vec!["old/name".parse().expect("a valid name")],
         revoke: true,
     };

@@ -11,6 +11,7 @@ use sauce::format::{self, Key, Name, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::issuer::{Declaration, IssuerError};
 use crate::make::{LARGEST, Recipe};
 use crate::spinner::Step;
 
@@ -105,6 +106,10 @@ pub enum RuleError {
         #[source]
         source: sauce::ssh::KeyError,
     },
+    #[error("secret {0} has issuer and also generator or once; a secret can have only one of them")]
+    IssuerWithRecipe(Name),
+    #[error(transparent)]
+    Issuer(#[from] IssuerError),
 }
 
 /// A folder on the way to the file of a secret, which a write of that file must not go through.
@@ -127,6 +132,8 @@ pub struct Definition {
     pub file: PathBuf,
     pub generator: Option<Generator>,
     pub once: Option<Once>,
+    /// The provider that issues the value, which `sauce set` asks the plugin of its type about.
+    pub issuer: Option<Declaration>,
     #[serde(rename = "maxLength")]
     pub max_length: Option<usize>,
     pub note: Option<String>,
@@ -250,9 +257,12 @@ impl Definition {
         }
     }
 
-    /// The short form of [`Definition::declaration`] for `sauce list`, or `set` for a value that `sauce set` gives.
+    /// The short form of [`Definition::declaration`] for `sauce list`, the type of an issuer, or `set` for a value that `sauce set` gives.
     /// A declaration with other fields keeps its long form, so that `sauce list` does not hide it.
     pub fn made_by(&self) -> String {
+        if let Some(issuer) = &self.issuer {
+            return issuer.r#type.clone();
+        }
         let prefix = if self.once.is_some() { "once " } else { "" };
         match (&self.generator, &self.once) {
             (
@@ -330,11 +340,34 @@ impl Definition {
             .unwrap_or_else(|| recipe.map_or(SET_BOUND, Recipe::bound))
     }
 
+    /// The rules of one definition that need no other machine.
+    fn check(&self, name: &Name) -> Result<(), RuleError> {
+        if !format::has_suffix(&self.file) {
+            return Err(RuleError::FileSuffix {
+                name: name.clone(),
+                file: self.file.clone(),
+            });
+        }
+        if let Some(max_length) = self.max_length
+            && !(1..=LARGEST).contains(&max_length)
+        {
+            return Err(RuleError::MaxLength {
+                name: name.clone(),
+                max_length,
+            });
+        }
+        if self.issuer.is_some() && (self.generator.is_some() || self.once.is_some()) {
+            return Err(RuleError::IssuerWithRecipe(name.clone()));
+        }
+        Ok(())
+    }
+
     fn difference(&self, other: &Self) -> Option<&'static str> {
         [
             ("file", self.file != other.file),
             ("generator", self.generator != other.generator),
             ("once", self.once != other.once),
+            ("issuer", self.issuer != other.issuer),
             ("maxLength", self.max_length != other.max_length),
             ("note", self.note != other.note),
         ]
@@ -393,11 +426,12 @@ impl From<Machines> for ReadManifests {
 }
 
 impl ReadManifests {
+    /// Reads every machine as [`Machines::eval_read_only`] does, and keeps the machines that evaluate when one fails.
     pub fn eval(flake: &Path) -> Result<Self, ReadError> {
-        match Machines::eval_bulk(flake, true) {
+        match Machines::eval_bulk(flake, false) {
             Ok(machines) => Ok(Self::Complete(machines)),
             Err(error @ ReadError::Eval { .. }) => {
-                retry_machines(flake, true).map(Self::Partial).ok_or(error)
+                retry_machines(flake, false).map(Self::Partial).ok_or(error)
             }
             Err(error) => Err(error),
         }
@@ -484,17 +518,7 @@ impl Machines {
                     machine: machine.clone(),
                     source,
                 })?;
-                if !format::has_suffix(&definition.file) {
-                    return Err(RuleError::FileSuffix {
-                        name,
-                        file: definition.file.clone(),
-                    });
-                }
-                if let Some(max_length) = definition.max_length
-                    && !(1..=LARGEST).contains(&max_length)
-                {
-                    return Err(RuleError::MaxLength { name, max_length });
-                }
+                definition.check(&name)?;
                 match secrets.entry(name) {
                     Entry::Vacant(entry) => {
                         entry.insert(Secret {
@@ -557,6 +581,7 @@ impl Machines {
             }
         }
         check_files(&secrets)?;
+        crate::issuer::order(&secrets, partial)?;
         Ok(secrets)
     }
 }
