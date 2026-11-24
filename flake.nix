@@ -718,14 +718,14 @@
 
                 # An edit that saves a certificate takes its date, a certificate that never ends clears it, and other text keeps it.
                 on_ramfs() { ${inRuntime} "$@"; }
-                printf 'cat %s > "$1"\n' $certs/second.pem > certificate-editor
+                printf '{ echo "ddclient/api-token: |"; sed "s/^/  /" %s; } > "$1"\n' $certs/second.pem > certificate-editor
                 on_ramfs env EDITOR="sh $PWD/certificate-editor" sauce edit ddclient/api-token $longFlags
                 expect 'expires: 2033-05-06'
-                echo 'printf changed > "$1"' > text-editor
+                echo 'echo "ddclient/api-token: changed" > "$1"' > text-editor
                 on_ramfs env EDITOR="sh $PWD/text-editor" sauce edit ddclient/api-token $longFlags
                 [[ $(sauce get ddclient/api-token --print $longFlags) == changed ]]
                 expect 'expires: 2033-05-06'
-                printf 'cat %s > "$1"\n' $certs/never.pem > never-editor
+                printf '{ echo "ddclient/api-token: |"; sed "s/^/  /" %s; } > "$1"\n' $certs/never.pem > never-editor
                 on_ramfs env EDITOR="sh $PWD/never-editor" sauce edit ddclient/api-token $longFlags
                 expect ""
                 touch $out
@@ -852,7 +852,7 @@
                 grep -F hedgedoc/db-password error
                 diff before <(files)
 
-                echo 'printf edited-token > "$1"' > editor
+                echo 'echo "ddclient/api-token: edited-token" > "$1"' > editor
                 ${inRuntime} bash -c 'EDITOR="sh $PWD/editor" sauce edit ddclient/api-token '"$flags"' && test -z "$(find /run -maxdepth 1 -name "sauce-edit-*")"'
                 [[ $(sauce get ddclient/api-token --print $flags) == edited-token ]]
                 sauce get ddclient/api-token $flags | grep -x 'note: API token for the DNS zone example.com, made in the dashboard of the DNS provider.'
@@ -860,7 +860,7 @@
                 # An inline key in the environment of sauce stays out of the editor that it starts.
                 cat > editor-env <<'EOF'
                 printf %s "''${SOPS_AGE_KEY-unset}" > seen
-                printf edited-token > "$1"
+                echo "ddclient/api-token: edited-token" > "$1"
                 EOF
                 SOPS_AGE_KEY=not-a-key ${inRuntime} env EDITOR="sh $PWD/editor-env" sauce edit ddclient/api-token $flags
                 [[ $(cat seen) == unset ]]
@@ -1080,13 +1080,169 @@
                 [[ $(sha256sum < example/secrets/ddclient/api-token.sauce.yaml) == "$sum" ]]
 
                 # After the save and before vim exits, vim lists the swap, backup and undo folders, where a swap file still exists.
-                printf 'ccvim-token\033:w\r:!find ~/swap ~/backup ~/undo -type f > ~/during\r\r:q\r' \
+                # The entry is the last line of the buffer of one exact name.
+                printf 'Gccddclient/api-token: vim-token\033:w\r:!find ~/swap ~/backup ~/undo -type f > ~/during\r\r:q\r' \
                   | ${inRuntime} env EDITOR=vim script -qec "sauce edit ddclient/api-token $flags" /dev/null
                 [[ $(sauce get ddclient/api-token --print $flags) == vim-token ]]
                 test -e "$HOME/during"
                 test ! -s "$HOME/during"
                 find "$HOME" -type f ! -name .vimrc ! -name during | tee kept
                 test ! -s kept
+                touch $out
+              '';
+          edits =
+            pkgs.runCommand "sauce-edits"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.jq
+                  pkgs.util-linux
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                # Two more secrets that you bring yourself: ddclient/keep keeps its value, and ddclient/other has no file yet.
+                jq '.notes.secrets["ddclient/other"] = (.notes.secrets["ddclient/api-token"] | .file = "example/secrets/ddclient/other.sauce.yaml")
+                  | .notes.secrets["ddclient/keep"] = (.notes.secrets["ddclient/api-token"] | .file = "example/secrets/ddclient/keep.sauce.yaml")' ${manifests} > two.json
+                # The same with a bound of 5 bytes for ddclient/keep, which its stored value is over.
+                jq '.notes.secrets["ddclient/keep"].maxLength = 5' two.json > low.json
+                flags="--manifest $PWD/two.json"
+                export SAUCE_IDENTITY=$PWD/example/snakeoil/admin.key
+                files() { find example/secrets -type f | sort | xargs sha256sum; }
+                value() { sauce get "$1" --print $flags; }
+                on_ramfs() { ${inRuntime} "$@"; }
+
+                # Generated secrets with no file yet are left out with `sauce generate`, and with no editor and no runtime folder sauce still says why.
+                env -u EDITOR -u XDG_RUNTIME_DIR sauce edit 'sso/*' $flags 2> out
+                grep -Fx '  ○ sso/hedgedoc  no file yet  sauce generate' out
+
+                sauce generate $flags
+                printf token | sauce set ddclient/api-token $flags
+                printf keep-value | sauce set ddclient/keep $flags
+
+                # Only the pattern `*` is refused, and no editor starts.
+                if on_ramfs env EDITOR="touch $PWD/started" sauce edit '*' $flags 2> out; then exit 1; fi
+                grep -F "the pattern '*' shows every secret at once" out
+                test ! -e started
+                # `*/*` opens with no question, a `once` secret with its recipe included, and a buffer that does not change writes nothing.
+                echo "cp \"\$1\" $PWD/seen" > look
+                files > before
+                on_ramfs env EDITOR="sh $PWD/look" sauce edit '*/*' $flags < /dev/null | grep -x 'No value changed.'
+                grep -A1 -Ex '# once alphanum, 40<48 +notes,offsite' seen | grep -Ex 'restic/password: [A-Za-z0-9]{40,48}'
+                diff before <(files)
+
+                cat > generated <<EOF
+                cp "\$1" $PWD/seen
+                sed -i 's|^sso/hedgedoc: .*$|sso/hedgedoc: hand-value|' "\$1"
+                EOF
+                files > before
+                on_ramfs env EDITOR="sh $PWD/generated" sauce edit 'sso/*' $flags | grep -x 'edited sso/hedgedoc, version 2'
+                grep -A1 -Fx '# generated alphanum, 40<48  notes' seen | grep -Ex 'sso/miniflux: [A-Za-z0-9]{40,48}'
+                [[ $(value sso/hedgedoc) == hand-value ]]
+                sauce get sso/hedgedoc $flags | grep -x 'made by: sauce set'
+                sauce get sso/miniflux $flags | grep -x 'made by: generator encoding=alphanum min=40 max=48'
+                diff <(grep -v hedgedoc before) <(files | grep -v hedgedoc)
+                on_ramfs env EDITOR="sh $PWD/look" sauce edit sso/hedgedoc $flags
+                diff <(printf '%s\n' "# sauce edit 'sso/hedgedoc'" "" '# set  notes' 'sso/hedgedoc: hand-value') seen
+
+                # One buffer holds the three secrets, and only the changed value is written.
+                # ddclient/keep is over its lowered bound, and it stays as it is because it did not change.
+                cat > change <<EOF
+                cp "\$1" $PWD/seen
+                sed -i 's|^ddclient/api-token: token$|ddclient/api-token: new-token|' "\$1"
+                EOF
+                files > before
+                on_ramfs bash -c 'EDITOR="sh $PWD/change" sauce edit "ddclient/*" --manifest $PWD/low.json > out && test -z "$(ls /run)"'
+                cat seen
+                head -n 1 seen | grep -Fx "# sauce edit 'ddclient/*'"
+                grep -Fx '# API token for the DNS zone example.com, made in the dashboard of the DNS provider.' seen
+                grep -A1 -Ex '# {10}notes' seen | grep -x 'ddclient/api-token: token'
+                grep -A1 -Fx '# max 5 B  notes' seen | grep -x 'ddclient/keep: keep-value'
+                grep -x 'ddclient/other:' seen
+                grep -x 'edited ddclient/api-token, version 2' out
+                [[ $(value ddclient/api-token) == new-token ]]
+                diff <(grep -v api-token before) <(files | grep -v api-token)
+                test ! -e example/secrets/ddclient/other.sauce.yaml
+
+                # A key that is no secret of the buffer opens it again with the error at the top, at its line below the error lines, and the edit stays.
+                cat > retry <<EOF
+                if grep -qF '# sauce: fix the errors above' "\$1"; then
+                  cp "\$1" $PWD/seen
+                  sed -i 's|^ddclient/nope: x$|ddclient/other: first-value|' "\$1"
+                else
+                  sed -i 's|^ddclient/other:$|ddclient/nope: x|' "\$1"
+                fi
+                EOF
+                on_ramfs env EDITOR="sh $PWD/retry" sauce edit 'ddclient/*' $flags
+                head -n 2 seen | diff <(printf '%s\n' '# error: line 15: not a secret in this buffer' '# sauce: fix the errors above, or quit to cancel') -
+                sed -n 15p seen | grep -x 'ddclient/nope: x'
+                [[ $(value ddclient/other) == first-value ]]
+                sauce get ddclient/other $flags | grep -x 'version: 1'
+
+                # A buffer that keeps its errors after a round that changed only error lines leaves with no write: a blanked error line, and an edited error line with the last error line gone.
+                for edit in '1s|^.*$||' '1s|^.*$|# an edit of an error line|; /^# sauce: fix the errors above/d'; do
+                  rm -f rounds
+                  cat > stuck <<EOF
+                echo round >> $PWD/rounds
+                if grep -qF '# sauce: fix the errors above' "\$1"; then
+                  sed -i '$edit' "\$1"
+                else
+                  sed -i 's|^ddclient/other: first-value$|ddclient/other: [x|' "\$1"
+                fi
+                EOF
+                  files > before
+                  if on_ramfs env EDITOR="sh $PWD/stuck" sauce edit 'ddclient/*' $flags 2> out; then exit 1; fi
+                  grep -F 'the buffer still has errors, and nothing was written' out
+                  [[ $(wc -l < rounds) == 2 ]]
+                  diff before <(files)
+                done
+
+                # A secret that changed on disk while the editor was open keeps that value, and the other edit is written.
+                cat > race <<EOF
+                printf disk-token | sauce set ddclient/api-token --manifest $PWD/two.json
+                sed -i 's|^ddclient/api-token: new-token$|ddclient/api-token: lost-token|; s|^ddclient/other: first-value$|ddclient/other: second-value|' "\$1"
+                EOF
+                if on_ramfs env EDITOR="sh $PWD/race" sauce edit 'ddclient/*' $flags 2> out; then exit 1; fi
+                grep -F 'ddclient/api-token changed on disk while the editor was open' out
+                [[ $(value ddclient/api-token) == disk-token ]]
+                [[ $(value ddclient/other) == second-value ]]
+
+                # A secret whose file became a folder while the editor was open is refused alone, and the other edit is written.
+                cat > folder <<EOF
+                rm $PWD/example/secrets/ddclient/api-token.sauce.yaml
+                mkdir $PWD/example/secrets/ddclient/api-token.sauce.yaml
+                sed -i 's|^ddclient/api-token: disk-token$|ddclient/api-token: lost-token|; s|^ddclient/other: second-value$|ddclient/other: third-value|' "\$1"
+                EOF
+                if on_ramfs env EDITOR="sh $PWD/folder" sauce edit 'ddclient/*' $flags 2> out; then exit 1; fi
+                grep -F 'ddclient/api-token changed on disk while the editor was open' out
+                test -d example/secrets/ddclient/api-token.sauce.yaml
+                [[ $(value ddclient/other) == third-value ]]
+                rmdir example/secrets/ddclient/api-token.sauce.yaml
+
+                # A value line with the text of the last error line is a value on the first save.
+                cat > marker <<EOF
+                sed -i 's|^ddclient/other: third-value$|ddclient/other: \|\n  # sauce: fix the errors above, or quit to cancel\n  end|' "\$1"
+                EOF
+                on_ramfs env EDITOR="sh $PWD/marker" sauce edit 'ddclient/*' $flags | grep -x 'edited ddclient/other, version 4'
+                [[ $(value ddclient/other) == $'# sauce: fix the errors above, or quit to cancel\nend' ]]
+
+                # A note with the text of the last error line is never taken for it, also when the generated one is gone.
+                jq '.notes.secrets["ddclient/api-token"].note = "sauce: fix the errors above, or quit to cancel"' two.json > note.json
+                cat > note <<EOF
+                echo round >> $PWD/note-rounds
+                case \$(wc -l < $PWD/note-rounds) in
+                  1) sed -i 's|^ddclient/api-token:$|ddclient/api-token: [x|' "\$1" ;;
+                  2) sed -i '0,/^# sauce: fix the errors above/{//d}; s|^ddclient/keep: keep-value$|ddclient/keep: other-value|' "\$1" ;;
+                  *) cp "\$1" $PWD/seen; sed -i 's|^ddclient/api-token: \[x$|ddclient/api-token: fixed-token|' "\$1" ;;
+                esac
+                EOF
+                on_ramfs env EDITOR="sh $PWD/note" sauce edit 'ddclient/*' --manifest $PWD/note.json
+                grep -Fx "# sauce edit 'ddclient/*'" seen
+                [[ $(value ddclient/api-token) == fixed-token ]]
+                [[ $(value ddclient/keep) == other-value ]]
                 touch $out
               '';
           import =
@@ -1386,7 +1542,7 @@
                 fi
                 refused 'error: ' sso/miniflux
 
-                echo 'printf edited-value > "$1"' > editor
+                echo 'echo "sso/miniflux: edited-value" > "$1"' > editor
                 if ${inRuntime} env EDITOR="sh $PWD/editor" sauce edit sso/miniflux $flags > out 2>&1; then
                   exit 1
                 fi

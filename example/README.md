@@ -256,27 +256,43 @@ sauce rotate restic/password
 error: restic/password is `once`, and a new value would lose what the old one protects
 ```
 
-Change one value in your editor.
+Change values in your editor.
+`sauce edit` opens one YAML buffer, with the note of each secret above its entry and a row of what `sauce list` shows: how the value was made, its bound, its expiry date and its machines.
 
 ```sh
 sauce edit ddclient/api-token
+```
+
+```yaml
+# sauce edit 'ddclient/api-token'
+
+# API token for the DNS zone example.com, made in the dashboard of the DNS provider.
+# notes
+ddclient/api-token: example-token
 ```
 
 ```
 edited ddclient/api-token, version 2
 ```
 
-To edit secrets matching a pattern, quote it so the shell does not expand `*`.
+To edit every secret that matches a pattern in the same buffer, quote it so the shell does not expand `*`.
 
 ```sh
-sauce edit 'sso/*'
+sauce edit 'ddclient/*'
 ```
 
-`sauce edit` lists the names and asks before opening each value.
-Answer `y` to open one, press Enter to skip it, or enter `q` to stop without opening any more values.
-Edits you already saved still apply.
+Only the values that you change are encrypted again, so the git diff names only those.
+A value with more than one line is a `|` block, and a value that a plain line cannot hold comes in double quotes.
+A secret that you bring yourself and that has no file yet is an empty entry, and a value there makes its file.
+A secret that a generator or `once` makes opens too, with its recipe, such as `generated alphanum, 40<48`, and an edit makes it a value that you set.
+With a pattern, the buffer leaves out key pairs and generated secrets with no file yet, each as a row at the end with the command that changes it, such as `# ○ sso/hedgedoc  no file yet  sauce generate`.
+`sauce edit '*'` is refused, because it would show every secret at once, and any other pattern opens.
 
-`sauce edit` writes the value to a file with mode 0600, in a folder of its own in `$XDG_RUNTIME_DIR`, and removes the folder when the editor closes.
+When the saved buffer has an error, the editor opens again with `# error: line N: …` lines at the top, and your edits stay.
+Save it with no change, or quit the editor with an error, such as `:cq` in vim, to leave without a write.
+When another writer changed a secret while the editor was open, that secret keeps the other value, `sauce edit` names it, and the other changes are written.
+
+`sauce edit` writes the buffer to a file with mode 0600, in a folder of its own in `$XDG_RUNTIME_DIR`, and removes the folder when the editor closes.
 It refuses to start when that folder can reach disk, or when another user can change `$XDG_RUNTIME_DIR` or a folder above it.
 Only a ramfs or a tmpfs mounted with `noswap` passes, because any other tmpfs can go to swap, and swap that is in memory today, such as zram, can write back to disk.
 The `/run/user` tmpfs of most desktops has no `noswap`, so mount a ramfs or a `noswap` tmpfs that you own and point `XDG_RUNTIME_DIR` at it for the edit.

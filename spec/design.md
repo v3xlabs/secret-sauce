@@ -347,20 +347,23 @@ The list and map forms, the rules for items and the type errors below come with 
 
 ```yaml
 # sauce edit 'asterisk/*'
-# Change values only. sauce does not read a line that starts with #.
 
-# readers: admin, voice. no file yet. list, at most 252 bytes of JSON.
+#                            voice
 asterisk/allowed:
 
-# readers: admin, voice. made by: set. expires: 2027-02-10. string, at most 252 bytes.
+# Password of the ARI user that the dialplan tools log in with.
+# expires 2027-02-10         voice
 asterisk/ari-password: example-password
 
-# readers: admin, voice. made by: set. string, at most 1020 bytes.
+# max 1020 B                 voice
 asterisk/env: |
   SIP_USER=1001
   SIP_REALM=sip.example.com
 
-# readers: admin, voice. made by: set. map, at most 1020 bytes of JSON.
+# generated alphanum, 40<48  voice
+asterisk/session-key: ExampleSessionKeyNotARealValue0123456789
+
+# max 1020 B                 voice
 asterisk/trunk:
   codecs:
     - opus
@@ -368,13 +371,25 @@ asterisk/trunk:
   host: sip.example.com
   pin: "0042"
   port: 5060
-
-# asterisk/session-key is made by a generator, and `sauce rotate asterisk/session-key` makes a new value.
 ```
 
 Each matched secret is one top-level entry, with its name as the key, in the order of the names.
 `sauce edit` with an exact name opens the same buffer with one entry, so there is one format for both.
-The comment above an entry gives the readers, how the secret is made, the expiry date, the type and the bound.
+The header is the command line only.
+Above each entry is the `note` of its declaration, then one row of cells two spaces apart, as the columns of `sauce list`.
+A cell that does not apply is left out.
+
+- `generated` and the recipe, such as `generated alphanum, 40<48`, when the declared `generator` made the stored value, and the recipe alone for a `once`, such as `once base64url, 32 B`.
+- `set` when a `generator` or a `once` is declared and the stored value was set by hand.
+- `generator changed` when the stored value names a generator that the declaration no longer has.
+- `max N B` when `maxLength` is declared and the row shows no recipe.
+- `expires YYYY-MM-DD`, or `expired YYYY-MM-DD` for a past date.
+- The machines, joined with `,` as `sauce list` shows them, last on the row and right-aligned to the widest row of the buffer.
+
+A comment is a whole line that starts with `#`, and never sits at the end of a value line or inside a block.
+A note gets one comment line for each line, split at every YAML line break, `\n`, `\r\n` as one break and a lone `\r`.
+An empty line inside a note is `#` alone, and empty lines at the end of a note are dropped, because a Nix `''` string ends in a newline and an empty comment line at the end helps nobody.
+Other control characters in a note or a machine name become U+FFFD, so no note text reaches the YAML.
 `sauce` reads no comment, so a changed comment changes nothing.
 
 The buffer is a file of mode 0600, in a folder of mode 0700 in `$XDG_RUNTIME_DIR`, which must be a ramfs or a tmpfs mounted with `noswap`.
@@ -439,21 +454,19 @@ These are errors.
 `sauce` gives the line number of each error, and you correct the line in the same buffer.
 
 Before the editor opens, `sauce` reads the buffer that it wrote and compares each value with the original.
-A value that does not come back byte for byte is left out, with a comment that names `sauce set`.
+A value that does not come back byte for byte is left out, with a row that names `sauce set`.
 With the double quotes, only a value that is not UTF-8 text is such a value.
 
-With a pattern, the buffer leaves out a secret with a `generator` or a `once`.
-A comment names `sauce rotate` for a `generator`, and `sauce edit` with the exact name for a `once`, because `sauce rotate` refuses a `once`.
-A generated secret with no file yet is left out with a comment that names `sauce generate`.
-An edit by accident in a long buffer clears the `generator` fact.
-Then `sauce get` says that `sauce set` made the secret, and `sauce status` no longer warns when the declaration changes.
+A pattern opens a secret with a `generator` or a `once` like any other.
+An edit makes it a value that you set, as `sauce set` does, with no `generator` fact, and its row then says `set`.
+An unchanged value keeps its file and its `generator` fact.
 `sauce rotate` still makes a new value for a secret with a `generator`, because it works from the declaration.
-An exact name still opens such a secret when it has a file, and with no file it stops and names `sauce generate`.
+A generated secret with no file yet is left out with a row that names `sauce generate`, and an exact name stops and names it.
 A key pair never opens, and `sauce rotate` makes a new one.
-The comment for each secret that the buffer leaves out comes after the last entry.
-When the buffer leaves out every match, no editor opens, and `sauce edit` prints the comments.
+Each secret that the buffer leaves out is a row after the last entry, as `sauce status` gives it: `# ○ name  reason  command`, such as `# ○ asterisk/tls-key  key pair  sauce rotate asterisk/tls-key`.
+When the buffer leaves out every match, no editor opens, and `sauce edit` prints the rows.
 
-A secret that you bring yourself and that has no file yet is an empty entry, and its comment says `no file yet`.
+A secret that you bring yourself and that has no file yet is an empty entry.
 A value there makes the file, with `version` 1 and the `set` date of today.
 A list or a map needs a way in that is not argv, shell history or a plain file on disk, and the buffer is that way.
 
@@ -471,15 +484,16 @@ A changed secret gets `version` plus 1 and the `set` date of today.
 
 `sauce` finds every error before the first write.
 An error is text that does not parse, a value of the wrong type, a changed value over its bound or a bad name.
-`sauce` then opens the same text again, with the errors as comment lines at the top.
+`sauce` then opens the same text again, with one `# error: line N: reason` line for each error at the top, and `# sauce: fix the errors above, or quit to cancel` after them.
 It replaces the error lines of the round before, so the line numbers stay correct in each round.
-Each error gives a fixed reason and its line in the buffer that opens, and the name of the secret when the line belongs to an entry of the buffer.
+Each error gives a short fixed reason, its line in the buffer that opens, and at most the name of a secret of the buffer.
 It never quotes the text of the buffer, so a value that you typed in the wrong place does not reach the error lines.
 
 ```yaml
-# asterisk/allowed, line 7: the type is list, and this entry is not a list.
-# asterisk/trunk, line 24: port is a decimal number. Write it as a string.
-# line 30: this key is not the name of a secret in this buffer.
+# error: line 7: asterisk/allowed is not a list
+# error: line 24: asterisk/trunk has a decimal number at port, write it as a string
+# error: line 30: not a secret in this buffer
+# sauce: fix the errors above, or quit to cancel
 ```
 
 No message on the terminal quotes a value.

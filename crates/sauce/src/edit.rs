@@ -1,8 +1,11 @@
+//! `sauce edit`: the values of the matching secrets in one YAML buffer, in one run of `$EDITOR`.
+
 use std::{
     env,
     ffi::{OsStr, OsString},
+    fmt::Write as _,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, BufRead as _, IsTerminal as _, Write as _},
+    io::{self, Write as _},
     os::{
         fd::AsRawFd as _,
         unix::{
@@ -15,8 +18,10 @@ use std::{
 };
 
 use sauce::format::{self, Date, Facts, Name, NameError, Value};
+use zeroize::Zeroizing;
 
 use crate::{
+    buffer::{self, Entry, Found, Problem},
     certificate::{self, Certificate},
     gpg,
     identity::{Admin, IdentityError, OpenError},
@@ -36,6 +41,11 @@ const VIM_OPTIONS: &str = " -n -i NONE -c 'set nobackup nowritebackup noundofile
 
 /// The permission bits of the group and of others.
 const GROUP_AND_OTHER: u32 = 0o077;
+/// The name of the buffer, which ends in `.yaml` so that the editor colours it.
+const BUFFER_FILE: &str = "sauce-edit.yaml";
+
+/// The last of the error lines at the top of a buffer that opens again, so that `sauce` finds where the buffer starts.
+const PROBLEMS_END: &str = "# sauce: fix the errors above, or quit to cancel";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EditError {
@@ -47,6 +57,10 @@ pub enum EditError {
     NotDeclared(Name),
     #[error("no declared secret matches {0}")]
     NoMatch(String),
+    #[error(
+        "the pattern '*' shows every secret at once, and sauce edit opens a part of them only, such as 'sso/*'"
+    )]
+    Everything,
     #[error("{0} is a key pair, and `sauce rotate {0}` makes a new one with its public key")]
     KeyPair(Name),
     #[error("secret {name}: {source}")]
@@ -55,7 +69,7 @@ pub enum EditError {
         #[source]
         source: RecipeError,
     },
-    #[error("{0} has no file yet, and `sauce set {0}` or `sauce generate` makes it")]
+    #[error("{0} has no file yet, and `sauce generate` makes it")]
     Missing(Name),
     #[error(transparent)]
     Folder(#[from] FolderError),
@@ -73,27 +87,19 @@ pub enum EditError {
     },
     #[error("readers of {0} differ from the declaration; run `sauce generate` before editing")]
     Readers(Name),
-    #[error("EDITOR is not set, and sauce edit opens the value in it")]
+    #[error("EDITOR is not set, and sauce edit opens the values in it")]
     NoEditor,
     #[error(
-        "XDG_RUNTIME_DIR is not set, and sauce edit keeps the value only in that memory-backed folder"
+        "XDG_RUNTIME_DIR is not set, and sauce edit keeps the values only in that memory-backed folder"
     )]
     NoRuntimeDir,
-    #[error("XDG_RUNTIME_DIR {} is not safe for the value: {reason}", path.display())]
+    #[error("XDG_RUNTIME_DIR {} is not safe for the values: {reason}", path.display())]
     UnsafeRuntimeDir { path: PathBuf, reason: String },
     #[error(
-        "{} can go to disk, and sauce edit keeps the value only on a ramfs or on a tmpfs mounted with noswap",
+        "{} can go to disk, and sauce edit keeps the values only on a ramfs or on a tmpfs mounted with noswap",
         .0.display()
     )]
     NotInMemory(PathBuf),
-    #[error(
-        "pattern {0:?} needs a terminal to confirm each secret; name one secret to edit without a prompt"
-    )]
-    NotInteractive(String),
-    #[error("cannot ask: {0}")]
-    Prompt(#[source] io::Error),
-    #[error("{0} is at the last version that a file can count")]
-    Version(Name),
     #[error("cannot make the buffer {}: {source}", path.display())]
     Buffer {
         path: PathBuf,
@@ -102,14 +108,23 @@ pub enum EditError {
     },
     #[error("cannot start the editor: {0}")]
     Start(#[source] io::Error),
-    #[error("the editor exited with {0}, and the value stays as it was")]
+    #[error("the editor exited with {0}, and nothing was written")]
     Editor(ExitStatus),
-    #[error("the value is empty, and it stays as it was")]
-    Empty,
+    #[error("the saved buffer is not UTF-8 text, and nothing was written: {0}")]
+    NotText(#[source] std::str::Utf8Error),
+    #[error("the buffer still has errors, and nothing was written")]
+    Unresolved,
+    #[error("{0} is at the last version that a file can count")]
+    Version(Name),
     #[error(transparent)]
     Encrypt(#[from] format::WriteError),
     #[error(transparent)]
     Publish(#[from] PublishError),
+    #[error(
+        "{} changed on disk while the editor was open, so that edit is lost, and the other changed secrets were written",
+        listed(.0)
+    )]
+    ChangedOnDisk(Vec<Name>),
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -132,160 +147,347 @@ impl Drop for Folder {
     }
 }
 
-struct Session<'a> {
+/// `$EDITOR` and the memory-backed folder that holds the buffer.
+struct Session {
     editor: OsString,
     runtime: PathBuf,
-    admin: Admin,
-    root: &'a Path,
 }
 
-enum Answer {
-    Yes,
-    No,
-    Quit,
+/// A secret that the buffer holds.
+struct Opened<'a> {
+    name: &'a Name,
+    secret: &'a Secret<'a>,
+    bound: usize,
+    path: PathBuf,
+    /// The file and what it holds, and `None` for a secret that you bring yourself and that has no file yet.
+    stored: Option<Stored>,
 }
 
-/// Exact names open one value; patterns need a separate confirmation for each value.
+impl Opened<'_> {
+    /// The cells of the row above the entry, in front of its machines: how the value was made, the bound and the expiry date.
+    fn cells(&self, today: Date) -> String {
+        let definition = self.secret.definition;
+        let mut cells = Vec::new();
+        let mut recipe = false;
+        if let Some(stored) = &self.stored {
+            // The stored facts say how this value was made, as `sauce get` reads them.
+            match stored.facts.generator {
+                Some(digest) if Some(digest) == definition.digest() => {
+                    recipe = true;
+                    cells.push(if definition.generator.is_some() {
+                        format!("generated {}", definition.made_by())
+                    } else {
+                        definition.made_by()
+                    });
+                }
+                Some(_) => cells.push(String::from("generator changed")),
+                None if definition.declaration().is_some() => cells.push(String::from("set")),
+                None => {}
+            }
+        }
+        if let (false, Some(max)) = (recipe, definition.max_length) {
+            cells.push(format!("max {max} B"));
+        }
+        if let Some(expires) = self.stored.as_ref().and_then(|stored| stored.facts.expires) {
+            cells.push(if expires < today {
+                format!("expired {expires}")
+            } else {
+                format!("expires {expires}")
+            });
+        }
+        cells.join("  ")
+    }
+
+    /// Encrypts `value` and puts the file in place, and gives the new version, or `None` when the file changed on disk while the editor was open.
+    fn save(&self, root: &Path, value: &str) -> Result<Option<u32>, EditError> {
+        let name = self.name;
+        let value = Value::from(value.as_bytes().to_vec());
+        let certificate = certificate::expires(value.expose(), self.bound);
+        let facts = match &self.stored {
+            Some(stored) => Facts {
+                version: stored
+                    .facts
+                    .version
+                    .checked_add(1)
+                    .ok_or_else(|| EditError::Version(name.clone()))?,
+                set: Date::today(),
+                expires: certificate.map_or(stored.facts.expires, Certificate::date),
+                generator: None,
+                revoke: false,
+                ..stored.facts.clone()
+            },
+            None => Facts {
+                version: 1,
+                set: Date::today(),
+                issued: None,
+                expires: certificate.and_then(Certificate::date),
+                generator: None,
+                formerly: Vec::new(),
+                revoke: false,
+            },
+        };
+        let _step = Step::show(format!("Encrypting {name}…"));
+        let update = Update {
+            path: &self.path,
+            read: self.stored.as_ref().map(|stored| stored.text.as_str()),
+            text: format::write(
+                name,
+                &value,
+                &facts,
+                self.bound,
+                &self.secret.readers,
+                gpg::wrap,
+            )?,
+            public: None,
+        };
+        match publish::publish(root, &[update]) {
+            Ok(()) => Ok(Some(facts.version)),
+            Err(PublishError::Changed { .. }) => Ok(None),
+            // The file that `sauce` read had none of these errors, so it changed.
+            Err(PublishError::Read { source, .. })
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::FileTooLarge
+                        | io::ErrorKind::IsADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// The text of a file, with its value and its facts.
+struct Stored {
+    text: String,
+    value: Zeroizing<String>,
+    facts: Facts,
+}
+
+/// A secret that opens, before its file is decrypted.
+struct Planned<'a> {
+    name: &'a Name,
+    secret: &'a Secret<'a>,
+    bound: usize,
+    path: PathBuf,
+    text: Option<String>,
+}
+
+/// What `sauce edit` does with one chosen secret.
+enum Plan<'a> {
+    Open(Planned<'a>),
+    /// The row for a secret that the buffer leaves out.
+    LeaveOut(String),
+}
+
+/// Opens one exact name, or every secret that matches a pattern, in one buffer, and encrypts only the values that changed.
+///
+/// `*` alone would show every secret at once, so it is refused.
 pub fn edit(
     machines: &Machines,
     root: &Path,
     pattern: &str,
     identity: Option<&Path>,
 ) -> Result<(), EditError> {
-    if pattern.contains('*') {
-        return edit_matching(machines, root, pattern, identity);
-    }
-    let name = pattern.parse::<Name>()?;
     let secrets = machines.secrets()?;
-    let (name, secret) = secrets
-        .get_key_value(&name)
-        .ok_or_else(|| EditError::NotDeclared(name.clone()))?;
-    let bound = bound(name, secret)?;
-    let (editor, runtime) = environment()?;
-    let (path, text) = load(name, secret, root)?;
-    let admin = Admin::find(identity)?;
-    let session = Session {
-        editor,
-        runtime,
-        admin,
-        root,
+    let exact = !pattern.contains('*');
+    let chosen: Vec<(&Name, &Secret<'_>)> = if exact {
+        let name = pattern.parse::<Name>()?;
+        let found = secrets
+            .get_key_value(&name)
+            .ok_or_else(|| EditError::NotDeclared(name.clone()))?;
+        vec![found]
+    } else {
+        if pattern == "*" {
+            return Err(EditError::Everything);
+        }
+        secrets
+            .iter()
+            .filter(|(name, _)| matches(pattern, name.as_str()))
+            .collect()
     };
-    edit_one(name, secret, bound, &path, &text, &session)
-}
-
-fn edit_matching(
-    machines: &Machines,
-    root: &Path,
-    pattern: &str,
-    identity: Option<&Path>,
-) -> Result<(), EditError> {
-    let secrets = machines.secrets()?;
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-        return Err(EditError::NotInteractive(pattern.to_owned()));
-    }
-    let matched: Vec<_> = secrets
-        .iter()
-        .filter(|(name, _)| matches(pattern, name.as_str()))
-        .collect();
-    if matched.is_empty() {
+    if chosen.is_empty() {
         return Err(EditError::NoMatch(pattern.to_owned()));
     }
-    let (editor, runtime) = environment()?;
-    let session = Session {
-        editor,
-        runtime,
-        admin: Admin::find(identity)?,
-        root,
-    };
 
-    let mut stderr = io::stderr();
-    let mut eligible = Vec::new();
-    for (name, secret) in matched {
-        let skip = match bound(name, secret) {
-            Ok(bound) => match load(name, secret, root) {
-                Ok(_) => {
-                    eligible.push((name, secret, bound));
-                    continue;
-                }
-                Err(EditError::Missing(_)) => {
-                    format!("it has no file, and `sauce set {name}` or `sauce generate` makes it")
-                }
-                Err(error) => return Err(error),
-            },
-            Err(EditError::KeyPair(_)) => format!(
-                "it is a key pair, and `sauce rotate {name}` makes a new one with its public key"
-            ),
-            Err(error) => return Err(error),
-        };
-        writeln!(stderr, "skipped {name}, because {skip}").map_err(EditError::Prompt)?;
+    let mut left_out = Vec::new();
+    let mut planned = Vec::new();
+    for (name, secret) in chosen {
+        match plan(name, secret, root, exact)? {
+            Plan::Open(open) => planned.push(open),
+            Plan::LeaveOut(comment) => left_out.push(comment),
+        }
     }
-    if eligible.is_empty() {
-        writeln!(stderr, "no secret that matches {pattern} can be edited")
-            .map_err(EditError::Prompt)?;
+    let opened = open(planned, identity, &mut left_out)?;
+    let today = Date::today();
+    let entries: Vec<Entry<'_>> = opened
+        .iter()
+        .map(|opened| Entry {
+            name: opened.name,
+            note: opened.secret.definition.note.as_deref(),
+            cells: opened.cells(today),
+            machines: opened.secret.machines.join(","),
+            value: opened.stored.as_ref().map(|stored| stored.value.as_str()),
+        })
+        .collect();
+    let (shown, omitted) = buffer::render(pattern, &entries, &mut left_out);
+    let names: Vec<&Name> = opened
+        .iter()
+        .map(|opened| opened.name)
+        .filter(|name| !omitted.contains(name))
+        .collect();
+    if names.is_empty() {
+        eprintln!("No secret that matches {pattern} opens in the buffer:");
+        for row in &left_out {
+            eprintln!("  {row}");
+        }
         return Ok(());
     }
 
-    writeln!(
-        stderr,
-        "{} secrets match. The editor shows only the value you choose.",
-        eligible.len()
-    )
-    .map_err(EditError::Prompt)?;
-    for (name, ..) in &eligible {
-        writeln!(stderr, "  {name}").map_err(EditError::Prompt)?;
+    // The editor is needed only once a value opens, so a pattern that leaves out every match says why with no editor set.
+    let session = environment()?;
+    let changed = edit_buffer(&session, shown, &opened, &names)?;
+    if changed.is_empty() {
+        println!("No value changed.");
+        return Ok(());
     }
-    for (index, &(name, secret, bound)) in eligible.iter().enumerate() {
-        match ask(name).map_err(EditError::Prompt)? {
-            Answer::Yes => {
-                let (path, text) = load(name, secret, root)?;
-                edit_one(name, secret, bound, &path, &text, &session)?;
-            }
-            Answer::No => {
-                writeln!(stderr, "skipped {name}").map_err(EditError::Prompt)?;
-            }
-            Answer::Quit => {
-                writeln!(stderr, "Stopped. These values were not opened:")
-                    .map_err(EditError::Prompt)?;
-                for (name, ..) in &eligible[index..] {
-                    writeln!(stderr, "  {name}").map_err(EditError::Prompt)?;
-                }
-                return Ok(());
-            }
+    let mut lost = Vec::new();
+    for (opened, value) in changed {
+        match opened.save(root, &value)? {
+            Some(version) => println!("edited {}, version {version}", opened.name),
+            None => lost.push(opened.name.clone()),
         }
     }
-    Ok(())
-}
-
-fn ask(name: &Name) -> io::Result<Answer> {
-    let mut stderr = io::stderr();
-    write!(stderr, "Open {name} in $EDITOR? [y/N/q] ")?;
-    stderr.flush()?;
-    let mut answer = String::new();
-    if io::stdin().lock().read_line(&mut answer)? == 0 {
-        // The terminal does not echo the end of input, so the next line would start after the prompt.
-        writeln!(stderr)?;
-        return Ok(Answer::Quit);
-    }
-    Ok(match answer.trim() {
-        "y" => Answer::Yes,
-        "q" => Answer::Quit,
-        _ => Answer::No,
-    })
-}
-
-/// The longest value that the declaration of the secret allows, unless the secret is a key pair, which `sauce rotate` makes.
-fn bound(name: &Name, secret: &Secret<'_>) -> Result<usize, EditError> {
-    match Recipe::new(secret.definition) {
-        Ok(Some(Recipe::Ed25519)) => Err(EditError::KeyPair(name.clone())),
-        Ok(recipe) => Ok(secret.definition.bound(recipe.as_ref())),
-        Err(source) => Err(EditError::Recipe {
-            name: name.clone(),
-            source,
-        }),
+    if lost.is_empty() {
+        Ok(())
+    } else {
+        Err(EditError::ChangedOnDisk(lost))
     }
 }
 
-fn environment() -> Result<(OsString, PathBuf), EditError> {
+/// Which secrets open, and the row for each that the buffer leaves out.
+fn plan<'a>(
+    name: &'a Name,
+    secret: &'a Secret<'a>,
+    root: &Path,
+    exact: bool,
+) -> Result<Plan<'a>, EditError> {
+    let recipe = Recipe::new(secret.definition).map_err(|source| EditError::Recipe {
+        name: name.clone(),
+        source,
+    })?;
+    if exact && matches!(recipe, Some(Recipe::Ed25519)) {
+        return Err(EditError::KeyPair(name.clone()));
+    }
+    let bound = secret.definition.bound(recipe.as_ref());
+    let path = secret.path(name, root)?;
+    let text = match format::load(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match (recipe, exact) {
+                (None, _) => Ok(Plan::Open(Planned {
+                    name,
+                    secret,
+                    bound,
+                    path,
+                    text: None,
+                })),
+                (Some(_), true) => Err(EditError::Missing(name.clone())),
+                (Some(_), false) => Ok(Plan::LeaveOut(buffer::left_out(
+                    name,
+                    "no file yet",
+                    "sauce generate",
+                ))),
+            };
+        }
+        Err(source) => return Err(EditError::Read { path, source }),
+    };
+    let (_, readers) = format::look(&text).map_err(|source| EditError::Parse {
+        path: path.clone(),
+        source,
+    })?;
+    // An edit never changes who can read a value, and a pattern checks the files that it leaves out too.
+    let declared = readers.iter().all(|reader| secret.readers.contains(reader))
+        && secret.readers.iter().all(|reader| readers.contains(reader));
+    if !declared {
+        return Err(EditError::Readers(name.clone()));
+    }
+    if matches!(recipe, Some(Recipe::Ed25519)) {
+        return Ok(Plan::LeaveOut(buffer::left_out(
+            name,
+            "key pair",
+            &format!("sauce rotate {name}"),
+        )));
+    }
+    Ok(Plan::Open(Planned {
+        name,
+        secret,
+        bound,
+        path,
+        text: Some(text),
+    }))
+}
+
+/// Opens each file with the key of an admin, and leaves out a value that is not UTF-8 text, which no YAML buffer holds.
+fn open<'a>(
+    planned: Vec<Planned<'a>>,
+    identity: Option<&Path>,
+    left_out: &mut Vec<String>,
+) -> Result<Vec<Opened<'a>>, EditError> {
+    let files = planned
+        .iter()
+        .filter(|planned| planned.text.is_some())
+        .count();
+    // A secret with no file yet needs no private key, as `sauce set` does not.
+    let admin = if files > 0 {
+        Some(Admin::find(identity)?)
+    } else {
+        None
+    };
+    let step = Step::secrets("Opening", files);
+    let mut opened = Vec::with_capacity(planned.len());
+    for Planned {
+        name,
+        secret,
+        bound,
+        path,
+        text,
+    } in planned
+    {
+        let stored = match (text, &admin) {
+            (Some(text), Some(admin)) => {
+                let (value, facts) = admin.open(&text, name)?;
+                let Ok(value) = std::str::from_utf8(value.expose()) else {
+                    left_out.push(buffer::left_out(
+                        name,
+                        "not UTF-8",
+                        &format!("sauce set {name}"),
+                    ));
+                    continue;
+                };
+                Some(Stored {
+                    text,
+                    value: Zeroizing::new(value.to_owned()),
+                    facts,
+                })
+            }
+            _ => None,
+        };
+        opened.push(Opened {
+            name,
+            secret,
+            bound,
+            path,
+            stored,
+        });
+    }
+    drop(step);
+    Ok(opened)
+}
+
+fn environment() -> Result<Session, EditError> {
     let editor = env::var_os("EDITOR")
         .filter(|editor| !editor.is_empty())
         .ok_or(EditError::NoEditor)?;
@@ -302,7 +504,7 @@ fn environment() -> Result<(OsString, PathBuf), EditError> {
     if !File::open(&runtime).is_ok_and(|open| in_memory(&open)) {
         return Err(EditError::NotInMemory(runtime));
     }
-    Ok((editor, runtime))
+    Ok(Session { editor, runtime })
 }
 
 /// Why another user could change `folder` or a folder above it, and `None` when no other user can.
@@ -338,89 +540,128 @@ fn runtime_risk(folder: &Path) -> Option<String> {
     None
 }
 
-/// Reads the file of a secret, and refuses it when its readers are not the declared ones, so that an edit never changes who can read the value.
-fn load(name: &Name, secret: &Secret<'_>, root: &Path) -> Result<(PathBuf, String), EditError> {
-    let path = secret.path(name, root)?;
-    let text = format::load(&path).map_err(|source| {
-        if source.kind() == io::ErrorKind::NotFound {
-            EditError::Missing(name.clone())
-        } else {
-            EditError::Read {
-                path: path.clone(),
-                source,
+/// Opens the buffer until it has no problem, and gives the values that changed.
+///
+/// A buffer with problems opens again, with the problems as comment lines at the top in place of those of the round before.
+fn edit_buffer<'a>(
+    session: &Session,
+    mut shown: Zeroizing<String>,
+    opened: &'a [Opened<'a>],
+    names: &[&Name],
+) -> Result<Vec<(&'a Opened<'a>, Zeroizing<String>)>, EditError> {
+    let mut body_before: Option<Zeroizing<String>> = None;
+    let mut errors_before = 0;
+    loop {
+        let saved = in_editor(&session.editor, &session.runtime, shown.as_bytes())?;
+        let text = std::str::from_utf8(&saved).map_err(EditError::NotText)?;
+        let body = match &body_before {
+            None => text,
+            Some(before) if below_comments(text) == below_comments(before) => {
+                return Err(EditError::Unresolved);
             }
+            Some(_) => below_problems(text, errors_before),
+        };
+        let mut problems = match check(body, opened, names) {
+            Ok(changed) => return Ok(changed),
+            Err(problems) => problems,
+        };
+        errors_before = problems.len();
+        let offset = errors_before + 1;
+        let mut next = Zeroizing::new(String::new());
+        for problem in &mut problems {
+            problem.line += offset;
+            let _ = writeln!(next, "# error: {problem}");
         }
-    })?;
-    let (_, readers) = format::look(&text).map_err(|source| EditError::Parse {
-        path: path.clone(),
-        source,
-    })?;
-    let declared = readers.iter().all(|reader| secret.readers.contains(reader))
-        && secret.readers.iter().all(|reader| readers.contains(reader));
-    if !declared {
-        return Err(EditError::Readers(name.clone()));
+        let _ = writeln!(next, "{PROBLEMS_END}");
+        next.push_str(body);
+        body_before = Some(Zeroizing::new(body.to_owned()));
+        shown = next;
     }
-    Ok((path, text))
 }
 
-fn edit_one(
-    name: &Name,
-    secret: &Secret<'_>,
-    bound: usize,
-    path: &Path,
+/// The text below the comment and empty lines at the top, which `sauce` does not read.
+fn below_comments(text: &str) -> &str {
+    let mut rest = text;
+    while let Some((line, after)) = rest.split_once('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !(line.is_empty() || line.starts_with('#')) {
+            break;
+        }
+        rest = after;
+    }
+    rest
+}
+
+/// The text below the marker line that `sauce` put right after `errors` error lines, or all of it when that line is not the marker.
+///
+/// Only that one line counts, so a note with the text of the marker is never taken for it.
+fn below_problems(text: &str, errors: usize) -> &str {
+    let mut rest = text;
+    for _ in 0..errors {
+        match rest.split_once('\n') {
+            Some((_, after)) => rest = after,
+            None => return text,
+        }
+    }
+    match rest.split_once('\n') {
+        Some((line, after)) if line.strip_suffix('\r').unwrap_or(line) == PROBLEMS_END => after,
+        _ => text,
+    }
+}
+
+/// The values of a saved buffer that differ from the stored ones, or every problem in it, those of the YAML and those of the values together.
+fn check<'a>(
     text: &str,
-    session: &Session<'_>,
-) -> Result<(), EditError> {
-    let (old, facts) = {
-        let _step = Step::show(format!("Opening {name}…"));
-        session.admin.open(text, name)?
-    };
-
-    let mut new = in_editor(&session.editor, &session.runtime, name, &old)?;
-    // Editors end the last line with a newline, which is not part of a value that had none.
-    if !old.expose().ends_with(b"\n") && new.ends_with(b"\n") {
-        new.pop();
+    opened: &'a [Opened<'a>],
+    names: &[&Name],
+) -> Result<Vec<(&'a Opened<'a>, Zeroizing<String>)>, Vec<Problem>> {
+    let (found, mut problems) = buffer::parse(text, names);
+    let mut changed = Vec::new();
+    for Found { name, value, line } in found {
+        let opened = opened
+            .iter()
+            .find(|opened| *opened.name == name)
+            .expect("parse gives only names of the buffer");
+        let stored = opened.stored.as_ref().map(|stored| stored.value.as_str());
+        if value.is_empty() {
+            if stored.is_some() {
+                problems.push(Problem::at(
+                    line,
+                    format!("{name} is empty, and sauce edit does not delete secrets"),
+                ));
+            }
+            continue;
+        }
+        if stored == Some(value.as_str()) {
+            continue;
+        }
+        if value.len() > opened.bound {
+            problems.push(Problem::at(
+                line,
+                format!("{name} exceeds max {} B", opened.bound),
+            ));
+            continue;
+        }
+        changed.push((opened, value));
     }
-    let new = Value::from(new);
-    if new.expose() == old.expose() {
-        println!("{name} did not change");
-        return Ok(());
+    if problems.is_empty() {
+        Ok(changed)
+    } else {
+        problems.sort_by_key(|problem| problem.line);
+        Err(problems)
     }
-    if new.expose().is_empty() {
-        return Err(EditError::Empty);
-    }
-
-    let facts = Facts {
-        version: facts
-            .version
-            .checked_add(1)
-            .ok_or_else(|| EditError::Version(name.clone()))?,
-        set: Date::today(),
-        expires: certificate::expires(new.expose(), bound).map_or(facts.expires, Certificate::date),
-        generator: None,
-        revoke: false,
-        ..facts
-    };
-    let step = Step::show(format!("Encrypting {name}…"));
-    let update = Update {
-        path,
-        read: Some(text),
-        text: format::write(name, &new, &facts, bound, &secret.readers, gpg::wrap)?,
-        public: None,
-    };
-    publish::publish(session.root, &[update])?;
-    drop(step);
-    println!("edited {name}, version {}", facts.version);
-    Ok(())
 }
 
-/// Writes the value to a buffer in a folder of its own in `runtime`, opens it in `editor`, and gives what the editor saved.
-fn in_editor(
-    editor: &OsStr,
-    runtime: &Path,
-    name: &Name,
-    old: &Value,
-) -> Result<Vec<u8>, EditError> {
+fn listed(names: &[Name]) -> String {
+    names
+        .iter()
+        .map(Name::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Writes `text` to a buffer in a folder of its own in `runtime`, opens it in `editor`, and gives what the editor saved.
+fn in_editor(editor: &OsStr, runtime: &Path, text: &[u8]) -> Result<Zeroizing<Vec<u8>>, EditError> {
     let path = runtime.join(format!("sauce-edit-{}", process::id()));
     let folder_error = |source| EditError::Buffer {
         path: path.clone(),
@@ -431,7 +672,7 @@ fn in_editor(
         .mode(0o700)
         .create(&path)
         .map_err(folder_error)?;
-    let buffer = path.join(name.as_str().replace('/', "-"));
+    let buffer = path.join(BUFFER_FILE);
     let folder = Folder { path, buffer };
     if !File::open(&folder.path).is_ok_and(|open| in_memory(&open)) {
         return Err(EditError::NotInMemory(runtime.to_owned()));
@@ -446,7 +687,7 @@ fn in_editor(
         .create_new(true)
         .mode(0o600)
         .open(&folder.buffer)
-        .and_then(|mut file| file.write_all(old.expose()))
+        .and_then(|mut file| file.write_all(text))
         .map_err(buffer_error)?;
     // When a signal stops sauce while the editor runs, the shell outlives it and removes the buffer and the folder after the editor.
     let mut script = OsString::from("trap : HUP INT TERM; ");
@@ -464,7 +705,7 @@ fn in_editor(
         .arg(&folder.buffer)
         .arg(&folder.path)
         .arg(process::id().to_string());
-    // A terminal editor draws the value on its screen, which must not go into a redirected stdout.
+    // A terminal editor draws the buffer on its screen, which must not go into a redirected stdout.
     match OpenOptions::new().read(true).write(true).open("/dev/tty") {
         Ok(tty) => {
             let (output, error) = (tty.try_clone(), tty.try_clone());
@@ -481,9 +722,9 @@ fn in_editor(
     if !status.success() {
         return Err(EditError::Editor(status));
     }
-    let new = fs::read(&folder.buffer);
+    let saved = fs::read(&folder.buffer).map(Zeroizing::new);
     drop(folder);
-    new.map_err(buffer_error)
+    saved.map_err(buffer_error)
 }
 
 /// Whether the open folder keeps its files in memory that never goes to disk, from the mount that holds it.

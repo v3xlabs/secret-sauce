@@ -21,6 +21,7 @@ hkdf = { workspace = true }
 libc = { workspace = true }
 rand = { workspace = true, features = ["getrandom"] }
 rpassword = { workspace = true }
+saphyr-parser = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }

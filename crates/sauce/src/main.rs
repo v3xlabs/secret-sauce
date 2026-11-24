@@ -1,3 +1,4 @@
+mod buffer;
 mod certificate;
 mod clipboard;
 mod color;
@@ -139,7 +140,7 @@ enum Command {
         #[command(flatten)]
         identity: Identity,
     },
-    /// Open a secret in $EDITOR. Confirm each secret when using a pattern.
+    /// Open the secrets that match a name or a pattern in one YAML buffer in $EDITOR, and encrypt the values that changed.
     Edit {
         /// A name, or a quoted pattern where `*` stands for any text, such as 'sso/*'.
         #[arg(add = ArgValueCompleter::new(complete::patterns))]
