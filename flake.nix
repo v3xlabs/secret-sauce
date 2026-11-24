@@ -1479,6 +1479,27 @@
                 grep -Fx "# sauce edit 'ddclient/*'" seen
                 [[ $(value ddclient/api-token) == fixed-token ]]
                 [[ $(value ddclient/keep) == other-value ]]
+
+                # A token from an issuer opens like a generated value, with the plugin and the recorded expiry in its row.
+                # The buffer refuses a value that is no token of the issuer, and a new value is saved as a token pasted into sauce set, with the expiry of the declaration.
+                pat="--manifest ${issuerManifests pat}"
+                printf github_pat_first | sauce set github/pat --no-network --expires 2030-01-02 $pat
+                cat > issued <<EOF
+                if grep -qF '# sauce: fix the errors above' "\$1"; then
+                  cp "\$1" $PWD/seen
+                  sed -i 's|^github/pat: ghp_abcdef$|github/pat: github_pat_second|' "\$1"
+                else
+                  cp "\$1" $PWD/first
+                  sed -i 's|^github/pat: github_pat_first$|github/pat: ghp_abcdef|' "\$1"
+                fi
+                EOF
+                on_ramfs env EDITOR="sh $PWD/issued" sauce edit github/pat $pat | grep -x 'edited github/pat, version 2'
+                grep -A1 -Fx '# github-pat  expires 2030-01-02  notes' first | grep -x 'github/pat: github_pat_first'
+                head -n 1 seen | grep -Ex '# error: line [0-9]+: github/pat is a classic GitHub token; .*'
+                [[ $(sauce get github/pat --print $pat) == github_pat_second ]]
+                sauce get github/pat $pat > facts
+                grep -x 'made by: sauce set, for the github-pat issuer' facts
+                grep -x "expires: $(date -u -d '+90 days' +%F)" facts
                 touch $out
               '';
           issuers =
@@ -1546,12 +1567,11 @@
                 printf %s "$token" | sauce set github/pat --issued 2026-01-01 $changed
                 sauce get github/pat $changed | grep -x 'expires: 2026-03-02'
 
-                # A value set before its secret had an issuer is a format 1 file that shows in status, and sauce edit leaves an issuer secret to sauce set.
+                # A value set before its secret had an issuer is a format 1 file that shows in status.
                 jq 'del(.notes.secrets."github/pat".issuer)' ${issuerManifests pat} > plain.json
                 printf 'plain text' | sauce set github/pat --manifest plain.json
                 head -n 1 $file | grep -x 'sauce: 1'
                 sauce status $flags | grep -E '^! github/pat '
-                if EDITOR=true sauce edit github/pat $flags; then exit 1; fi
 
                 # Every command refuses a declaration that the plugin cannot use, a reference that it does not read, and an issuer next to a generator.
                 refused() {
@@ -1722,8 +1742,24 @@
                 if grep -Fx 'Nothing changed.' error; then exit 1; fi
                 diff before <(files)
 
+                # One buffer changes the address and the bot token, and both are saved.
+                # The buffer checks no token against an address, so the token keeps no token ID and no input version: sauce revoke has no token ID to send, and sauce check asks about the address, which --yes never confirms.
+                cat > hand <<EOF
+                sed -i "s|^mattermost/url: .*|mattermost/url: $url/|; s|^notes_mattermost_token: .*|notes_mattermost_token: abcdefghijklmnopqrstuvwxyz|" "\$1"
+                EOF
+                ${inRuntime} env EDITOR="sh $PWD/hand" sauce edit '*mattermost*' $mm > edited
+                grep -Ex 'edited mattermost/url, version [0-9]+' edited
+                grep -x 'edited notes_mattermost_token, version 5' edited
+                [[ $(sauce get mattermost/url --print $mm) == "$url/" ]]
+                requests=$(wc -l < mm.log)
+                if sauce revoke notes_mattermost_token $mm < /dev/null 2> error; then exit 1; fi
+                grep -F 'sauce does not know the token ID of notes_mattermost_token' error
+                if sauce check notes_mattermost_token --yes $mm > checked 2>&1; then exit 1; fi
+                grep -F 'mattermost/url is at v2, and the token kept no address' checked
+                [[ $(wc -l < mm.log) -eq $requests ]]
+
                 # A new version of the address keeps the token away from the server until it is confirmed on a terminal, which --yes does not do.
-                printf %s "$url/" | sauce set mattermost/url --no-network $mm
+                printf %s "$url" | sauce set mattermost/url --no-network $mm
                 requests=$(wc -l < mm.log)
                 if sauce check notes_mattermost_token --yes $mm; then exit 1; fi
                 [[ $(wc -l < mm.log) -eq $requests ]]

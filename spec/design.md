@@ -399,7 +399,8 @@ The same token set again with no date from `--expires` or the provider keeps the
 The facts keep the type and a digest of the declaration, as `spec/format.md` says, and the `ref` of the token when the provider names it in a reply to `make` or `check`.
 `sauce status` names a token whose declaration changed after it was set, and a value that was set before its secret had an issuer.
 `sauce get` says which issuer the token was set for, and `sauce list` shows the type in MADE BY.
-`sauce edit` skips a secret with an issuer, and `sauce import` refuses one, because `sauce set` is the command that checks a new token.
+`sauce edit` opens a secret with an issuer in the buffer and checks a new value by the shape of its token with no network, as "Editing in one buffer" says.
+`sauce import` refuses a secret with an issuer, because `sauce set` is the command that checks a new token with its provider.
 An edit of a value whose secret no longer has an issuer drops the old record.
 
 | Type | Token | What `sauce` does |
@@ -757,6 +758,7 @@ A cell that does not apply is left out.
 - `generated` and the recipe, such as `generated alphanum, 40<48`, when the declared `generator` made the stored value, and the recipe alone for a `once`, such as `once base64url, 32 B`.
 - `set` when a `generator` or a `once` is declared and the stored value was set by hand.
 - `generator changed` when the stored value names a generator that the declaration no longer has.
+- The type of the issuer, such as `cloudflare-token`, for a secret with an `issuer`.
 - `max N B` when `maxLength` is declared and the row shows no recipe.
 - `expires YYYY-MM-DD`, or `expired YYYY-MM-DD` for a past date.
 - The machines, joined with `,` as `sauce list` shows them, last on the row and right-aligned to the widest row of the buffer.
@@ -840,6 +842,14 @@ A generated secret with no file yet is left out with a row that names `sauce gen
 A key pair never opens, and `sauce rotate` makes a new one.
 Each secret that the buffer leaves out is a row after the last entry, as `sauce status` gives it: `# ○ name  reason  command`, such as `# ○ asterisk/tls-key  key pair  sauce rotate asterisk/tls-key`.
 When the buffer leaves out every match, no editor opens, and `sauce edit` prints the rows.
+
+A secret with an `issuer` opens the same way, with a pattern and with its exact name.
+Its row names the type of the issuer, such as `cloudflare-token`, and the recorded expiry, and no `max N B`.
+A changed value must start with the prefix, have the shape of a token of its issuer and the shape of every role in which another declaration reads it, as for `sauce set`, and no request goes to the provider.
+An unchanged value keeps its file and its issuer record.
+A changed value is saved as a token set by hand: its record keeps the type and the digest of the declaration, and names no token at the provider, so `sauce rotate` makes a new token and `sauce revoke` has no token ID to send, and its expiry comes from the value or from `days`, never from the provider.
+The buffer checks no token against an address, so a saved token keeps no input version, and the next `sauce check` or `sauce rotate` asks about its address as for a token that never had a record.
+A secret with an issuer and no file yet is left out with a row that names `sauce set`.
 
 A secret that you bring yourself and that has no file yet is an empty entry.
 A value there makes the file, with `version` 1 and the `set` date of today.

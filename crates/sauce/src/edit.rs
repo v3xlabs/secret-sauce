@@ -23,11 +23,12 @@ use crate::{
     certificate::{self, Certificate},
     gpg,
     identity::{Admin, IdentityError, OpenError},
-    issuer::input,
+    issuer,
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
     publish::{self, PublishError, Update},
     rotate::matches,
+    set::{self, SetError},
     spinner::Step,
 };
 
@@ -62,8 +63,6 @@ pub enum EditError {
     Everything,
     #[error("{0} is a key pair, and `sauce rotate {0}` makes a new one with its public key")]
     KeyPair(Name),
-    #[error("{0} has an issuer; run `sauce set {0}` to enter a new token")]
-    Issuer(Name),
     #[error("secret {name}: {source}")]
     Recipe {
         name: Name,
@@ -165,8 +164,12 @@ impl Opened<'_> {
         let mut recipe = false;
         if let Some(stored) = &self.stored {
             // The stored facts say how this value was made, as `sauce get` reads them.
-            match stored.facts.generator {
-                Some(digest) if Some(digest) == definition.digest() => {
+            match (&definition.issuer, stored.facts.generator) {
+                (Some(declaration), _) => {
+                    recipe = true;
+                    cells.push(declaration.r#type.clone());
+                }
+                (None, Some(digest)) if Some(digest) == definition.digest() => {
                     recipe = true;
                     cells.push(if definition.generator.is_some() {
                         format!("generated {}", definition.made_by())
@@ -174,9 +177,11 @@ impl Opened<'_> {
                         definition.made_by()
                     });
                 }
-                Some(_) => cells.push(String::from("generator changed")),
-                None if definition.declaration().is_some() => cells.push(String::from("set")),
-                None => {}
+                (None, Some(_)) => cells.push(String::from("generator changed")),
+                (None, None) if definition.declaration().is_some() => {
+                    cells.push(String::from("set"));
+                }
+                (None, None) => {}
             }
         }
         if let (false, Some(max)) = (recipe, definition.max_length) {
@@ -193,6 +198,8 @@ impl Opened<'_> {
     }
 
     /// Encrypts `value` and puts the file in place, and gives the new version, or `None` when the file changed on disk while the editor was open.
+    ///
+    /// A value of a secret with an issuer is saved as a token set by hand: its record names no token at the provider and keeps no input version, because nothing checked it against an address, and its expiry comes from the value or from `days`.
     fn save(&self, root: &Path, value: &str) -> Result<Option<u32>, EditError> {
         let name = self.name;
         let value = Value::from(value.as_bytes().to_vec());
@@ -207,7 +214,7 @@ impl Opened<'_> {
                 set: Date::today(),
                 expires: certificate.map_or(stored.facts.expires, Certificate::date),
                 generator: None,
-                // `plan` leaves out a secret with an issuer, so the old record no longer matches any declaration.
+                // A value of a secret whose declaration no longer has an issuer drops the old record.
                 issuer: None,
                 revoke: false,
                 ..stored.facts.clone()
@@ -222,6 +229,26 @@ impl Opened<'_> {
                 formerly: Vec::new(),
                 revoke: false,
             },
+        };
+        let facts = match &self.secret.definition.issuer {
+            Some(declaration) => {
+                let plugin =
+                    issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
+                Facts {
+                    issued: None,
+                    expires: plugin
+                        .expires(&value)
+                        .or_else(|| certificate.and_then(Certificate::date))
+                        .or_else(|| Date::today().after(declaration.days?.get())),
+                    issuer: Some(
+                        declaration
+                            .record(None)
+                            .expect("a record with no ref has no ref to refuse"),
+                    ),
+                    ..facts
+                }
+            }
+            None => facts,
         };
         let _step = Step::show(format!("Encrypting {name}…"));
         let update = Update {
@@ -379,9 +406,6 @@ fn plan<'a>(
         return Err(EditError::KeyPair(name.clone()));
     }
     let issuer = secret.definition.issuer.is_some();
-    if exact && issuer {
-        return Err(EditError::Issuer(name.clone()));
-    }
     let bound = secret.definition.bound(recipe.as_ref());
     let path = secret.path(name, root)?;
     let text = match format::load(&path) {
@@ -425,13 +449,6 @@ fn plan<'a>(
             name,
             "key pair",
             &format!("sauce rotate {name}"),
-        )));
-    }
-    if issuer {
-        return Ok(Plan::LeaveOut(buffer::left_out(
-            name,
-            "issuer",
-            &format!("sauce set {name}"),
         )));
     }
     Ok(Plan::Open(Planned {
@@ -654,18 +671,15 @@ fn check<'a>(
             ));
             continue;
         }
-        let prefix = opened.secret.definition.prefix();
-        if !value.starts_with(prefix) {
-            problems.push(Problem::at(
-                line,
-                format!("{name} must start with {prefix}"),
-            ));
-            continue;
-        }
-        if let Err(problem) =
-            input::inspect(secrets, &name, &Value::from(value.as_bytes().to_vec()))
+        if let Err(error) =
+            set::check_value(secrets, &name, &Value::from(value.as_bytes().to_vec()))
         {
-            problems.push(Problem::at(line, format!("{name} {problem}")));
+            let problem = match error {
+                SetError::Prefix { prefix, .. } => format!("{name} must start with {prefix}"),
+                SetError::Shape { problem, .. } => format!("{name} {problem}"),
+                error => error.to_string(),
+            };
+            problems.push(Problem::at(line, problem));
             continue;
         }
         changed.push((opened, value));

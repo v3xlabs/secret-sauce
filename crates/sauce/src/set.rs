@@ -591,7 +591,7 @@ impl Run<'_> {
         }
         let value = self.read(name, bound, required_by)?;
         self.inspect(name, &value)?;
-        self.check_value(name, plugin, value, inputs)
+        self.check_provider(name, plugin, value, inputs)
     }
 
     /// Reads the value of `name` from a hidden prompt on a terminal, else from stdin, after the note of the secret.
@@ -675,18 +675,14 @@ impl Run<'_> {
         Ok(found)
     }
 
-    /// Checks the shape of the value, then on a terminal with the network asks the provider whether it takes the value, and keeps the expiry and the ref that the provider says.
-    fn check_value(
+    /// Asks the provider on a terminal with the network whether it takes the value, and keeps the expiry and the ref that the provider says.
+    fn check_provider(
         &self,
         name: &Name,
         plugin: &dyn Plugin,
         value: Value,
         inputs: &Inputs<'_>,
     ) -> Result<Token, SetError> {
-        plugin.inspect(&value).map_err(|problem| SetError::Shape {
-            name: name.clone(),
-            problem,
-        })?;
         let Some(host) = plugin
             .host(inputs)
             .filter(|_| self.network && self.terminal)
@@ -887,22 +883,12 @@ impl Run<'_> {
         Ok(Some((redeemed, lock)))
     }
 
-    /// Refuses a value of `name` that is empty, that does not start with the prefix of its declaration, or whose shape a secret that refers to it does not take.
+    /// Refuses a value of `name` that is empty, or that [`check_value`] refuses.
     fn inspect(&self, name: &Name, value: &Value) -> Result<(), SetError> {
         if value.expose().is_empty() {
             return Err(SetError::Empty);
         }
-        let prefix = self.secrets[name].definition.prefix();
-        if !value.expose().starts_with(prefix.as_bytes()) {
-            return Err(SetError::Prefix {
-                name: name.clone(),
-                prefix: prefix.to_owned(),
-            });
-        }
-        input::inspect(self.secrets, name, value).map_err(|problem| SetError::Shape {
-            name: name.clone(),
-            problem,
-        })
+        check_value(self.secrets, name, value)
     }
 
     /// The key of the admin, found once for the run, so that gpg asks at most once.
@@ -1045,6 +1031,35 @@ pub fn header(
         say.out.name(name.as_str()),
         say.out.dim(&description.summary)
     );
+}
+
+/// Refuses a value of `name` that does not start with the prefix of its declaration, whose shape a secret that refers to it does not take, or whose shape is not a token of its issuer, with no network.
+///
+/// `sauce set` and `sauce edit` check a new value with it.
+pub fn check_value(
+    secrets: &BTreeMap<Name, Secret<'_>>,
+    name: &Name,
+    value: &Value,
+) -> Result<(), SetError> {
+    let definition = secrets[name].definition;
+    let prefix = definition.prefix();
+    if !value.expose().starts_with(prefix.as_bytes()) {
+        return Err(SetError::Prefix {
+            name: name.clone(),
+            prefix: prefix.to_owned(),
+        });
+    }
+    let shape = |problem| SetError::Shape {
+        name: name.clone(),
+        problem,
+    };
+    input::inspect(secrets, name, value).map_err(shape)?;
+    if let Some(declaration) = &definition.issuer {
+        let plugin =
+            issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
+        plugin.inspect(value).map_err(shape)?;
+    }
+    Ok(())
 }
 
 /// Checks the value of `dependency`, which `name` reads in `role`, before the plugin of `name` sees it, by its shape with no network.
