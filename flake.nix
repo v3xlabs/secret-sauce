@@ -80,7 +80,7 @@
 
           # Runs a command as root of a user namespace, in a new root where `/` is a tmpfs of its own and `/run` is a fresh ramfs of mode 0700.
           # sauce edit accepts XDG_RUNTIME_DIR=/run there, because no other user owns or can write `/` or `/run`, which the `/` of the build sandbox does not give.
-          # RUN_FS=tmpfs gives `/run` a tmpfs that can swap.
+          # RUN_FS=tmpfs gives `/run` a plain tmpfs.
           # The command starts in the same folder, and `/nix`, the build folder, `/proc` and `/dev` are the ones of the build.
           inRuntime = pkgs.writeShellScript "in-runtime" ''
             exec ${pkgs.util-linux}/bin/unshare -rm ${pkgs.bash}/bin/bash -c '
@@ -1220,10 +1220,10 @@
                 grep -F 'another user can change /dev/shm' out
                 test ! -e started
 
-                # A tmpfs that can swap never gets the value, and the editor never starts.
-                if RUN_FS=tmpfs ${inRuntime} env EDITOR="touch $PWD/started" sauce edit ddclient/api-token $flags 2> out; then exit 1; fi
-                grep -F '/run can go to disk' out
-                test ! -e started
+                # A plain tmpfs opens with no warning, and the editor starts.
+                RUN_FS=tmpfs ${inRuntime} env EDITOR="touch $PWD/started" sauce edit ddclient/api-token $flags 2> out
+                test -e started
+                test ! -s out
                 [[ $(sha256sum < example/secrets/ddclient/api-token.sauce.yaml) == "$sum" ]]
 
                 # After the save and before vim exits, vim lists the swap, backup and undo folders, where a swap file still exists.

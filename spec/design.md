@@ -407,7 +407,7 @@ An empty line inside a note is `#` alone, and empty lines at the end of a note a
 Other control characters in a note or a machine name become U+FFFD, so no note text reaches the YAML.
 `sauce` reads no comment, so a changed comment changes nothing.
 
-The buffer is a file of mode 0600, in a folder of mode 0700 in `$XDG_RUNTIME_DIR`, which must be a ramfs or a tmpfs mounted with `noswap`.
+The buffer is a file of mode 0600, in a folder of mode 0700 in `$XDG_RUNTIME_DIR`.
 When the first word of `$EDITOR`, in quotes or not, is `vim` or `nvim`, `sauce` puts `-n -i NONE -c 'set nobackup nowritebackup noundofile'` right after it at every run of the editor, so vim keeps no swap, backup, undo, viminfo or ShaDa file.
 A wrapper script and any other editor get no options, so set them up to keep none of these files.
 `sauce` removes the folder when the edit ends.
@@ -710,11 +710,11 @@ A service that owns a secret can make its file larger until the 16 MiB are full,
 
 Linux refuses a tmpfs that never goes to swap in an unprivileged user namespace, so secret-sauce does not support containers.
 
-`sauce edit` keeps a value from other users of the machine and from the disk, through swap or the files of the editor.
+`sauce edit` keeps a value from other users of the machine.
 It does not keep a value from your own user, because a program of yours can read the buffer or the memory of `sauce`, as it can with sops.
-So the buffer is a plain file in a new folder of mode 0700 under `$XDG_RUNTIME_DIR`, which must be a ramfs or a tmpfs mounted with `noswap`, and the editor gets its plain path.
+So the buffer is a plain file in a new folder of mode 0700 under `$XDG_RUNTIME_DIR`, and the editor gets its plain path.
 `$XDG_RUNTIME_DIR` must be a canonical absolute folder of the user with mode 0700, and each folder above it must belong to root or the user and be writable by nobody else, so no other user can move the buffer to another place.
-`sauce` removes the buffer and then the folder, and a file that the editor itself leaves in the folder stays there, in memory, until you remove it or the machine restarts.
+`sauce` removes the buffer and then the folder, and a file that the editor itself leaves in the folder stays there until you remove it.
 
 `sauce import` moves each mapped value into memory that it wipes, but the buffers that `serde_json` fills while it parses the output of sops, and the values of the keys that the mapping does not name, are not wiped.
 

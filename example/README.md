@@ -293,9 +293,7 @@ Save it with no change, or quit the editor with an error, such as `:cq` in vim, 
 When another writer changed a secret while the editor was open, that secret keeps the other value, `sauce edit` names it, and the other changes are written.
 
 `sauce edit` writes the buffer to a file with mode 0600, in a folder of its own in `$XDG_RUNTIME_DIR`, and removes the folder when the editor closes.
-It refuses to start when that folder can reach disk, or when another user can change `$XDG_RUNTIME_DIR` or a folder above it.
-Only a ramfs or a tmpfs mounted with `noswap` passes, because any other tmpfs can go to swap, and swap that is in memory today, such as zram, can write back to disk.
-The `/run/user` tmpfs of most desktops has no `noswap`, so mount a ramfs or a `noswap` tmpfs that you own and point `XDG_RUNTIME_DIR` at it for the edit.
+It refuses to start when another user can change `$XDG_RUNTIME_DIR` or a folder above it.
 
 When the first word of `$EDITOR` is `vim` or `nvim`, by its file name, and `$EDITOR` has no quote, `sauce` starts the editor with no swap file, no backup, no undo file, no `patchmode` file and no viminfo or shada file, so a vimrc that keeps them in your home folder does not get the value.
 An `$EDITOR` with a quote or that starts with a variable assignment, such as `VIM=/opt/vim vim`, a wrapper script and any other editor get no options from `sauce`.

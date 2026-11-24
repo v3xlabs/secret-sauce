@@ -4,14 +4,11 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt::Write as _,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{self, Write as _},
-    os::{
-        fd::AsRawFd as _,
-        unix::{
-            ffi::{OsStrExt as _, OsStringExt as _},
-            fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
-        },
+    os::unix::{
+        ffi::{OsStrExt as _, OsStringExt as _},
+        fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
     },
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -89,17 +86,10 @@ pub enum EditError {
     Readers(Name),
     #[error("EDITOR is not set, and sauce edit opens the values in it")]
     NoEditor,
-    #[error(
-        "XDG_RUNTIME_DIR is not set, and sauce edit keeps the values only in that memory-backed folder"
-    )]
+    #[error("XDG_RUNTIME_DIR is not set, and sauce edit keeps the values in a folder in it")]
     NoRuntimeDir,
     #[error("XDG_RUNTIME_DIR {} is not safe for the values: {reason}", path.display())]
     UnsafeRuntimeDir { path: PathBuf, reason: String },
-    #[error(
-        "{} can go to disk, and sauce edit keeps the values only on a ramfs or on a tmpfs mounted with noswap",
-        .0.display()
-    )]
-    NotInMemory(PathBuf),
     #[error("cannot make the buffer {}: {source}", path.display())]
     Buffer {
         path: PathBuf,
@@ -147,7 +137,7 @@ impl Drop for Folder {
     }
 }
 
-/// `$EDITOR` and the memory-backed folder that holds the buffer.
+/// `$EDITOR` and the folder that holds the buffer.
 struct Session {
     editor: OsString,
     runtime: PathBuf,
@@ -501,9 +491,6 @@ fn environment() -> Result<Session, EditError> {
             reason,
         });
     }
-    if !File::open(&runtime).is_ok_and(|open| in_memory(&open)) {
-        return Err(EditError::NotInMemory(runtime));
-    }
     Ok(Session { editor, runtime })
 }
 
@@ -682,9 +669,6 @@ fn in_editor(editor: &OsStr, runtime: &Path, text: &[u8]) -> Result<Zeroizing<Ve
         .map_err(folder_error)?;
     let buffer = path.join(BUFFER_FILE);
     let folder = Folder { path, buffer };
-    if !File::open(&folder.path).is_ok_and(|open| in_memory(&open)) {
-        return Err(EditError::NotInMemory(runtime.to_owned()));
-    }
     let shown = folder.buffer.clone();
     let buffer_error = |source| EditError::Buffer {
         path: shown.clone(),
@@ -735,44 +719,6 @@ fn in_editor(editor: &OsStr, runtime: &Path, text: &[u8]) -> Result<Zeroizing<Ve
     saved.map_err(buffer_error)
 }
 
-/// Whether the open folder keeps its files in memory that never goes to disk, from the mount that holds it.
-fn in_memory(folder: &File) -> bool {
-    // A mount path need not be UTF-8, so the table is read as bytes, and only its ASCII fields are compared.
-    let (Ok(fdinfo), Ok(mountinfo)) = (
-        fs::read_to_string(format!("/proc/self/fdinfo/{}", folder.as_raw_fd())),
-        fs::read("/proc/self/mountinfo"),
-    ) else {
-        return false;
-    };
-    fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .is_some_and(|id| holds_in_memory(id.trim().as_bytes(), &mountinfo))
-}
-
-/// Whether the mount with the ID `id` in `mountinfo` is a ramfs, or a tmpfs with `noswap`.
-///
-/// Any other tmpfs can go to swap, and a swap that is in memory today, such as zram, can write back to disk or get a disk swap next to it.
-fn holds_in_memory(id: &[u8], mountinfo: &[u8]) -> bool {
-    let Some(line) = mountinfo
-        .split(|&byte| byte == b'\n')
-        .find(|line| line.split(|&byte| byte == b' ').next() == Some(id))
-    else {
-        return false;
-    };
-    let Some(start) = line.windows(3).position(|window| window == b" - ") else {
-        return false;
-    };
-    let mut fields = line[start + 3..].split(|&byte| byte == b' ');
-    match (fields.next(), fields.next(), fields.next()) {
-        (Some(b"ramfs"), ..) => true,
-        (Some(b"tmpfs"), _, Some(options)) => options
-            .split(|&byte| byte == b',')
-            .any(|option| option == b"noswap"),
-        _ => false,
-    }
-}
-
 /// The command of `editor`, with [`VIM_OPTIONS`] right after its first word when that word runs vim or neovim.
 ///
 /// A command with a quote gets no options, because only `sh` knows where its first word ends, and the word ends at ASCII white space only, as `sh` splits it, so a path may hold any other bytes.
@@ -810,29 +756,7 @@ fn editor_command(editor: &OsStr) -> OsString {
 mod tests {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 
-    use super::{VIM_OPTIONS, editor_command, holds_in_memory};
-
-    /// Mount 44 has a root that is not UTF-8, which must not hide the other lines.
-    const MOUNTINFO: &[u8] = b"\
-22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
-40 22 0:40 / /run/user/1000 rw,nosuid,nodev,relatime shared:20 - tmpfs tmpfs rw,size=3240584k,mode=700
-41 22 0:41 / /run/sauce rw,nosuid,nodev,noexec,relatime shared:21 - tmpfs none rw,size=16384k,noswap
-42 22 0:42 / /run/ram rw,relatime shared:22 - ramfs ramfs rw
-43 42 8:17 / /run/ram/edit\\040work rw,relatime shared:23 - ext4 /dev/sdb1 rw
-44 22 259:2 /data/\xff /mnt rw,relatime shared:24 - ext4 /dev/nvme0n1p2 rw
-";
-
-    #[test]
-    fn only_a_ramfs_or_a_tmpfs_with_noswap_holds_the_buffer() {
-        let holds = |id: &str| holds_in_memory(id.as_bytes(), MOUNTINFO);
-        assert!(holds("42"));
-        assert!(holds("41"));
-        assert!(!holds("40"));
-        assert!(!holds("22"));
-        assert!(!holds("43"));
-        assert!(!holds("44"));
-        assert!(!holds("99"));
-    }
+    use super::{VIM_OPTIONS, editor_command};
 
     #[test]
     fn vim_options_follow_the_command_word() {
