@@ -7,18 +7,12 @@ use std::{
 
 use super::Name;
 
-/// The longest `type` of an issuer.
-///
-/// The step of `facts` holds an issuer of this length, so a longer type would need a larger step for every file.
+/// The step of the facts holds this length, so a longer type would move every file to a larger step.
 const LONGEST_TYPE: usize = 32;
 
-/// The longest `ref` of an issuer, such as the ID of a token at its provider.
-///
-/// The step of `facts` holds an issuer with a ref of this length, so a longer ref would move every file of format 2 to a larger step.
-/// A SHA-256 digest in hex, the longest ID that a planned provider gives, fits.
+/// The step of the facts holds this length, so a longer ref would move every file of format 2 to a larger step.
 const LONGEST_REFERENCE: usize = 64;
 
-/// A day of the Gregorian calendar, written `YYYY-MM-DD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Date {
     year: u16,
@@ -30,7 +24,6 @@ pub struct Date {
 #[error("a date is a real day, written `YYYY-MM-DD`")]
 pub struct DateError;
 
-/// The plugin and the declaration that a value was set for, and what finds the token at its provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issuer {
     r#type: String,
@@ -46,7 +39,6 @@ pub struct Issuer {
 )]
 pub struct IssuerTypeError;
 
-/// The secret that an issuer declaration refers to, and its version at the write of the value that refers to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputVersion {
     /// The key of the declaration where the plugin reads the secret.
@@ -66,41 +58,40 @@ pub struct InputKeyError;
 )]
 pub struct IssuerReferenceError;
 
-/// The facts of a secret, which a file holds encrypted in `facts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
     /// The number of writes of a value.
     pub version: u32,
     /// The date of the last write of a value.
     pub set: Date,
-    /// The date a provider issued the secret.
     pub issued: Option<Date>,
-    /// The date the secret stops working.
     pub expires: Option<Date>,
     /// The SHA-256 digest of the declared generator.
     pub generator: Option<[u8; 32]>,
-    /// The issuer of the value, which a file with a `generator` never has.
+    /// A file with a `generator` never has one.
     pub issuer: Option<Issuer>,
-    /// The former names of the secret, oldest first.
+    /// Oldest first.
     pub formerly: Vec<Name>,
     /// A former reader still knows the value.
     pub revoke: bool,
 }
 
+struct Digest([u8; 32]);
+
+struct Fields<'a>(Peekable<Lines<'a>>);
+
 impl Date {
-    /// The number of days from `self` to `later`, which is negative when `later` is earlier.
     #[must_use]
     pub fn days_until(self, later: Self) -> i64 {
         later.days() - self.days()
     }
 
-    /// The day `days` after `self`, or `None` past the year 9999, which a fact cannot write.
     #[must_use]
     pub fn after(self, days: u16) -> Option<Self> {
         Self::from_days(self.days() + i64::from(days))
     }
 
-    /// The days since 1970-01-01, with `days_from_civil` of Howard Hinnant.
+    /// Howard Hinnant's `days_from_civil`, counted from 1970-01-01.
     fn days(self) -> i64 {
         let month = i64::from(self.month);
         let year = i64::from(self.year) - i64::from(month <= 2);
@@ -111,8 +102,6 @@ impl Date {
         era * 146_097 + day_of_era - 719_468
     }
 
-    /// The current day in UTC.
-    ///
     /// # Panics
     ///
     /// When the clock of the system is before 1970.
@@ -125,7 +114,6 @@ impl Date {
         Self::from_unix(seconds).expect("the clock is before the year 10000")
     }
 
-    /// The day in UTC of `seconds` after 1970-01-01 00:00:00 UTC, or `None` past the year 9999.
     #[must_use]
     pub fn from_unix(seconds: u64) -> Option<Self> {
         i64::try_from(seconds / 86_400)
@@ -133,7 +121,7 @@ impl Date {
             .and_then(Self::from_days)
     }
 
-    /// The day `days` after 1970-01-01, with `civil_from_days` of Howard Hinnant, or `None` outside the years 0 to 9999.
+    /// Howard Hinnant's `civil_from_days`, and `None` for a year that `YYYY` cannot write.
     fn from_days(days: i64) -> Option<Self> {
         let days = days + 719_468;
         let (era, day_of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
@@ -179,8 +167,7 @@ impl Date {
 }
 
 impl Issuer {
-    /// `declaration` is the SHA-256 digest of the issuer declaration.
-    pub fn new(r#type: &str, declaration: [u8; 32]) -> Result<Self, IssuerTypeError> {
+    pub fn new(r#type: &str, declaration_digest: [u8; 32]) -> Result<Self, IssuerTypeError> {
         let valid = (1..=LONGEST_TYPE).contains(&r#type.len())
             && r#type.as_bytes()[0].is_ascii_lowercase()
             && r#type
@@ -191,13 +178,12 @@ impl Issuer {
         }
         Ok(Self {
             r#type: r#type.to_owned(),
-            declaration,
+            declaration: declaration_digest,
             inputs: Vec::new(),
             reference: None,
         })
     }
 
-    /// The same issuer with `reference`, the `ref` that finds the token at its provider.
     pub fn with_reference(self, reference: &str) -> Result<Self, IssuerReferenceError> {
         let valid = (1..=LONGEST_REFERENCE).contains(&reference.len())
             && reference
@@ -212,7 +198,6 @@ impl Issuer {
         })
     }
 
-    /// The issuer with these inputs in place of its own, sorted by key, and with the first of each key.
     #[must_use]
     pub fn with_inputs(mut self, mut inputs: Vec<InputVersion>) -> Self {
         inputs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -241,7 +226,6 @@ impl Issuer {
         self.reference.as_deref()
     }
 
-    /// The same issuer with no `ref`, for a token that ended.
     #[must_use]
     pub fn without_reference(self) -> Self {
         Self {
@@ -284,6 +268,110 @@ impl InputVersion {
     }
 }
 
+impl Facts {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut fields = Fields(text.lines().peekable());
+        // An optional fact that does not parse becomes `None`, and then the printed text differs.
+        let facts = Self {
+            version: fields.field("version: ")?.parse().ok()?,
+            set: Date::parse(fields.field("set: ")?)?,
+            issued: fields.field("issued: ").and_then(Date::parse),
+            expires: fields.field("expires: ").and_then(Date::parse),
+            generator: fields
+                .field("generator: ")
+                .and_then(Digest::parse)
+                .map(|digest| digest.0),
+            issuer: {
+                let issuer = fields.field("issuer: ");
+                let inputs = iter::from_fn(|| fields.field("input: "))
+                    .map(|line| {
+                        let mut parts = line.split(' ');
+                        let (Some(key), Some(secret), Some(version), None) =
+                            (parts.next(), parts.next(), parts.next(), parts.next())
+                        else {
+                            return None;
+                        };
+                        InputVersion::new(key, secret.parse().ok()?, version.parse().ok()?).ok()
+                    })
+                    .collect::<Option<_>>()?;
+                issuer.and_then(|line| {
+                    let mut parts = line.splitn(3, ' ');
+                    let issuer = Issuer::new(parts.next()?, Digest::parse(parts.next()?)?.0)
+                        .ok()?
+                        .with_inputs(inputs);
+                    match parts.next() {
+                        Some(reference) => issuer.with_reference(reference).ok(),
+                        None => Some(issuer),
+                    }
+                })
+            },
+            formerly: iter::from_fn(|| fields.field("formerly: "))
+                .map(|name| name.parse().ok())
+                .collect::<Option<_>>()?,
+            revoke: fields.field("revoke: true").is_some(),
+        };
+        let one_origin = facts.generator.is_none() || facts.issuer.is_none();
+        (one_origin && facts.to_string() == text).then_some(facts)
+    }
+
+    /// The step of the facts follows this, so it stays the same when an optional fact comes or goes.
+    #[must_use]
+    pub fn longest_text_len(&self) -> usize {
+        let (generator, issuer) = if let Some(issuer) = &self.issuer {
+            let issuer = Issuer {
+                r#type: "a".repeat(LONGEST_TYPE),
+                declaration: [0; 32],
+                inputs: issuer
+                    .inputs
+                    .iter()
+                    .map(|input| InputVersion {
+                        version: u32::MAX,
+                        ..input.clone()
+                    })
+                    .collect(),
+                reference: Some("a".repeat(LONGEST_REFERENCE)),
+            };
+            (None, Some(issuer))
+        } else {
+            (Some([0; 32]), None)
+        };
+        Self {
+            version: u32::MAX,
+            set: self.set,
+            issued: Some(self.set),
+            expires: Some(self.set),
+            generator,
+            issuer,
+            formerly: self.formerly.clone(),
+            revoke: true,
+        }
+        .to_string()
+        .len()
+    }
+}
+
+impl Digest {
+    fn parse(hex: &str) -> Option<Self> {
+        let mut digest = [0; 32];
+        if hex.len() != 64 {
+            return None;
+        }
+        for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        Some(Self(digest))
+    }
+}
+
+impl<'a> Fields<'a> {
+    fn field(&mut self, key: &str) -> Option<&'a str> {
+        self.0
+            .next_if(|line| line.starts_with(key))
+            .map(|line| &line[key.len()..])
+    }
+}
+
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
@@ -298,143 +386,46 @@ impl FromStr for Date {
     }
 }
 
-/// Parses the text that `print` makes, and nothing else.
-pub fn parse(text: &str) -> Option<Facts> {
-    let mut lines = text.lines().peekable();
-    let lines = &mut lines;
-    // An optional fact that does not parse becomes `None`, and then the printed text differs.
-    let facts = Facts {
-        version: field(lines, "version: ")?.parse().ok()?,
-        set: Date::parse(field(lines, "set: ")?)?,
-        issued: field(lines, "issued: ").and_then(Date::parse),
-        expires: field(lines, "expires: ").and_then(Date::parse),
-        generator: field(lines, "generator: ").and_then(digest),
-        issuer: {
-            let issuer = field(lines, "issuer: ");
-            let inputs = iter::from_fn(|| field(lines, "input: "))
-                .map(|line| {
-                    let mut parts = line.split(' ');
-                    let (Some(key), Some(secret), Some(version), None) =
-                        (parts.next(), parts.next(), parts.next(), parts.next())
-                    else {
-                        return None;
-                    };
-                    InputVersion::new(key, secret.parse().ok()?, version.parse().ok()?).ok()
-                })
-                .collect::<Option<_>>()?;
-            issuer.and_then(|line| {
-                let mut parts = line.splitn(3, ' ');
-                let issuer = Issuer::new(parts.next()?, digest(parts.next()?)?)
-                    .ok()?
-                    .with_inputs(inputs);
-                match parts.next() {
-                    Some(reference) => issuer.with_reference(reference).ok(),
-                    None => Some(issuer),
-                }
-            })
-        },
-        formerly: iter::from_fn(|| field(lines, "formerly: "))
-            .map(|name| name.parse().ok())
-            .collect::<Option<_>>()?,
-        revoke: field(lines, "revoke: true").is_some(),
-    };
-    let one_origin = facts.generator.is_none() || facts.issuer.is_none();
-    (one_origin && print(&facts) == text).then_some(facts)
+impl fmt::Display for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
 }
 
-pub fn print(facts: &Facts) -> String {
-    let mut lines = vec![
-        format!("version: {}", facts.version),
-        format!("set: {}", facts.set),
-    ];
-    lines.extend(facts.issued.map(|date| format!("issued: {date}")));
-    lines.extend(facts.expires.map(|date| format!("expires: {date}")));
-    lines.extend(
-        facts
-            .generator
-            .map(|digest| format!("generator: {}", hex(&digest))),
-    );
-    if let Some(issuer) = &facts.issuer {
-        let mut line = format!("issuer: {} {}", issuer.r#type, hex(&issuer.declaration));
-        if let Some(reference) = &issuer.reference {
-            line.push(' ');
-            line.push_str(reference);
+impl fmt::Display for Facts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "version: {}", self.version)?;
+        writeln!(f, "set: {}", self.set)?;
+        if let Some(date) = self.issued {
+            writeln!(f, "issued: {date}")?;
         }
-        lines.push(line);
-        lines.extend(
-            issuer
-                .inputs
-                .iter()
-                .map(|input| format!("input: {} {} {}", input.key, input.secret, input.version)),
-        );
+        if let Some(date) = self.expires {
+            writeln!(f, "expires: {date}")?;
+        }
+        if let Some(generator) = self.generator {
+            writeln!(f, "generator: {}", Digest(generator))?;
+        }
+        if let Some(issuer) = &self.issuer {
+            write!(
+                f,
+                "issuer: {} {}",
+                issuer.r#type,
+                Digest(issuer.declaration)
+            )?;
+            if let Some(reference) = &issuer.reference {
+                write!(f, " {reference}")?;
+            }
+            writeln!(f)?;
+            for input in &issuer.inputs {
+                writeln!(f, "input: {} {} {}", input.key, input.secret, input.version)?;
+            }
+        }
+        for name in &self.formerly {
+            writeln!(f, "formerly: {name}")?;
+        }
+        if self.revoke {
+            writeln!(f, "revoke: true")?;
+        }
+        Ok(())
     }
-    lines.extend(
-        facts
-            .formerly
-            .iter()
-            .map(|name| format!("formerly: {name}")),
-    );
-    lines.extend(facts.revoke.then(|| "revoke: true".to_owned()));
-    lines.into_iter().map(|line| line + "\n").collect()
-}
-
-/// The length of the text of these facts when every fact is set and at its longest.
-///
-/// The step of `facts` follows this length, so it stays the same when an optional fact comes or goes.
-/// The format number already shows whether a file has an issuer, so a file of format 2 counts the longest `issuer`, with its inputs at their longest version, and a file of format 1 the `generator`.
-pub fn longest(facts: &Facts) -> usize {
-    let (generator, issuer) = if let Some(issuer) = &facts.issuer {
-        let issuer = Issuer {
-            r#type: "a".repeat(LONGEST_TYPE),
-            declaration: [0; 32],
-            inputs: issuer
-                .inputs
-                .iter()
-                .map(|input| InputVersion {
-                    version: u32::MAX,
-                    ..input.clone()
-                })
-                .collect(),
-            reference: Some("a".repeat(LONGEST_REFERENCE)),
-        };
-        (None, Some(issuer))
-    } else {
-        (Some([0; 32]), None)
-    };
-    print(&Facts {
-        version: u32::MAX,
-        set: facts.set,
-        issued: Some(facts.set),
-        expires: Some(facts.set),
-        generator,
-        issuer,
-        formerly: facts.formerly.clone(),
-        revoke: true,
-    })
-    .len()
-}
-
-fn field<'a>(lines: &mut Peekable<Lines<'a>>, key: &str) -> Option<&'a str> {
-    lines
-        .next_if(|line| line.starts_with(key))
-        .map(|line| &line[key.len()..])
-}
-
-fn digest(hex: &str) -> Option<[u8; 32]> {
-    let mut digest = [0; 32];
-    if hex.len() != 64 {
-        return None;
-    }
-    for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(digest)
-}
-
-fn hex(digest: &[u8; 32]) -> String {
-    digest
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0xf])
-        .map(|nibble| char::from_digit(u32::from(nibble), 16).expect("a nibble is a hex digit"))
-        .collect()
 }

@@ -1,5 +1,3 @@
-//! Puts the new files of secrets in place, one writer at a time in a repository.
-
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -11,9 +9,7 @@ use std::{
 use rand::{RngCore as _, rngs::OsRng};
 use sauce::format;
 
-/// The file in the folder of the flake that writers lock, which `sauce` makes when it is missing and never removes.
-///
-/// Every writer of every version of `sauce` must lock this same name, or two of them can write at once, so the name never changes.
+/// Never unlinked, because the lock lives on the inode and a new file at this name would let a second writer in.
 const LOCK_FILE: &str = ".sauce.lock";
 
 #[derive(Debug, thiserror::Error)]
@@ -47,76 +43,190 @@ pub enum PublishError {
         path: PathBuf,
         #[source]
         source: io::Error,
-        /// Each file that keeps its new text, with where its old text is and why it stayed.
         unrestored: Vec<String>,
     },
 }
 
-/// The new text of the file of one secret.
 pub struct Update<'a> {
     pub path: &'a Path,
-    /// The text of the file when the writer read it, and `None` when there was no file.
+    /// `None` when there was no file, so the write fails if one appeared since.
     pub read: Option<&'a str>,
     pub text: String,
-    /// The text of the `.pub` file of a key pair, which changes together with `path`.
     pub public: Option<String>,
 }
 
-/// The lock of [`lock`] on a checkout, which holds until it drops.
 pub struct Lock {
     _file: File,
 }
 
-/// How [`swap`] put a staged file in place.
+struct Staged {
+    temporary: PathBuf,
+    path: PathBuf,
+    absent: bool,
+}
+
 enum Swapped {
-    /// A new file, which a rollback removes.
     Created,
-    /// A rename over the entry that was there, which a rollback puts back.
     Replaced(Old),
 }
 
-/// The entry that a rename replaced, as a rollback puts it back.
 enum Old {
-    /// The bytes of a file.
     File(Vec<u8>),
-    /// The target of a symbolic link.
     Link(PathBuf),
 }
 
-impl Update<'_> {
-    /// Fails when the file no longer holds the text that the writer read.
-    fn check(&self) -> Result<(), PublishError> {
-        unchanged(self.path, self.read)
-    }
-}
-
 impl Lock {
-    /// Fails when the file at `path` no longer holds `read`, the text that the writer read, and `None` for a file that was absent.
-    ///
-    /// A writer that is about to change something outside the checkout, such as a token at a provider, checks its file here first, so that the change and the write happen under one lock.
     #[expect(
         clippy::unused_self,
         reason = "the receiver shows that the caller holds the lock"
     )]
     pub fn check(&self, path: &Path, read: Option<&str>) -> Result<(), PublishError> {
-        unchanged(path, read)
+        let found = match format::load(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(PublishError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+        if found.as_deref() == read {
+            Ok(())
+        } else {
+            Err(PublishError::Changed {
+                path: path.to_owned(),
+            })
+        }
     }
 
-    /// Writes every update, or none of them, under this lock.
-    ///
-    /// It checks that no file changed since its writer read it, and then renames the new files in place.
-    /// A failed rename puts back every file that this call already replaced, so a key pair and its public key change together.
-    #[expect(
-        clippy::unused_self,
-        reason = "the receiver shows that the caller holds the lock"
-    )]
     pub fn publish(&self, updates: &[Update<'_>]) -> Result<(), PublishError> {
-        updates.iter().try_for_each(Update::check)?;
-        replace(stage_all(updates)?)
+        for update in updates {
+            self.check(update.path, update.read)?;
+        }
+        let mut staged = Vec::with_capacity(updates.len());
+        let files = updates.iter().flat_map(|update| {
+            let public = update
+                .public
+                .as_deref()
+                .map(|text| (public_path(update.path), text, false));
+            public.into_iter().chain([(
+                update.path.to_owned(),
+                update.text.as_str(),
+                update.read.is_none(),
+            )])
+        });
+        for (path, text, absent) in files {
+            match stage(&path, text.as_bytes()) {
+                Ok(temporary) => staged.push(Staged {
+                    temporary,
+                    path,
+                    absent,
+                }),
+                Err(source) => {
+                    remove(staged.into_iter().map(|file| file.temporary));
+                    return Err(PublishError::Write { path, source });
+                }
+            }
+        }
+        Staged::replace_all(staged)
     }
 }
 
-/// Writes every update, or none of them, under the lock of [`lock`], with [`Lock::publish`].
+impl Staged {
+    fn replace_all(staged: Vec<Self>) -> Result<(), PublishError> {
+        let mut replaced: Vec<(PathBuf, Swapped)> = Vec::with_capacity(staged.len());
+        let mut files = staged.into_iter();
+        while let Some(file) = files.next() {
+            match file.swap() {
+                Ok(swapped) => replaced.push((file.path, swapped)),
+                Err(source) => {
+                    remove(
+                        [file.temporary]
+                            .into_iter()
+                            .chain(files.map(|rest| rest.temporary)),
+                    );
+                    let unrestored: Vec<_> = replaced
+                        .into_iter()
+                        .rev()
+                        .filter_map(|(path, swapped)| {
+                            swapped.undo(&path).err().map(|error| {
+                                format!("{}, which keeps its new text ({error})", path.display())
+                            })
+                        })
+                        .collect();
+                    let path = file.path;
+                    return Err(if unrestored.is_empty() {
+                        PublishError::Write { path, source }
+                    } else {
+                        PublishError::Unrestored {
+                            path,
+                            source,
+                            unrestored,
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn swap(&self) -> io::Result<Swapped> {
+        let create = || -> io::Result<Swapped> {
+            let from = CString::new(self.temporary.as_os_str().as_bytes())?;
+            let to = CString::new(self.path.as_os_str().as_bytes())?;
+            // The standard library has no rename that refuses to replace.
+            // SAFETY: both paths are NUL-terminated strings that live through the call.
+            let result = unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    from.as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if result == 0 {
+                Ok(Swapped::Created)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        // A file made since the writer looked must stay, so a new or vanished file goes in only if its name is free.
+        if self.absent {
+            return create();
+        }
+        let old = match fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return create(),
+            Err(error) => return Err(error),
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Old::Link(fs::read_link(&self.path)?)
+            }
+            Ok(_) => Old::File(fs::read(&self.path)?),
+        };
+        // A plain rename refuses a folder.
+        fs::rename(&self.temporary, &self.path)?;
+        Ok(Swapped::Replaced(old))
+    }
+}
+
+impl Swapped {
+    fn undo(&self, path: &Path) -> io::Result<()> {
+        let Self::Replaced(old) = self else {
+            return fs::remove_file(path);
+        };
+        let staged = match old {
+            Old::File(bytes) => stage(path, bytes)?,
+            Old::Link(target) => {
+                let staged = sibling(path, "new")?;
+                symlink(target, &staged)?;
+                staged
+            }
+        };
+        fs::rename(&staged, path).inspect_err(|_| remove([staged]))
+    }
+}
+
 pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> {
     // With nothing to write, a read-only checkout stays as it is and gets no lock file.
     if updates.is_empty() {
@@ -125,12 +235,9 @@ pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> 
     lock(root)?.publish(updates)
 }
 
-/// Takes an exclusive lock on [`LOCK_FILE`] in the folder `root`, which holds until the [`Lock`] drops, so that one `sauce` at a time puts files in place.
-///
-/// The file opens for writing, because `flock` on NFS is a write lock that a read-only descriptor cannot take.
-/// One user at a time writes a checkout, so a lock file that this user cannot write stops the write.
 pub fn lock(root: &Path) -> Result<Lock, PublishError> {
     let path = root.join(LOCK_FILE);
+    // Opened for writing: `flock` on NFS is a write lock that a read-only descriptor cannot take.
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -141,176 +248,29 @@ pub fn lock(root: &Path) -> Result<Lock, PublishError> {
         .map_err(|source| PublishError::Lock { path, source })
 }
 
-/// Fails when the file at `path` no longer holds `read`.
-fn unchanged(path: &Path, read: Option<&str>) -> Result<(), PublishError> {
-    let found = match format::load(path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(PublishError::Read {
-                path: path.to_owned(),
-                source,
-            });
-        }
-    };
-    if found.as_deref() == read {
-        Ok(())
-    } else {
-        Err(PublishError::Changed {
-            path: path.to_owned(),
-        })
-    }
-}
-
-/// The `.pub` file next to the file of a key pair.
 pub fn public_path(path: &Path) -> PathBuf {
     let mut path = path.with_extension("");
     path.set_extension("pub");
     path
 }
 
-/// Writes the text for `path` to a new file with a random name next to it, which a rename or a hard link then puts in place.
-///
-/// The file is created exclusively, so a file or symbolic link that is already at that name, maybe the staged file of another writer, stays as it is.
 pub fn stage(path: &Path, text: &[u8]) -> io::Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let temporary = sibling(path, "new")?;
+    // Exclusive: a file or symbolic link already at that name, maybe another writer's, stays as it is.
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
     if let Err(error) = file.write_all(text) {
-        // The file has only part of the text, and nothing links to it yet.
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
     Ok(temporary)
 }
 
-/// Stages the files of every update, the `.pub` file of a key pair first, and gives each staged file with the file it replaces and whether that file must not exist.
-fn stage_all(updates: &[Update<'_>]) -> Result<Vec<(PathBuf, PathBuf, bool)>, PublishError> {
-    let mut staged = Vec::with_capacity(updates.len());
-    let files = updates.iter().flat_map(|update| {
-        let public = update
-            .public
-            .as_deref()
-            .map(|text| (public_path(update.path), text, false));
-        public.into_iter().chain([(
-            update.path.to_owned(),
-            update.text.as_str(),
-            update.read.is_none(),
-        )])
-    });
-    for (path, text, new) in files {
-        match stage(&path, text.as_bytes()) {
-            Ok(temporary) => staged.push((temporary, path, new)),
-            Err(source) => {
-                remove(staged.into_iter().map(|(temporary, ..)| temporary));
-                return Err(PublishError::Write { path, source });
-            }
-        }
-    }
-    Ok(staged)
-}
-
-/// Puts each staged file in place, and after a failure puts back every file that it replaced.
-fn replace(staged: Vec<(PathBuf, PathBuf, bool)>) -> Result<(), PublishError> {
-    let mut replaced: Vec<(PathBuf, Swapped)> = Vec::with_capacity(staged.len());
-    let mut files = staged.into_iter();
-    while let Some((temporary, path, new)) = files.next() {
-        match swap(&temporary, &path, new) {
-            Ok(swapped) => replaced.push((path, swapped)),
-            Err(source) => {
-                remove(
-                    [temporary]
-                        .into_iter()
-                        .chain(files.map(|(temporary, ..)| temporary)),
-                );
-                // A file that cannot be put back keeps its new text.
-                let unrestored: Vec<_> = replaced
-                    .into_iter()
-                    .rev()
-                    .filter_map(|(path, swapped)| {
-                        let restored = match swapped {
-                            Swapped::Replaced(old) => put_back(&path, &old),
-                            Swapped::Created => fs::remove_file(&path),
-                        };
-                        restored.err().map(|error| {
-                            format!("{}, which keeps its new text ({error})", path.display())
-                        })
-                    })
-                    .collect();
-                return Err(if unrestored.is_empty() {
-                    PublishError::Write { path, source }
-                } else {
-                    PublishError::Unrestored {
-                        path,
-                        source,
-                        unrestored,
-                    }
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Puts `temporary` at `path`.
-///
-/// A file that its writer found absent, or that is gone, goes in place only if the name is still free, so a file that another program made in the meantime stays and the write fails.
-/// An entry that exists is replaced with a plain rename, which refuses a folder, and its bytes or its link target stay in memory for a rollback.
-fn swap(temporary: &Path, path: &Path, new: bool) -> io::Result<Swapped> {
-    let create = || rename_new(temporary, path).map(|()| Swapped::Created);
-    if new {
-        return create();
-    }
-    let old = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return create(),
-        Err(error) => return Err(error),
-        Ok(metadata) if metadata.file_type().is_symlink() => Old::Link(fs::read_link(path)?),
-        Ok(_) => Old::File(fs::read(path)?),
-    };
-    fs::rename(temporary, path)?;
-    Ok(Swapped::Replaced(old))
-}
-
-/// Puts `old` back at `path` with a rename, through a new name next to it.
-fn put_back(path: &Path, old: &Old) -> io::Result<()> {
-    let staged = match old {
-        Old::File(bytes) => stage(path, bytes)?,
-        Old::Link(target) => {
-            let staged = sibling(path, "new")?;
-            symlink(target, &staged)?;
-            staged
-        }
-    };
-    fs::rename(&staged, path).inspect_err(|_| remove([staged]))
-}
-
-/// `renameat2` with `RENAME_NOREPLACE`, which the standard library does not offer.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated strings that live through the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// A name next to `path` with a random part, that ends in `.<kind>`.
 fn sibling(path: &Path, kind: &str) -> io::Result<PathBuf> {
     let mut suffix = [0; 8];
     OsRng
@@ -321,8 +281,8 @@ fn sibling(path: &Path, kind: &str) -> io::Result<PathBuf> {
     Ok(PathBuf::from(name))
 }
 
-/// Removes files that only this writer made, where a file that stays is clutter and nothing more.
 fn remove(files: impl IntoIterator<Item = PathBuf>) {
+    // A file that stays is clutter and nothing more.
     for file in files {
         let _ = fs::remove_file(file);
     }
@@ -335,7 +295,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{replace, stage};
+    use super::{Staged, stage};
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -354,7 +314,6 @@ mod tests {
         names
     }
 
-    /// The staged private key is gone before its rename, so that rename fails after the public key is in place.
     #[test]
     fn a_failed_rename_puts_back_the_public_key() {
         let folder = folder("rollback");
@@ -363,33 +322,41 @@ mod tests {
         fs::write(&private, "old private\n").unwrap();
         let staged_private = stage(&private, b"new private\n").unwrap();
         let staged = vec![
-            (
-                stage(&public, b"new public\n").unwrap(),
-                public.clone(),
-                false,
-            ),
-            (staged_private.clone(), private.clone(), false),
+            Staged {
+                temporary: stage(&public, b"new public\n").unwrap(),
+                path: public.clone(),
+                absent: false,
+            },
+            Staged {
+                temporary: staged_private.clone(),
+                path: private.clone(),
+                absent: false,
+            },
         ];
+        // Without its staged file, the rename of the private key fails after the public key is in place.
         fs::remove_file(&staged_private).unwrap();
 
-        assert!(replace(staged).is_err());
+        assert!(Staged::replace_all(staged).is_err());
         assert_eq!(fs::read_to_string(&public).unwrap(), "old public\n");
         assert_eq!(fs::read_to_string(&private).unwrap(), "old private\n");
         assert_eq!(names(&folder), ["key.pub", "key.sauce.yaml"]);
 
-        // A public key that had no file before has none after.
         fs::remove_file(&public).unwrap();
         let staged_private = stage(&private, b"new private\n").unwrap();
         let staged = vec![
-            (
-                stage(&public, b"new public\n").unwrap(),
-                public.clone(),
-                false,
-            ),
-            (staged_private.clone(), private, false),
+            Staged {
+                temporary: stage(&public, b"new public\n").unwrap(),
+                path: public.clone(),
+                absent: false,
+            },
+            Staged {
+                temporary: staged_private.clone(),
+                path: private,
+                absent: false,
+            },
         ];
         fs::remove_file(&staged_private).unwrap();
-        assert!(replace(staged).is_err());
+        assert!(Staged::replace_all(staged).is_err());
         assert_eq!(names(&folder), ["key.sauce.yaml"]);
         fs::remove_dir_all(folder).unwrap();
     }

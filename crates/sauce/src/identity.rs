@@ -18,26 +18,22 @@ use crate::gpg::{GpgError, SecretKeys};
 const KEY_VARIABLE: &str = "SOPS_AGE_KEY";
 const KEY_COMMAND: &str = "SOPS_AGE_KEY_CMD";
 
-/// The most bytes that sauce reads from the key command, so that a command cannot fill the memory.
 const COMMAND_OUTPUT_LIMIT: usize = 1 << 16;
 
-/// The key file of sops, relative to a config folder.
 const SOPS_KEYS: &str = "sops/age/keys.txt";
 
-/// The private keys of an admin: the age keys of one identity file, and the secret keys of gpg for a command that needs the file key.
 pub struct Admin {
     age: Option<AgeKeys>,
-    /// Listed at the first file that no age key opens, and `None` for a command that never starts gpg.
+    /// Listed at the first file that no age key opens; `None` never starts gpg.
     gpg: Option<OnceCell<SecretKeys>>,
 }
 
-/// The age keys of one source.
 struct AgeKeys {
     from: KeySource,
     identities: Vec<Box<dyn age::Identity + Send + Sync>>,
 }
 
-/// Where the age keys of an admin are, named in an error and never with their text.
+/// Named in errors, never with the key text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeySource {
     File(PathBuf),
@@ -52,6 +48,22 @@ impl fmt::Display for KeySource {
             Self::Variable => f.write_str(KEY_VARIABLE),
             Self::Command => f.write_str(KEY_COMMAND),
         }
+    }
+}
+
+impl KeySource {
+    fn with_text<T>(
+        self,
+        value: OsString,
+        read: impl FnOnce(&str) -> Result<T, IdentityError>,
+    ) -> Result<T, IdentityError> {
+        // The bytes stay in a `Zeroizing` buffer while they are checked, also when they are not UTF-8.
+        let bytes = Zeroizing::new(value.into_vec());
+        let text = std::str::from_utf8(&bytes).map_err(|_ignored| IdentityError::Read {
+            from: self,
+            source: io::Error::new(io::ErrorKind::InvalidData, "the value is not UTF-8"),
+        })?;
+        read(text)
     }
 }
 
@@ -103,7 +115,6 @@ pub enum OpenError {
 }
 
 impl Admin {
-    /// Loads the age keys, as [`Admin::find_age`] does, and opens with gpg a file that no age key opens.
     pub fn find(identity: Option<&Path>) -> Result<Self, IdentityError> {
         Ok(Self {
             age: AgeKeys::find(identity)?,
@@ -111,9 +122,7 @@ impl Admin {
         })
     }
 
-    /// Loads the age keys, and gives `None` when no age identity file is set. A key that cannot be read stays an error.
-    ///
-    /// It never starts gpg, so it suits a command that opens many files, where a card would ask once for each.
+    /// Never starts gpg, so a command that opens many files does not make a card ask once for each.
     pub fn find_age(identity: Option<&Path>) -> Result<Option<Self>, IdentityError> {
         Ok(AgeKeys::find(identity)?.map(|age| Self {
             age: Some(age),
@@ -121,7 +130,6 @@ impl Admin {
         }))
     }
 
-    /// Opens a file with the first key of the admin that is one of its readers.
     pub fn open(&self, text: &str, name: &Name) -> Result<(Value, Facts), OpenError> {
         self.first_reader(text, name, |opener| format::read(text, name, opener))
     }
@@ -143,13 +151,19 @@ impl Admin {
         for identity in self.age.iter().flat_map(|age| &age.identities) {
             match read(Opener::Age(identity.as_ref())) {
                 Err(ReadError::NotAReader) => {}
-                Err(error) if is_wrap_failure(&error) => {
+                Err(error) if error.is_wrap_failure() => {
                     failed.get_or_insert(error);
                 }
                 result => return opened(result),
             }
         }
-        if let Some(gpg) = self.gpg.as_ref().filter(|_| has_pgp_reader(text)) {
+        if let Some(gpg) = self.gpg.as_ref().filter(|_| {
+            format::look(text).is_ok_and(|(_, readers)| {
+                readers
+                    .iter()
+                    .any(|reader| matches!(reader.key, Key::Pgp(_)))
+            })
+        }) {
             let keys = if let Some(keys) = gpg.get() {
                 keys
             } else {
@@ -162,7 +176,7 @@ impl Admin {
             };
             match read(Opener::Pgp(&unwrap)) {
                 Err(ReadError::NotAReader) => {}
-                Err(error) if is_wrap_failure(&error) => {
+                Err(error) if error.is_wrap_failure() => {
                     failed.get_or_insert(error);
                 }
                 result => return opened(result),
@@ -183,19 +197,23 @@ impl Admin {
 }
 
 impl AgeKeys {
-    /// Loads the first source that is set, in the order that sops reads them, after `--identity` and `SAUCE_IDENTITY`.
+    /// In the order that sops reads them, after `--identity` and `SAUCE_IDENTITY`.
     fn find(identity: Option<&Path>) -> Result<Option<Self>, IdentityError> {
         if let Some(file) = identity {
             return Self::from_file(file.to_owned()).map(Some);
         }
         if let Some(keys) = env::var_os(KEY_VARIABLE).filter(|keys| !keys.is_empty()) {
-            return with_text(keys, KeySource::Variable, Self::from_variable).map(Some);
+            return KeySource::Variable
+                .with_text(keys, Self::from_variable)
+                .map(Some);
         }
         if let Some(file) = env::var_os("SOPS_AGE_KEY_FILE") {
             return Self::from_file(file.into()).map(Some);
         }
         if let Some(command) = env::var_os(KEY_COMMAND).filter(|command| !command.is_empty()) {
-            return with_text(command, KeySource::Command, Self::from_command).map(Some);
+            return KeySource::Command
+                .with_text(command, Self::from_command)
+                .map(Some);
         }
         match default_file(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))? {
             Some(file) => Self::from_file(file).map(Some),
@@ -213,7 +231,7 @@ impl AgeKeys {
         Self::parse(KeySource::File(file), input)
     }
 
-    /// The keys sit in the text as in a file, and a line can hold several keys, as sops allows.
+    /// A line can hold several keys, as sops allows.
     fn from_variable(keys: &str) -> Result<Self, IdentityError> {
         // The words and their line ends fit in the length of the text and one more, so the buffer never grows and leaves no copy of a key in freed memory.
         let mut lines = Zeroizing::new(String::with_capacity(keys.len() + 1));
@@ -233,7 +251,7 @@ impl AgeKeys {
         Self::parse(KeySource::Variable, lines.as_bytes())
     }
 
-    /// The command cannot read stdin, so it takes nothing that is meant for sauce.
+    /// The command gets no stdin, so it takes nothing meant for sauce.
     fn from_command(command: &str) -> Result<Self, IdentityError> {
         let read = |source| IdentityError::Read {
             from: KeySource::Command,
@@ -306,51 +324,16 @@ impl AgeKeys {
     }
 }
 
-/// Keeps the inline key of `SOPS_AGE_KEY` out of a program that sauce starts, as it does for gpg.
-/// Only `sops` in `sauce import` gets it.
+/// Only `sops` in `sauce import` gets the inline key of `SOPS_AGE_KEY`.
 pub fn without_key(command: &mut Command) -> &mut Command {
     command.env_remove(KEY_VARIABLE)
 }
 
-/// Gives the text of an environment variable to `read`, or the error that names the variable.
-/// The bytes stay in a `Zeroizing` buffer while they are checked, also when they are not UTF-8.
-fn with_text<T>(
-    value: OsString,
-    from: KeySource,
-    read: impl FnOnce(&str) -> Result<T, IdentityError>,
-) -> Result<T, IdentityError> {
-    let bytes = Zeroizing::new(value.into_vec());
-    let text = std::str::from_utf8(&bytes).map_err(|_ignored| IdentityError::Read {
-        from,
-        source: io::Error::new(io::ErrorKind::InvalidData, "the value is not UTF-8"),
-    })?;
-    read(text)
-}
-
-/// Whether the file has a GPG reader, so that a file of age readers only never starts gpg.
-fn has_pgp_reader(text: &str) -> bool {
-    format::look(text).is_ok_and(|(_, readers)| {
-        readers
-            .iter()
-            .any(|reader| matches!(reader.key, Key::Pgp(_)))
-    })
-}
-
-/// Whether a read failed at the wrap of one reader, so that another reader can still open the file.
-fn is_wrap_failure(error: &ReadError) -> bool {
-    matches!(
-        error,
-        ReadError::Unwrap(_) | ReadError::Pgp(_) | ReadError::Commitment
-    )
-}
-
-/// The sops key file in the config folder `xdg`, then in `~/.config` of `home`, and `None` when neither exists.
-/// A relative `xdg` is ignored, as the XDG specification says.
-/// A file that cannot be looked up, such as one behind a folder that cannot be entered, is an error and not an absent key.
 fn default_file(
     xdg: Option<OsString>,
     home: Option<OsString>,
 ) -> Result<Option<PathBuf>, IdentityError> {
+    // A relative `XDG_CONFIG_HOME` is ignored, as the XDG specification says.
     let xdg = xdg.map(PathBuf::from).filter(|folder| folder.is_absolute());
     let home = home.map(|home| PathBuf::from(home).join(".config"));
     for folder in [xdg, home].into_iter().flatten() {
@@ -358,6 +341,7 @@ fn default_file(
         match fs::metadata(&file) {
             Ok(_) => return Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // A file that cannot be looked up is an error, not an absent key.
             Err(source) => {
                 return Err(IdentityError::Read {
                     from: KeySource::File(file),
@@ -369,7 +353,7 @@ fn default_file(
     Ok(None)
 }
 
-/// Splits `line` into words as `google/shlex` does for sops, and starts no shell, so `$` and `;` stay text.
+/// As `google/shlex` does for sops, with no shell, so `$` and `;` stay text.
 fn split_command(line: &str) -> Result<Vec<String>, &'static str> {
     const OPEN_QUOTE: &str = "the command has a quote that never closes";
     const OPEN_ESCAPE: &str = "the command ends in a backslash";

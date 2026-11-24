@@ -29,7 +29,6 @@ let
   changed = "${sealed machines.notes { "sso/hedgedoc" = changedValue; }}/sso/hedgedoc.sauce.yaml";
   wrongKey = "${sealed machines.backup { "sso/hedgedoc" = wrongKeyValue; }}/sso/hedgedoc.sauce.yaml";
 
-  # Throwaway ssh host keys of the machine `host`, which the store holds, so they are for this test only.
   hostKeys = pkgs.runCommand "sauce-vm-host-keys" { nativeBuildInputs = [ pkgs.openssh ]; } ''
     mkdir $out
     ssh-keygen -q -t ed25519 -N "" -C root@host -f $out/ed25519
@@ -51,8 +50,6 @@ let
         };
       }
     );
-  # One file for the `age1...` that ssh-to-age prints from the public key, as sops-nix users have it, and one for the `ssh-ed25519` line, which sauce converts.
-  # ssh-to-age reads the public key only.
   hostFiles =
     pkgs.runCommand "sauce-files-host"
       {
@@ -114,7 +111,6 @@ pkgs.testers.runNixOSTest {
         mode = "0400";
       };
 
-      # The owners and groups of the files, which the services of notes make.
       users = {
         users = lib.genAttrs owners (name: {
           isSystemUser = true;
@@ -124,7 +120,6 @@ pkgs.testers.runNixOSTest {
       };
 
       # sauce-install fails on a unit that does not exist, so each unit that a file restarts has a stand-in.
-      # A stand-in reads the templates that restart it at start, as the real unit does.
       systemd.services = lib.genAttrs units (unit: {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -317,8 +312,7 @@ pkgs.testers.runNixOSTest {
           sleep = notes.succeed("sleep 100 > /dev/null 2>&1 & echo $!").strip()
           notes.succeed(f"kill -SEGV {sleep}")
           notes.wait_until_succeeds("coredumpctl --no-pager list sleep")
-          # The config is a FIFO with no writer, so sauce-install waits there after it turned off its dumps.
-          # It runs as nobody, because /proc/<pid> of a process that is not dumpable belongs to root.
+          # The config is a FIFO with no writer, so sauce-install waits there; it runs as nobody, because /proc/<pid> of a process that is not dumpable belongs to root.
           notes.succeed("mkfifo -m 666 /tmp/config")
           pid = notes.succeed(
               "setpriv --reuid=nobody --regid=nogroup --clear-groups "
@@ -360,7 +354,6 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a value is closed to its owner until its publication, and a stopped run leaves nothing that the next run keeps"):
           value = "${values."hedgedoc/db-password"}"
-          # What a stopped run, or an earlier version, leaves: a generation and a new link to it.
           notes.succeed("mkdir -m 700 /run/sauce.d/999 && ln -s /run/sauce.d/999 /run/sauce.new")
           # sauce-install compares the files that it wrote with the served ones before it publishes, so a FIFO in place of a served file holds a run there.
           fifo = "/run/sauce/sso/hedgedoc"
@@ -408,7 +401,6 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a run on the link of an earlier version serves its new generation in one exchange, so the owner reads a value at every moment, also after a stopped run and a failed one"):
           value = "${values."hedgedoc/db-password"}"
-          # The link of an earlier version points at a numbered generation.
           notes.succeed("cp -a /run/sauce.d/active /run/sauce.d/7 && ln -sfn /run/sauce.d/7 /run/sauce")
           fifo = "/run/sauce.d/7/sso/hedgedoc"
           notes.succeed(f"rm {fifo} && mkfifo -m 600 {fifo}")
@@ -445,7 +437,6 @@ pkgs.testers.runNixOSTest {
           hold_lock("unit")
           notes.execute("(${system}/specialisation/changed/bin/switch-to-configuration test > /tmp/switch.log 2>&1; echo $? > /tmp/switch.status) > /dev/null 2>&1 &")
           notes.wait_until_succeeds("test \"$(systemctl show -P ActiveState sauce-install.service)\" = activating")
-          # The script of the unit waits in `flock 9` before it starts sauce-install.
           assert lock_waiter() == "flock"
           notes.fail("test -e /tmp/switch.status")
           assert read("/run/sauce/sso/hedgedoc") == "${values."sso/hedgedoc"}"
@@ -477,7 +468,6 @@ pkgs.testers.runNixOSTest {
           assert host.succeed("cat /run/sauce/host/for-ssh") == "${hostValues."host/for-ssh"}"
           host.succeed("journalctl -u sauce-install.service | grep -F 'cannot use /etc/ssh/ssh_host_rsa_key, because it is a key of type ssh-rsa'")
           # grep exits 1 for no match and 2 for an error, so only 1 passes, and -q keeps the key lines out of the log of the test.
-          # The shell of the test stops at the first failing command, so the status is kept before the test of it.
           host.succeed("journalctl -b -o cat > /tmp/journal && test -s /tmp/journal")
           host.succeed("status=0; grep -q -e AGE-SECRET-KEY -e 'PRIVATE KEY' /tmp/journal || status=$?; test $status -eq 1")
           host.succeed("grep -h -v -e ----- /etc/ssh/ssh_host_ed25519_key /etc/ssh/other_ed25519_key /etc/ssh/ssh_host_rsa_key > /tmp/key-lines && test -s /tmp/key-lines")

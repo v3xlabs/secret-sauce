@@ -1,5 +1,3 @@
-//! Runs `sauce-install` as the user of the test, with the throwaway keys of `example/snakeoil`.
-
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -11,10 +9,9 @@ use age::x25519::Identity;
 use sauce::format::{Facts, Key, Reader, Value, write};
 
 const NAME: &str = "app/password";
-/// A run takes well under a second, so a run past this is stuck, as on the open of a FIFO, and fails the test.
+/// A run takes well under a second, so a longer one is stuck, as on the open of a FIFO.
 const DEADLINE: Duration = Duration::from_secs(30);
 
-/// The name of the line in `/etc/passwd` or `/etc/group` that has this id.
 fn name_of(file: &str, id: u32) -> String {
     fs::read_to_string(file)
         .expect("a readable file of users or groups")
@@ -30,7 +27,7 @@ fn key(machine: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../example/snakeoil/{machine}.key"))
 }
 
-/// A copy of the key of `notes` in `dir` with `mode`, because sauce-install reads only a key that no other user can read.
+/// The copy gets `mode` because sauce-install refuses a key that other users can read.
 fn identity(dir: &Path, mode: u32) -> PathBuf {
     let path = dir.join("identity.key");
     fs::copy(key("notes"), &path).expect("a writable test folder");
@@ -118,7 +115,6 @@ fn install(dir: &Path, identity: &Path, secrets: &[(&str, &Path)], content: &str
     run(&path, None)
 }
 
-/// Runs `sauce-install` with `config`, and with `SAUCE_LOCK_FD` set to `lock_fd` when there is one, as the NixOS module sets it.
 fn run(config: &Path, lock_fd: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sauce-install"));
     command
@@ -160,7 +156,7 @@ fn a_lock_descriptor_that_is_not_the_lock_is_refused() {
     );
     assert!(installed.status.success(), "{installed:?}");
 
-    // A negative number, a descriptor that is not open, and standard input, which is open but not the lock.
+    // Negative, not open, standard input (open but not the lock), and not a number.
     for fd in ["-1", "999", "0", "lock"] {
         let refused = run(&dir.join("config.json"), Some(fd));
         assert!(!refused.status.success(), "{fd}");
@@ -214,7 +210,6 @@ fn installs_a_secret_and_a_template_and_keeps_them_when_a_file_does_not_open() {
         "PASSWORD=first value\n"
     );
 
-    // A second run puts its generation in place of the first in one exchange, and leaves no other behind.
     let file = seal(&dir, "notes", NAME, "second value");
     let installed = install(&dir, &identity(&dir, 0o600), &[(NAME, &file)], &content);
     assert!(installed.status.success(), "{installed:?}");
@@ -285,7 +280,6 @@ fn a_key_behind_a_folder_that_another_user_can_change_is_refused() {
     let content = format!("{}\n", placeholder(NAME));
     let key = identity(&dir, 0o600);
 
-    // A link in a folder of the test user, which nobody else can change, leads to the key.
     let link = dir.join("link.key");
     std::os::unix::fs::symlink(&key, &link).expect("a writable test folder");
     let installed = install(&dir, &link, &[(NAME, &file)], &content);
@@ -310,7 +304,6 @@ fn a_key_behind_a_folder_that_another_user_can_change_is_refused() {
     fs::copy(&key, &copied).expect("a writable test folder");
     let linked = open.join("link.key");
     std::os::unix::fs::symlink(&key, &linked).expect("a writable test folder");
-    // A link in the folder of the test user whose target goes through that open folder.
     let through = dir.join("through-open.key");
     std::os::unix::fs::symlink(&copied, &through).expect("a writable test folder");
     // A path that ends in `/` or `/.` names a folder, which Linux refuses for a file.

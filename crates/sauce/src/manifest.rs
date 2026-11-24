@@ -15,8 +15,6 @@ use crate::issuer::{self, Declaration, Input, IssuerError};
 use crate::make::{LARGEST, Recipe};
 use crate::spinner::Step;
 
-/// Applied to `nixosConfigurations`, so that one `nix eval` reads every machine.
-/// A machine without the `sauce` option declares no secrets and is left out.
 const MANIFESTS: &str = r"machines:
 builtins.mapAttrs (_: machine: machine.config.sauce.manifest) (
   builtins.removeAttrs machines (
@@ -30,7 +28,7 @@ const MACHINE_MANIFEST: &str =
 /// Each worker runs its own Nix evaluator, so cap concurrent CPU and memory use.
 const RETRY_WORKERS: usize = 4;
 
-/// The bound of a secret with neither `maxLength` nor a recipe, from `spec/format.md`.
+/// From `spec/format.md`.
 const SET_BOUND: usize = 252;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,7 +49,6 @@ pub enum ReadError {
     Nix(#[source] io::Error),
 }
 
-/// A rule that needs the manifests of all machines at once.
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
     #[error("{machine} declares secret {name:?}, and {source}")]
@@ -112,7 +109,6 @@ pub enum RuleError {
     Issuer(#[from] IssuerError),
 }
 
-/// A folder on the way to the file of a secret, which a write of that file must not go through.
 #[derive(Debug, thiserror::Error)]
 pub enum FolderError {
     #[error("the folder {} of {name} is a symbolic link", folder.display())]
@@ -125,14 +121,12 @@ pub enum FolderError {
     },
 }
 
-/// What a machine declares about one secret that it defines.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
-    /// The `.sauce.yaml` file, relative to [`source_root`].
+    /// Relative to [`source_root`].
     pub file: PathBuf,
     pub generator: Option<Generator>,
     pub once: Option<Once>,
-    /// The provider that issues the value, which `sauce set` asks the plugin of its type about.
     pub issuer: Option<Declaration>,
     #[serde(rename = "maxLength")]
     pub max_length: Option<usize>,
@@ -149,7 +143,6 @@ pub struct Generator {
     pub keypair: Option<String>,
 }
 
-/// The manifests of the machines of a flake, by machine name.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Machines(BTreeMap<String, Manifest>);
@@ -176,7 +169,6 @@ struct Manifest {
     read: Vec<String>,
 }
 
-/// The public keys of the admins of a machine, by the program that wraps the file key for them.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AdminRecipients {
@@ -193,24 +185,20 @@ pub struct Once {
     pub prefix: Option<String>,
 }
 
-/// One secret over all machines.
 #[derive(Debug)]
 pub struct Secret<'a> {
     pub definition: &'a Definition,
-    /// The machines that define or read the secret, sorted by name.
+    /// Sorted by name, without repeats.
     pub machines: Vec<&'a str>,
-    /// The admins of those machines, then the machines.
+    /// The admins of the machines first, then the machines.
     pub readers: Vec<Reader>,
-    /// The secrets that the issuer declaration refers to, at the keys that its plugin reads, from the check of the issuers.
-    ///
     /// A reference to a secret that no machine declares is left out, which only a partial read allows.
     pub inputs: Vec<Input>,
-    /// The place of the secret in the order of the check of the issuers, where each comes after the secrets it refers to.
+    /// Each secret ranks after the secrets that it refers to.
     pub rank: usize,
 }
 
 impl AdminRecipients {
-    /// Each key as an admin reader, with the name of its list.
     fn readers(&self) -> impl Iterator<Item = (&'static str, Reader)> {
         let admin = |key| Reader {
             r#for: String::from("admin"),
@@ -229,7 +217,7 @@ impl AdminRecipients {
 }
 
 impl Manifest {
-    /// The recipient of the machine as `age1...`, which is the recipient that `ssh-to-age` makes for an `ssh-ed25519` key.
+    /// An `ssh-ed25519` recipient becomes the `age1...` key that `ssh-to-age` makes.
     fn age_recipient(&self, machine: &str) -> Result<String, RuleError> {
         if self.recipient.starts_with("age1") {
             return Ok(self.recipient.clone());
@@ -241,10 +229,21 @@ impl Manifest {
                 source,
             })
     }
+
+    fn eval(flake: &Path, machine: &str, write_lock: bool) -> Result<Option<Self>, ReadError> {
+        let name = machine
+            .replace('\\', "\\\\")
+            .replace('\r', "\\r")
+            .replace('"', "\\\"")
+            .replace("${", "\\${");
+        let apply =
+            format!("machines: ({MACHINE_MANIFEST}) (builtins.getAttr \"{name}\" machines)");
+        let output = nix_eval(flake, &apply, write_lock)?;
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
 }
 
 impl Definition {
-    /// How `sauce` makes the value, or `None` for a value that `sauce set` gives.
     pub fn declaration(&self) -> Option<String> {
         match (&self.generator, &self.once) {
             (Some(generator), _) => Some(generator.to_string()),
@@ -253,7 +252,6 @@ impl Definition {
         }
     }
 
-    /// The text that every value of the secret starts with, or the empty text for a declaration with no prefix.
     pub fn prefix(&self) -> &str {
         match (&self.generator, &self.once) {
             (Some(Generator { prefix, .. }), _) | (None, Some(Once { prefix, .. })) => {
@@ -263,8 +261,7 @@ impl Definition {
         }
     }
 
-    /// The short form of [`Definition::declaration`] for `sauce list`, the type of an issuer, or `set` for a value that `sauce set` gives.
-    /// A declaration with other fields keeps its long form, so that `sauce list` does not hide it.
+    /// Other fields keep the long form, so that `sauce list` does not hide them.
     pub fn made_by(&self) -> String {
         if let Some(issuer) = &self.issuer {
             return issuer.r#type.clone();
@@ -334,19 +331,16 @@ impl Definition {
         }
     }
 
-    /// The `generator` fact of a value that `sauce` makes, the SHA-256 digest of [`Definition::declaration`].
     pub fn digest(&self) -> Option<[u8; 32]> {
         self.declaration()
             .map(|declaration| Sha256::digest(declaration).into())
     }
 
-    /// The longest value of the secret in bytes: `maxLength`, else the longest value of `recipe`, else [`SET_BOUND`].
     pub fn bound(&self, recipe: Option<&Recipe>) -> usize {
         self.max_length
             .unwrap_or_else(|| recipe.map_or(SET_BOUND, Recipe::bound))
     }
 
-    /// The rules of one definition that need no other machine.
     fn check(&self, name: &Name) -> Result<(), RuleError> {
         if !format::has_suffix(&self.file) {
             return Err(RuleError::FileSuffix {
@@ -382,9 +376,46 @@ impl Definition {
     }
 }
 
-impl Secret<'_> {
+impl<'a> Secret<'a> {
+    fn new(definition: &'a Definition, machine: &'a str) -> Self {
+        Self {
+            definition,
+            machines: vec![machine],
+            readers: Vec::new(),
+            inputs: Vec::new(),
+            rank: 0,
+        }
+    }
+
     pub fn path(&self, name: &Name, root: &Path) -> Result<PathBuf, FolderError> {
         checked_path(name, &self.definition.file, root)
+    }
+
+    fn add_readers(
+        &mut self,
+        manifests: &BTreeMap<String, Manifest>,
+        recipients: &mut BTreeMap<&'a str, String>,
+    ) -> Result<(), RuleError> {
+        self.machines.sort_unstable();
+        self.machines.dedup();
+        for machine in &self.machines {
+            for (_, admin) in manifests[*machine].admin_recipients.readers() {
+                if !self.readers.contains(&admin) {
+                    self.readers.push(admin);
+                }
+            }
+        }
+        for machine in &self.machines {
+            let recipient = match recipients.entry(machine) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(manifests[*machine].age_recipient(machine)?),
+            };
+            self.readers.push(Reader {
+                r#for: (*machine).to_owned(),
+                key: Key::Age(recipient.clone()),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -432,13 +463,12 @@ impl From<Machines> for ReadManifests {
 }
 
 impl ReadManifests {
-    /// Reads every machine as [`Machines::eval_read_only`] does, and keeps the machines that evaluate when one fails.
     pub fn eval(flake: &Path) -> Result<Self, ReadError> {
         match Machines::eval_bulk(flake, false) {
             Ok(machines) => Ok(Self::Complete(machines)),
-            Err(error @ ReadError::Eval { .. }) => {
-                retry_machines(flake, false).map(Self::Partial).ok_or(error)
-            }
+            Err(error @ ReadError::Eval { .. }) => PartialManifests::eval(flake, false)
+                .map(Self::Partial)
+                .ok_or(error),
             Err(error) => Err(error),
         }
     }
@@ -459,7 +489,6 @@ impl ReadManifests {
 }
 
 impl Machines {
-    /// Reads every machine of the flake in the folder `flake` with one `nix eval`, which never builds.
     pub fn eval(flake: &Path) -> Result<Self, ReadError> {
         Self::eval_with_lock_write(flake, true)
     }
@@ -471,7 +500,7 @@ impl Machines {
     fn eval_with_lock_write(flake: &Path, write_lock: bool) -> Result<Self, ReadError> {
         match Self::eval_bulk(flake, write_lock) {
             Ok(machines) => Ok(machines),
-            Err(error @ ReadError::Eval { .. }) => Err(retry_machines(flake, write_lock)
+            Err(error @ ReadError::Eval { .. }) => Err(PartialManifests::eval(flake, write_lock)
                 .map_or(error, |partial| ReadError::FailedMachines(partial.failures))),
             Err(error) => Err(error),
         }
@@ -486,7 +515,6 @@ impl Machines {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
-    /// Reads a JSON file with the same content as the output of [`Machines::eval`].
     pub fn read(file: &Path) -> Result<Self, ReadError> {
         let json = fs::read(file).map_err(|source| ReadError::File {
             path: file.to_owned(),
@@ -495,28 +523,23 @@ impl Machines {
         Ok(serde_json::from_slice(&json)?)
     }
 
-    /// Joins the manifests by secret name, and checks the rules that need all machines at once.
     pub fn secrets(&self) -> Result<BTreeMap<Name, Secret<'_>>, RuleError> {
         self.join_secrets(false)
     }
 
     fn join_secrets(&self, partial: bool) -> Result<BTreeMap<Name, Secret<'_>>, RuleError> {
         let mut secrets = BTreeMap::new();
-        // A machine that reads no secret is never a reader, so its recipient is not converted and cannot fail.
-        let mut recipients: BTreeMap<&str, String> = BTreeMap::new();
         for (machine, manifest) in &self.0 {
             let admins = &manifest.admin_recipients;
             if admins.age.is_empty() && admins.pgp.is_empty() {
                 return Err(RuleError::NoAdmin(machine.clone()));
             }
-            for (list, admin) in admins.readers() {
-                if !format::is_valid(&admin) {
-                    return Err(RuleError::AdminKey {
-                        machine: machine.clone(),
-                        list,
-                        key: admin.key.as_str().to_owned(),
-                    });
-                }
+            if let Some((list, admin)) = admins.readers().find(|(_, admin)| !admin.is_valid()) {
+                return Err(RuleError::AdminKey {
+                    machine: machine.clone(),
+                    list,
+                    key: admin.key.as_str().to_owned(),
+                });
             }
             for (name, definition) in &manifest.secrets {
                 let name = name.parse::<Name>().map_err(|source| RuleError::Name {
@@ -527,13 +550,7 @@ impl Machines {
                 definition.check(&name)?;
                 match secrets.entry(name) {
                     Entry::Vacant(entry) => {
-                        entry.insert(Secret {
-                            definition,
-                            machines: vec![machine.as_str()],
-                            readers: Vec::new(),
-                            inputs: Vec::new(),
-                            rank: 0,
-                        });
+                        entry.insert(Secret::new(definition, machine));
                     }
                     Entry::Occupied(mut entry) => {
                         let first = entry.get().machines[0];
@@ -551,10 +568,6 @@ impl Machines {
         }
         for (machine, manifest) in &self.0 {
             for name in &manifest.read {
-                let undefined = || RuleError::Undefined {
-                    name: name.clone(),
-                    machine: machine.clone(),
-                };
                 let key = name.parse::<Name>().map_err(|source| RuleError::Name {
                     name: name.clone(),
                     machine: machine.clone(),
@@ -563,32 +576,52 @@ impl Machines {
                 match secrets.get_mut(&key) {
                     Some(secret) => secret.machines.push(machine),
                     None if partial => {}
-                    None => return Err(undefined()),
+                    None => Err(RuleError::Undefined {
+                        name: name.clone(),
+                        machine: machine.clone(),
+                    })?,
                 }
             }
         }
+        // A machine that reads no secret is never a reader, so its recipient is not converted and cannot fail.
+        let mut recipients = BTreeMap::new();
         for secret in secrets.values_mut() {
-            secret.machines.sort_unstable();
-            secret.machines.dedup();
-            for machine in &secret.machines {
-                for (_, admin) in self.0[*machine].admin_recipients.readers() {
-                    if !secret.readers.contains(&admin) {
-                        secret.readers.push(admin);
-                    }
-                }
+            secret.add_readers(&self.0, &mut recipients)?;
+        }
+        let mut files = BTreeMap::new();
+        for (name, secret) in &secrets {
+            let file = &secret.definition.file;
+            // The Nix module gives a clean relative path, and a `--manifest` file can give any path.
+            if file
+                .as_os_str()
+                .as_encoded_bytes()
+                .split(|byte| *byte == b'/')
+                .any(|part| matches!(part, b"" | b"." | b".."))
+            {
+                return Err(RuleError::FileOutside {
+                    name: name.clone(),
+                    file: file.clone(),
+                });
             }
-            for machine in &secret.machines {
-                let recipient = match recipients.entry(machine) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(self.0[*machine].age_recipient(machine)?),
-                };
-                secret.readers.push(Reader {
-                    r#for: (*machine).to_owned(),
-                    key: Key::Age(recipient.clone()),
+            if let Some(other) = files.insert(file.as_path(), name) {
+                return Err(RuleError::SameFile {
+                    names: [other.clone(), name.clone()],
+                    file: file.clone(),
                 });
             }
         }
-        check_files(&secrets)?;
+        for (file, name) in &files {
+            if let Some((folder, other)) = file
+                .ancestors()
+                .skip(1)
+                .find_map(|folder| files.get_key_value(folder))
+            {
+                return Err(RuleError::FileIsFolder {
+                    names: [(*other).clone(), (*name).clone()],
+                    file: folder.to_path_buf(),
+                });
+            }
+        }
         for (rank, (name, inputs)) in issuer::resolve(&secrets, partial)?.into_iter().enumerate() {
             let secret = secrets
                 .get_mut(&name)
@@ -597,6 +630,45 @@ impl Machines {
             secret.rank = rank;
         }
         Ok(secrets)
+    }
+}
+
+impl PartialManifests {
+    fn eval(flake: &Path, write_lock: bool) -> Option<Self> {
+        let _step = Step::show("Evaluating each machine on its own…");
+        let output = nix_eval(flake, "builtins.attrNames", write_lock).ok()?;
+        let names: Vec<String> = serde_json::from_slice(&output.stdout).ok()?;
+        let next = AtomicUsize::new(0);
+        let mut machines = BTreeMap::new();
+        let mut failures = BTreeMap::new();
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..names.len().min(RETRY_WORKERS))
+                .map(|_| {
+                    scope.spawn(|| {
+                        std::iter::from_fn(|| names.get(next.fetch_add(1, Ordering::Relaxed)))
+                            .map(|name| (name, Manifest::eval(flake, name, write_lock)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (name, result) in worker.join().expect("manifest evaluation worker panicked") {
+                    match result {
+                        Ok(Some(manifest)) => {
+                            machines.insert(name.clone(), manifest);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            failures.insert(name.clone(), error);
+                        }
+                    }
+                }
+            }
+        });
+        (!failures.is_empty()).then_some(Self {
+            machines: Machines(machines),
+            failures: MachineFailures(failures),
+        })
     }
 }
 
@@ -622,7 +694,6 @@ impl fmt::Display for Once {
     }
 }
 
-/// The folder that the `file` of a [`Definition`] is relative to, for the absolute folder `flake`.
 /// Nix copies the git repository that holds the flake, or the flake folder alone outside git.
 pub fn source_root(flake: &Path) -> &Path {
     flake
@@ -631,8 +702,6 @@ pub fn source_root(flake: &Path) -> &Path {
         .unwrap_or(flake)
 }
 
-/// `file` in `root`, refused when a folder between `root` and the file is a symbolic link, because a write would land where the link points.
-///
 /// A folder that becomes a link after this check still takes the write where it points.
 pub fn checked_path(name: &Name, file: &Path, root: &Path) -> Result<PathBuf, FolderError> {
     let mut folder = root.to_path_buf();
@@ -651,57 +720,6 @@ pub fn checked_path(name: &Name, file: &Path, root: &Path) -> Result<PathBuf, Fo
         }
     }
     Ok(root.join(file))
-}
-
-/// Checks that each file of a secret stays in the source root, and that no two files clash.
-fn check_files(secrets: &BTreeMap<Name, Secret<'_>>) -> Result<(), RuleError> {
-    let mut files = BTreeMap::new();
-    for (name, secret) in secrets {
-        let file = &secret.definition.file;
-        // The Nix module gives a clean relative path, and a `--manifest` file can give any path.
-        if file
-            .as_os_str()
-            .as_encoded_bytes()
-            .split(|byte| *byte == b'/')
-            .any(|part| matches!(part, b"" | b"." | b".."))
-        {
-            return Err(RuleError::FileOutside {
-                name: name.clone(),
-                file: file.clone(),
-            });
-        }
-        if let Some(other) = files.insert(file.as_path(), name) {
-            return Err(RuleError::SameFile {
-                names: [other.clone(), name.clone()],
-                file: file.clone(),
-            });
-        }
-    }
-    // A file that is also a folder of another file would make one of the two writes fail, or land in the wrong place.
-    for (file, name) in &files {
-        if let Some((folder, other)) = file
-            .ancestors()
-            .skip(1)
-            .find_map(|folder| files.get_key_value(folder))
-        {
-            return Err(RuleError::FileIsFolder {
-                names: [(*other).clone(), (*name).clone()],
-                file: folder.to_path_buf(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn eval_machine(flake: &Path, name: &str, write_lock: bool) -> Result<Option<Manifest>, ReadError> {
-    let name = name
-        .replace('\\', "\\\\")
-        .replace('\r', "\\r")
-        .replace('"', "\\\"")
-        .replace("${", "\\${");
-    let apply = format!("machines: ({MACHINE_MANIFEST}) (builtins.getAttr \"{name}\" machines)");
-    let output = nix_eval(flake, &apply, write_lock)?;
-    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 fn nix_eval(flake: &Path, apply: &str, write_lock: bool) -> Result<Output, ReadError> {
@@ -726,43 +744,6 @@ fn nix_eval(flake: &Path, apply: &str, write_lock: bool) -> Result<Output, ReadE
         });
     }
     Ok(output)
-}
-
-fn retry_machines(flake: &Path, write_lock: bool) -> Option<PartialManifests> {
-    let _step = Step::show("Evaluating each machine on its own…");
-    let output = nix_eval(flake, "builtins.attrNames", write_lock).ok()?;
-    let names: Vec<String> = serde_json::from_slice(&output.stdout).ok()?;
-    let next = AtomicUsize::new(0);
-    let mut machines = BTreeMap::new();
-    let mut failures = BTreeMap::new();
-    thread::scope(|scope| {
-        let workers: Vec<_> = (0..names.len().min(RETRY_WORKERS))
-            .map(|_| {
-                scope.spawn(|| {
-                    std::iter::from_fn(|| names.get(next.fetch_add(1, Ordering::Relaxed)))
-                        .map(|name| (name, eval_machine(flake, name, write_lock)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for worker in workers {
-            for (name, result) in worker.join().expect("manifest evaluation worker panicked") {
-                match result {
-                    Ok(Some(manifest)) => {
-                        machines.insert(name.clone(), manifest);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failures.insert(name.clone(), error);
-                    }
-                }
-            }
-        }
-    });
-    (!failures.is_empty()).then_some(PartialManifests {
-        machines: Machines(machines),
-        failures: MachineFailures(failures),
-    })
 }
 
 #[cfg(test)]

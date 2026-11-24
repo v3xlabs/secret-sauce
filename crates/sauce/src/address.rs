@@ -1,5 +1,3 @@
-//! The consent to send a token to an address that changed since the token was set, which `issuer::input` detects.
-
 use std::io;
 
 use sauce::format::Name;
@@ -9,7 +7,6 @@ use crate::{
     say::{self, Mark, Paint},
 };
 
-/// A token that was not sent, because its address changed and the user did not confirm it.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{name} was not sent to {host}: {change}\nhint: run sauce set {name} to record the new address"
@@ -30,7 +27,7 @@ impl Refused {
     }
 }
 
-/// Warns that the address of `name` changed since its token was set, and asks on the terminal whether to `verb` it at `host` anyway; no by default, and `false` with no terminal.
+/// No by default, and `false` with no terminal.
 pub fn confirm(
     err: &Paint,
     name: &Name,

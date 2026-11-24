@@ -1,10 +1,6 @@
 use std::{fmt, str::FromStr};
 
-/// The name of a secret, such as `kanidm/oauth2/freshrss`.
-///
-/// A name is one or more segments that a `/` separates.
-/// A segment starts with `a-z` or `0-9` and goes on with `a-z`, `0-9`, `.`, `_` and `-`.
-/// So no segment is empty, `.` or `..`, and a name is always a safe relative path.
+/// A segment never starts with `.`, so a name is always a safe relative path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Name(String);
 

@@ -1,5 +1,3 @@
-//! The generations of files that one link serves from one mount point: a new generation, made in a staging folder that only root can enter, takes the place of the served one in one exchange.
-
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
@@ -17,9 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The generation that a new link points at, under the mount point.
 const ACTIVE: &str = "active";
-/// A folder under the mount point that only root can enter, which holds the new generation before its exchange and the old one after it.
 const STAGING: &str = "staging";
 
 #[derive(Debug, thiserror::Error)]
@@ -38,10 +34,20 @@ pub enum GenerationError {
     Occupied(PathBuf),
 }
 
-/// The link that serves the files, and the mount point of its generations.
 pub struct Generations {
     link: PathBuf,
     mount_point: PathBuf,
+}
+
+impl GenerationError {
+    fn io(action: &'static str, path: impl AsRef<Path>) -> impl FnOnce(io::Error) -> Self {
+        let path = path.as_ref().to_owned();
+        move |source| Self::Io {
+            action,
+            path,
+            source,
+        }
+    }
 }
 
 impl Generations {
@@ -56,12 +62,9 @@ impl Generations {
         &self.link
     }
 
-    /// Holds `<link>.lock`, which every run on one link holds, so no two runs remove each other's generations.
-    ///
-    /// The NixOS module takes it before its look at the mount and passes it down in `SAUCE_LOCK_FD`, and the lock of that same open file returns at once.
-    /// A run started by hand opens and takes it itself, so it waits for any other run.
     pub fn lock(&self) -> Result<File, GenerationError> {
         let path = self.next_to_link(".lock");
+        // The NixOS module takes the lock before its look at the mount and passes it down in `SAUCE_LOCK_FD`.
         let file = if let Ok(fd) = std::env::var("SAUCE_LOCK_FD") {
             let refused = || GenerationError::Lock {
                 fd: fd.clone(),
@@ -94,19 +97,19 @@ impl Generations {
                 .truncate(false)
                 .mode(0o600)
                 .open(&path)
-                .map_err(io_error("cannot open", &path))?
+                .map_err(GenerationError::io("cannot open", &path))?
         };
-        file.lock().map_err(io_error("cannot lock", &path))?;
+        file.lock()
+            .map_err(GenerationError::io("cannot lock", &path))?;
         Ok(file)
     }
 
-    /// Removes what a stopped run left, once it checked that the link is absent or a link that sauce-install made: the new link, the staging folder, and every generation that the link does not serve.
     pub fn clean(&self) -> Result<(), GenerationError> {
         // A name such as `01` is refused, because the prune below keeps a numbered generation by its name as an earlier version wrote it.
         let served = match fs::symlink_metadata(&self.link) {
             Ok(meta) if meta.is_symlink() => {
-                let target =
-                    fs::read_link(&self.link).map_err(io_error("cannot read", &self.link))?;
+                let target = fs::read_link(&self.link)
+                    .map_err(GenerationError::io("cannot read", &self.link))?;
                 let made = target.strip_prefix(&self.mount_point).is_ok_and(|name| {
                     let name = name.to_str().unwrap_or_default();
                     name == ACTIVE
@@ -121,22 +124,20 @@ impl Generations {
             }
             Ok(_) => return Err(GenerationError::Occupied(self.link.clone())),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error("cannot read", &self.link)(error)),
+            Err(error) => return Err(GenerationError::io("cannot read", &self.link)(error)),
         };
         let stale = self.next_to_link(".new");
         match fs::symlink_metadata(&stale) {
             Ok(meta) if meta.is_symlink() => {
-                fs::remove_file(&stale).map_err(io_error("cannot remove", &stale))?;
+                fs::remove_file(&stale).map_err(GenerationError::io("cannot remove", &stale))?;
             }
             Ok(_) => return Err(GenerationError::Occupied(stale)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error("cannot read", &stale)(error)),
+            Err(error) => return Err(GenerationError::io("cannot read", &stale)(error)),
         }
         self.prune(served.as_deref())
     }
 
-    /// The folder of the next generation, `next` in a new staging folder that only root can enter, with its final mode, so every file of it is complete before any other user can reach it.
-    /// The modes are set after `mkdir`, so a umask such as `0077` does not close the folder to the owners of its files.
     pub fn stage(&self) -> Result<PathBuf, GenerationError> {
         let staging = self.mount_point.join(STAGING);
         let next = staging.join("next");
@@ -144,49 +145,49 @@ impl Generations {
             DirBuilder::new()
                 .mode(0o700)
                 .create(folder)
-                .map_err(io_error("cannot create", folder))?;
+                .map_err(GenerationError::io("cannot create", folder))?;
+            // The mode follows `mkdir`, because a umask such as `0077` would close the folder to the owners of its files.
             fs::set_permissions(folder, Permissions::from_mode(mode))
-                .map_err(io_error("cannot set the mode of", folder))?;
+                .map_err(GenerationError::io("cannot set the mode of", folder))?;
         }
         Ok(next)
     }
 
-    /// Removes the staging folder after a failed run, which holds only values that nothing serves.
     pub fn discard(&self) {
         drop(fs::remove_dir_all(self.mount_point.join(STAGING)));
     }
 
-    /// Serves `next`, with its final mode, in one step: an exchange with the served generation, or with no served generation a rename to `active`, where the link already points.
-    /// Returns the path of the generation that the link now serves.
     pub fn publish(&self, next: &Path) -> Result<PathBuf, GenerationError> {
         let target = match fs::read_link(&self.link) {
             Ok(target) => Some(target),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error("cannot read", &self.link)(error)),
+            Err(error) => return Err(GenerationError::io("cannot read", &self.link)(error)),
         };
         if let Some(served) = target.as_deref() {
             match fs::symlink_metadata(served) {
                 Ok(meta) if meta.is_dir() => {
-                    exchange(next, served).map_err(io_error("cannot exchange", served))?;
+                    exchange(next, served)
+                        .map_err(GenerationError::io("cannot exchange", served))?;
                     return Ok(served.to_owned());
                 }
                 Ok(_) => return Err(GenerationError::Occupied(served.to_owned())),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error("cannot read", served)(error)),
+                Err(error) => return Err(GenerationError::io("cannot read", served)(error)),
             }
         }
         let active = self.mount_point.join(ACTIVE);
         if target.as_deref() != Some(active.as_path()) {
             // `clean` removed a new link that an earlier run left, so the new link is made here or the run fails.
             let temporary = self.next_to_link(".new");
-            symlink(&active, &temporary).map_err(io_error("cannot create", &temporary))?;
-            fs::rename(&temporary, &self.link).map_err(io_error("cannot point", &self.link))?;
+            symlink(&active, &temporary)
+                .map_err(GenerationError::io("cannot create", &temporary))?;
+            fs::rename(&temporary, &self.link)
+                .map_err(GenerationError::io("cannot point", &self.link))?;
         }
-        fs::rename(next, &active).map_err(io_error("cannot create", &active))?;
+        fs::rename(next, &active).map_err(GenerationError::io("cannot create", &active))?;
         Ok(active)
     }
 
-    /// Removes the old generation, which the exchange left in the staging folder, and every generation but `served`.
     pub fn retire(&self, served: &Path) -> Result<(), GenerationError> {
         self.prune(Some(served))
     }
@@ -197,27 +198,26 @@ impl Generations {
         PathBuf::from(path)
     }
 
-    /// Removes the staging folder, `active`, and every numbered generation of an earlier version, but `keep`.
     fn prune(&self, keep: Option<&Path>) -> Result<(), GenerationError> {
-        let entries =
-            fs::read_dir(&self.mount_point).map_err(io_error("cannot read", &self.mount_point))?;
+        let entries = fs::read_dir(&self.mount_point)
+            .map_err(GenerationError::io("cannot read", &self.mount_point))?;
         for entry in entries {
             let path = entry
-                .map_err(io_error("cannot read", &self.mount_point))?
+                .map_err(GenerationError::io("cannot read", &self.mount_point))?
                 .path();
             let name = path.file_name().and_then(|name| name.to_str());
             let stale = name.is_some_and(|name| {
                 name == STAGING || name == ACTIVE || name.parse::<u64>().is_ok()
             });
             if stale && Some(path.as_path()) != keep {
-                fs::remove_dir_all(&path).map_err(io_error("cannot remove", &path))?;
+                fs::remove_dir_all(&path).map_err(GenerationError::io("cannot remove", &path))?;
             }
         }
         Ok(())
     }
 }
 
-/// Swaps two folders in one step, so a reader of either path sees the one generation or the other and never neither.
+/// Atomic, so a reader of either path sees one generation or the other, never neither.
 fn exchange(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
@@ -235,18 +235,6 @@ fn exchange(from: &Path, to: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
-    }
-}
-
-fn io_error(
-    action: &'static str,
-    path: impl AsRef<Path>,
-) -> impl FnOnce(io::Error) -> GenerationError {
-    let path = path.as_ref().to_owned();
-    move |source| GenerationError::Io {
-        action,
-        path,
-        source,
     }
 }
 

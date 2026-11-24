@@ -1,5 +1,3 @@
-//! One `.sauce.yaml` file, as `spec/format.md` describes it.
-
 mod facts;
 mod file;
 mod name;
@@ -10,7 +8,7 @@ pub use facts::{
     Date, DateError, Facts, InputKeyError, InputVersion, Issuer, IssuerReferenceError,
     IssuerTypeError,
 };
-pub use file::{Key, ParseError, Reader, is_valid};
+pub use file::{Key, ParseError, Reader};
 pub use name::{Name, NameError};
 pub use value::Value;
 
@@ -22,26 +20,19 @@ use age::Recipient as _;
 use age_core::format::FileKey;
 use file::{Entry, File, Wrap};
 use rand::{RngCore, rngs::OsRng};
-use seal::Keys;
+use seal::{AssociatedData, Keys, Step};
 
-/// The largest `.sauce.yaml` file, in bytes, as `spec/format.md` says.
 const LARGEST_FILE: usize = 1024 * 1024;
 
-/// The largest wrap of a GPG reader, in bytes.
-///
-/// A wrap for an RSA key of 4096 bits is 601 bytes, and one for 8192 bits, the largest RSA key that gpg makes, is about 1100.
-/// A larger wrap is refused before gpg reads it.
+/// Fits the wrap of an RSA key of 8192 bits, the largest that gpg makes, which is about 1100 bytes.
 pub const LARGEST_PGP_WRAP: usize = 4096;
 
-/// Unwraps the file key from the wrap of a GPG reader, given its fingerprint, and gives `None` for a key it does not hold.
+/// `None` for a fingerprint whose key gpg does not hold.
 pub type PgpUnwrap<'a> = dyn Fn(&str, &[u8]) -> Option<io::Result<FileKey>> + 'a;
 
-/// The private key that opens a file.
 #[derive(Clone, Copy)]
 pub enum Opener<'a> {
-    /// An age identity, which skips the entries of GPG keys.
     Age(&'a dyn age::Identity),
-    /// The secret keys of gpg, which skip the entries of age keys.
     Pgp(&'a PgpUnwrap<'a>),
 }
 
@@ -101,11 +92,35 @@ pub enum ReadError {
     Facts,
 }
 
-/// Writes the text of a file for these readers, with public keys only.
-///
-/// The file is format 2 when the facts have an issuer, else format 1.
+impl ReadError {
+    #[must_use]
+    pub fn is_wrap_failure(&self) -> bool {
+        matches!(self, Self::Unwrap(_) | Self::Pgp(_) | Self::Commitment)
+    }
+}
+
+impl Reader {
+    /// `None` for a GPG reader, which `write` wraps through its `pgp` callback.
+    fn recipients(
+        readers: &[Self],
+    ) -> Result<impl Iterator<Item = Result<Option<age::x25519::Recipient>, WriteError>>, WriteError>
+    {
+        if readers.is_empty() {
+            return Err(WriteError::NoReaders);
+        }
+        Ok(readers.iter().enumerate().map(|(index, reader)| {
+            let recipient = match &reader.key {
+                Key::Age(age) => age.parse::<age::x25519::Recipient>().ok().map(Some),
+                Key::Pgp(_) => (!readers[..index].contains(reader)).then_some(None),
+            };
+            recipient
+                .filter(|_| reader.is_valid())
+                .ok_or(WriteError::Reader(index))
+        }))
+    }
+}
+
 /// `bound` is the longest value in bytes that the declaration of the secret allows, and it chooses the step of `value`.
-/// `pgp` wraps the file key for the fingerprint of each GPG reader, and only for those.
 pub fn write(
     name: &Name,
     value: &Value,
@@ -114,20 +129,20 @@ pub fn write(
     readers: &[Reader],
     mut pgp: impl FnMut(&str, &FileKey) -> io::Result<Vec<u8>>,
 ) -> Result<String, WriteError> {
-    let value_step = seal::step(bound).ok_or(WriteError::Bound(bound))?;
+    let value_step = Step::holding(bound).ok_or(WriteError::Bound(bound))?;
     if value.expose().len() > bound {
         return Err(WriteError::TooLong(bound));
     }
     if facts.generator.is_some() && facts.issuer.is_some() {
         return Err(WriteError::Origin);
     }
-    let facts_step = seal::step(facts::longest(facts)).ok_or(WriteError::Facts)?;
-    let recipients = checked_recipients(readers)?.collect::<Result<Vec<_>, _>>()?;
+    let facts_step = Step::holding(facts.longest_text_len()).ok_or(WriteError::Facts)?;
+    let recipients = Reader::recipients(readers)?.collect::<Result<Vec<_>, _>>()?;
 
     let file_key = FileKey::init_with_mut(|key| OsRng.fill_bytes(key));
     let keys = Keys::new(&file_key);
     let format = if facts.issuer.is_some() { 2 } else { 1 };
-    let associated_data = seal::associated_data(format, name, &keys.commitment, readers);
+    let associated_data = AssociatedData::new(format, name, &keys.commitment, readers);
     let mut entries = Vec::with_capacity(readers.len());
     for (reader, recipient) in readers.iter().zip(&recipients) {
         let wrap = if let Some(recipient) = recipient {
@@ -148,14 +163,14 @@ pub fn write(
             wrap,
         });
     }
-    let facts = seal::pad(facts::print(facts).as_bytes(), facts_step);
-    let value = seal::pad(value.expose(), value_step);
+    let facts = facts_step.pad(facts.to_string().as_bytes());
+    let value = value_step.pad(value.expose());
     let file = File {
         format,
         name: name.clone(),
         commitment: keys.commitment,
-        facts: seal::seal(&keys.facts, &associated_data, &facts),
-        value: seal::seal(&keys.value, &associated_data, &value),
+        facts: keys.facts.seal(&associated_data, &facts),
+        value: keys.value.seal(&associated_data, &value),
         entries,
     };
     let text = file.to_string();
@@ -166,25 +181,7 @@ pub fn write(
 }
 
 pub fn validate_readers(readers: &[Reader]) -> Result<(), WriteError> {
-    checked_recipients(readers)?.try_for_each(|recipient| recipient.map(drop))
-}
-
-/// Gives the age recipient of each reader, and `None` for a GPG reader, which `pgp` of [`write`] wraps for.
-fn checked_recipients(
-    readers: &[Reader],
-) -> Result<impl Iterator<Item = Result<Option<age::x25519::Recipient>, WriteError>>, WriteError> {
-    if readers.is_empty() {
-        return Err(WriteError::NoReaders);
-    }
-    Ok(readers.iter().enumerate().map(|(index, reader)| {
-        let recipient = match &reader.key {
-            Key::Age(age) => age.parse::<age::x25519::Recipient>().ok().map(Some),
-            Key::Pgp(_) => (!readers[..index].contains(reader)).then_some(None),
-        };
-        recipient
-            .filter(|_| is_valid(reader))
-            .ok_or(WriteError::Reader(index))
-    }))
+    Reader::recipients(readers)?.try_for_each(|recipient| recipient.map(drop))
 }
 
 #[must_use]
@@ -196,7 +193,6 @@ pub fn has_suffix(path: &Path) -> bool {
     })
 }
 
-/// Reads the text of a `.sauce.yaml` file, and refuses a file larger than the largest before it reads more than that.
 pub fn load(path: &Path) -> io::Result<String> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -211,22 +207,7 @@ pub fn load(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Opens a file with one private key and gives its value and its facts.
-///
-/// `name` is the name of the secret that the caller expects in this file.
 pub fn read(text: &str, name: &Name, opener: Opener<'_>) -> Result<(Value, Facts), ReadError> {
-    let (file, keys) = unlock(text, name, opener)?;
-    let associated_data = associated_data(&file);
-    let facts = seal::open(&keys.facts, &associated_data, &file.facts).ok_or(ReadError::Decrypt)?;
-    let value = seal::open(&keys.value, &associated_data, &file.value).ok_or(ReadError::Decrypt)?;
-    let facts = seal::unpad(&facts).ok_or(ReadError::Padding)?;
-    let value = seal::unpad(&value).ok_or(ReadError::Padding)?;
-    let facts = parse_facts(&file, facts)?;
-    Ok((Value::from(value.to_vec()), facts))
-}
-
-/// Parses a file, checks its name, and finds the keys that the private key unwraps.
-fn unlock(text: &str, name: &Name, opener: Opener<'_>) -> Result<(File, Keys), ReadError> {
     let file = File::parse(text)?;
     if file.name != *name {
         return Err(ReadError::Name);
@@ -259,24 +240,31 @@ fn unlock(text: &str, name: &Name, opener: Opener<'_>) -> Result<(File, Keys), R
             }
         }
     }
-    Ok((file, keys?))
-}
-
-fn associated_data(file: &File) -> Vec<u8> {
-    let readers = file.entries.iter().map(|entry| &entry.reader);
-    seal::associated_data(file.format, &file.name, &file.commitment, readers)
-}
-
-fn parse_facts(file: &File, unpadded: &[u8]) -> Result<Facts, ReadError> {
-    std::str::from_utf8(unpadded)
+    let keys = keys?;
+    let associated_data = AssociatedData::new(
+        file.format,
+        &file.name,
+        &file.commitment,
+        file.entries.iter().map(|entry| &entry.reader),
+    );
+    let facts = keys
+        .facts
+        .open(&associated_data, &file.facts)
+        .ok_or(ReadError::Decrypt)?;
+    let value = keys
+        .value
+        .open(&associated_data, &file.value)
+        .ok_or(ReadError::Decrypt)?;
+    let facts = Step::unpad(&facts).ok_or(ReadError::Padding)?;
+    let value = Step::unpad(&value).ok_or(ReadError::Padding)?;
+    let facts = std::str::from_utf8(facts)
         .ok()
-        .and_then(facts::parse)
+        .and_then(Facts::parse)
         .filter(|facts| facts.issuer.is_some() == (file.format == 2))
-        .ok_or(ReadError::Facts)
+        .ok_or(ReadError::Facts)?;
+    Ok((Value::from(value.to_vec()), facts))
 }
 
-/// Reads the name and the readers of a file, with no key.
-///
 /// Nothing checks them, because anybody who can push can change the text.
 pub fn look(text: &str) -> Result<(Name, Vec<Reader>), ParseError> {
     let file = File::parse(text)?;
@@ -286,7 +274,6 @@ pub fn look(text: &str) -> Result<(Name, Vec<Reader>), ParseError> {
     ))
 }
 
-/// The longest value that the step of the `value` of a file holds, which as a bound keeps that step, read with no key.
 pub fn value_bound(text: &str) -> Result<usize, ParseError> {
     let file = File::parse(text)?;
     Ok(file
@@ -295,8 +282,7 @@ pub fn value_bound(text: &str) -> Result<usize, ParseError> {
         .saturating_sub(seal::TAG_BYTES + seal::LENGTH_BYTES))
 }
 
-/// Whether the `value` of a file has the step that `bound` chooses, read with no key.
 pub fn has_step(text: &str, bound: usize) -> Result<bool, ParseError> {
     let file = File::parse(text)?;
-    Ok(seal::step(bound).is_some_and(|step| file.value.len() == step + seal::TAG_BYTES))
+    Ok(Step::holding(bound).is_some_and(|step| file.value.len() == step.sealed_length()))
 }

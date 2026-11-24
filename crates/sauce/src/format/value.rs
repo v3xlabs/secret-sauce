@@ -2,9 +2,6 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-/// The value of a secret.
-///
-/// `Debug` prints none of its bytes, and its memory is cleared when it is dropped.
 pub struct Value(Zeroizing<Vec<u8>>);
 
 impl Value {

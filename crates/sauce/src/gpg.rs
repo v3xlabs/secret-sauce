@@ -1,8 +1,4 @@
-//! The GPG keys of an admin, through the `gpg` program on PATH.
-//!
-//! A GPG reader is named by the fingerprint of a primary key or of a subkey, as in sops.
-//! A primary fingerprint names its certificate, so any encryption key of that certificate opens the file.
-//! A subkey fingerprint names that one key, so gpg encrypts to it alone and only it opens the file.
+//! A primary fingerprint names its whole certificate, and a subkey fingerprint names that one key alone.
 
 use std::{
     io::{self, Read as _, Write as _},
@@ -20,36 +16,23 @@ use zeroize::Zeroizing;
 
 use crate::spinner::Step;
 
-/// The bytes of a file key, which is all that the wrap of a GPG reader holds.
 const FILE_KEY_BYTES: usize = 16;
 
-/// The most bytes of stderr that sauce keeps from one run of gpg, for the text of an error.
-/// gpg writes a few lines, and the rest is read and dropped so that gpg never waits on a full pipe.
 const STDERR_BYTES: u64 = 64 * 1024;
 
-/// The most bytes of the key listing of gpg that sauce reads.
-/// A key takes a few hundred bytes in the listing, so a keyring with thousands of secret keys stays far below it.
 const LISTING_BYTES: usize = 16 * 1024 * 1024;
 
-/// How long one run of gpg may take, with a pinentry for the PIN of a card and a touch of the card in it.
-/// A run that takes longer is stopped, so a stalled gpg, or a helper that holds a pipe open, cannot hang sauce.
+/// Leaves time for a card PIN and a touch, but still stops a stalled gpg.
 const DEADLINE: Duration = Duration::from_secs(120);
 
-/// How often sauce looks whether gpg has ended, while it waits for the pipes of gpg.
 const POLL: Duration = Duration::from_millis(20);
 
-/// The options of every run of gpg.
-///
-/// `--no-options` keeps the `gpg.conf` of the admin from changing a wrap, for example with `armor`, `encrypt-to`, `throw-keyids` or a `group` that adds a reader the header does not show.
-/// gpg-agent keeps its own configuration, so pinentry and a card work as before.
+/// `--no-options` keeps `gpg.conf` from changing a wrap, for example with `encrypt-to` or a `group` that adds a reader the header does not show.
 const OPTIONS: [&str; 3] = ["--no-options", "--batch", "--quiet"];
 
-/// The options of a run of gpg on a wrap: status lines alone on stderr, and the log, which can quote text from the wrap, nowhere.
+/// The log can quote text from the wrap, so it goes nowhere and only status lines reach stderr.
 const STATUS_ONLY: [&str; 4] = ["--log-file", "/dev/null", "--status-fd", "2"];
 
-/// The variables that name or hold an age private key, for `sauce` or for sops, which gpg never needs.
-///
-/// gpg keeps the rest of the environment, such as `GNUPGHOME`, `HOME`, `PATH` and the variables of gpg-agent and pinentry.
 const AGE_KEY_VARIABLES: [&str; 4] = [
     "SAUCE_IDENTITY",
     "SOPS_AGE_KEY",
@@ -57,20 +40,15 @@ const AGE_KEY_VARIABLES: [&str; 4] = [
     "SOPS_AGE_KEY_CMD",
 ];
 
-/// The key ID in an `ENC_TO` status line for a recipient that the wrap hides.
 const HIDDEN_RECIPIENT: &str = "0000000000000000";
 
-/// The status line that gpg writes when it has no public key for a key that it lists.
-/// The text of the message beside it follows the locale, and this line does not.
+/// Matched as a status line, because the text of the message beside it follows the locale.
 const NO_PUBLIC_KEY: &str = "ERROR keylist.getkey 9";
 
-/// The tag of a public-key encrypted session key packet.
 const SESSION_KEY: u8 = 1;
 
-/// The tag of a symmetrically encrypted and integrity protected data packet.
 const ENCRYPTED: u8 = 18;
 
-/// The tag of an OCB encrypted data packet, which gpg 2.4 writes for a key that announces OCB.
 const ENCRYPTED_OCB: u8 = 20;
 
 #[derive(Debug, thiserror::Error)]
@@ -115,25 +93,65 @@ pub enum GpgError {
     MoreRecipients(String),
 }
 
-/// The certificates of gpg that have a secret key, or the stub of a card.
 pub struct SecretKeys(Vec<Cert>);
 
-/// One certificate of a key listing of gpg.
 struct Cert {
     /// The primary key, then each subkey.
     keys: Vec<CertKey>,
 }
 
-/// One key of a certificate.
 struct CertKey {
-    /// The long key ID, which an `ENC_TO` status line names.
-    id: String,
+    key_id: String,
     fingerprint: String,
     encrypts: bool,
 }
 
+struct Running(Child);
+
+enum Pipe {
+    Stdout(io::Result<Zeroizing<Vec<u8>>>),
+    Stderr(io::Result<Vec<u8>>),
+}
+
+struct Stderr(String);
+
+#[derive(Clone, Copy)]
+struct Message<'a>(&'a [u8]);
+
 impl Cert {
-    /// The fingerprint of the primary key.
+    fn list(listing: &str) -> Vec<Self> {
+        let mut certs: Vec<Self> = Vec::new();
+        let mut after_key = false;
+        for line in listing.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            let field = |index: usize| fields.get(index).copied().unwrap_or_default();
+            let primary = matches!(field(0), "pub" | "sec");
+            let key = primary || matches!(field(0), "sub" | "ssb");
+            match field(0) {
+                "pub" | "sec" | "sub" | "ssb" => {
+                    let key = CertKey {
+                        key_id: field(4).to_owned(),
+                        fingerprint: String::new(),
+                        encrypts: field(11).contains('e'),
+                    };
+                    if primary {
+                        certs.push(Self { keys: vec![key] });
+                    } else if let Some(cert) = certs.last_mut() {
+                        cert.keys.push(key);
+                    }
+                }
+                "fpr" if after_key => {
+                    if let Some(key) = certs.last_mut().and_then(|cert| cert.keys.last_mut()) {
+                        field(9).clone_into(&mut key.fingerprint);
+                    }
+                }
+                _ => {}
+            }
+            after_key = key;
+        }
+        certs
+    }
+
     fn primary(&self) -> &str {
         &self
             .keys
@@ -148,7 +166,6 @@ impl Cert {
 }
 
 impl SecretKeys {
-    /// Lists the secret keys of gpg, and none when gpg is not installed.
     pub fn find() -> Result<Self, GpgError> {
         let (listing, _) = match run(&["--with-colons", "--list-secret-keys"], &[], LISTING_BYTES) {
             Err(GpgError::Run(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -156,10 +173,9 @@ impl SecretKeys {
             }
             listing => listing?,
         };
-        Ok(Self(certs(&String::from_utf8_lossy(&listing))))
+        Ok(Self(Cert::list(&String::from_utf8_lossy(&listing))))
     }
 
-    /// Unwraps the file key with gpg when the fingerprint is of a key of one of these certificates, and gives `None` for any other key.
     pub fn unwrap(&self, fingerprint: &str, wrap: &[u8]) -> Option<Result<FileKey, GpgError>> {
         self.0
             .iter()
@@ -167,23 +183,21 @@ impl SecretKeys {
             .then(|| self.decrypt(fingerprint, wrap))
     }
 
-    /// Takes the file key out of a wrap whose one recipient is the encryption key of `fingerprint`, or an encryption key of its certificate when it is a primary key, and refuses it before any use of a private key otherwise.
-    ///
-    /// gpg decrypts with whichever secret key the wrap names, so a wrap that names another local key would make gpg use that key, or ask for its PIN.
-    /// `--unwrap` takes off the encryption layer and parses nothing inside it, so packets in the encrypted data, such as a message for a passphrase, never reach gpg.
+    /// gpg decrypts with whichever secret key the wrap names, so any other local key in the wrap would make gpg use it, or ask for its PIN.
     fn decrypt(&self, fingerprint: &str, wrap: &[u8]) -> Result<FileKey, GpgError> {
-        if !is_wrap(wrap) {
+        if !Message(wrap).is_wrap() {
             return Err(GpgError::Packets);
         }
         let listed = [&STATUS_ONLY[..], &["--list-only", "--unwrap"]].concat();
-        let (_, status) = run(&listed, wrap, 0)?;
-        let recipient =
-            recipient(&status).ok_or_else(|| GpgError::Recipient(fingerprint.to_owned()))?;
+        let (_, stderr) = run(&listed, wrap, 0)?;
+        let recipient = stderr
+            .recipient()
+            .ok_or_else(|| GpgError::Recipient(fingerprint.to_owned()))?;
         let keys: Vec<_> = self
             .0
             .iter()
             .flat_map(|cert| cert.keys.iter().map(move |key| (cert, key)))
-            .filter(|(_, key)| key.id == recipient)
+            .filter(|(_, key)| key.key_id == recipient)
             .collect();
         // gpg lists one key under each certificate that has it, for example as an additional decryption subkey, and that is one key.
         let one_key = keys
@@ -196,16 +210,18 @@ impl SecretKeys {
             return Err(GpgError::Recipient(fingerprint.to_owned()));
         }
 
+        // `--unwrap` parses nothing inside the encryption layer, so packets in the encrypted data, such as a message for a passphrase, never reach gpg.
         let unwrapped = [&STATUS_ONLY[..], &["--unwrap", "--output", "-"]].concat();
-        let (output, status) = match run(&unwrapped, wrap, FILE_KEY_BYTES) {
+        let (output, stderr) = match run(&unwrapped, wrap, FILE_KEY_BYTES) {
             Err(GpgError::TooLong(_)) => return Err(GpgError::FileKey),
             run => run?,
         };
-        if !status_lines(&status).any(|line| line == "DECRYPTION_OKAY") {
-            return Err(GpgError::Failed(message(&status)));
+        if !stderr.status_lines().any(|line| line == "DECRYPTION_OKAY") {
+            return Err(GpgError::Failed(stderr.message()));
         }
         // `DECRYPTION_KEY` names the fingerprint of the key that gpg used, then the fingerprint of its primary key.
-        let used = status_lines(&status)
+        let used = stderr
+            .status_lines()
             .find_map(|line| line.strip_prefix("DECRYPTION_KEY "))
             .map(|rest| rest.split(' ').take(2).collect::<Vec<_>>())
             .unwrap_or_default();
@@ -220,9 +236,6 @@ impl SecretKeys {
     }
 }
 
-/// A run of gpg, which is killed and reaped when it is dropped before it ends.
-struct Running(Child);
-
 impl Drop for Running {
     fn drop(&mut self) {
         // gpg has ended or is stopped either way, so the errors are moot.
@@ -231,18 +244,110 @@ impl Drop for Running {
     }
 }
 
-/// What the reader of a pipe of gpg sends back.
-enum Pipe {
-    Stdout(io::Result<Zeroizing<Vec<u8>>>),
-    Stderr(io::Result<Vec<u8>>),
+impl Stderr {
+    fn status_lines(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .lines()
+            .filter_map(|line| line.strip_prefix("[GNUPG:] "))
+    }
+
+    fn recipient(&self) -> Option<&str> {
+        let mut ids = self
+            .status_lines()
+            .filter_map(|line| line.strip_prefix("ENC_TO "))
+            .map(|rest| rest.split(' ').next().unwrap_or_default());
+        let id = ids.next()?;
+        (ids.next().is_none() && !id.is_empty() && id != HIDDEN_RECIPIENT).then_some(id)
+    }
+
+    fn message(&self) -> String {
+        let lines = |status: bool| {
+            self.0
+                .lines()
+                .filter(|line| line.starts_with("[GNUPG:] ") == status && !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let text = lines(false);
+        let text = if text.is_empty() { lines(true) } else { text };
+        if text.is_empty() {
+            String::from("no reason given")
+        } else {
+            text
+        }
+    }
 }
 
-/// Wraps the file key for the GPG key of `fingerprint`, with the public key in the keyring of gpg.
-///
-/// The fingerprint in the Nix config is the trust anchor, so the web of trust of gpg has no say.
-/// A primary key lets gpg choose an encryption key of its certificate.
-/// A subkey is exact: `!` makes gpg encrypt to that key and to no other key of the certificate, and refuse it when it cannot encrypt.
-/// `--no-literal` puts the 16 bytes of the file key in the encrypted data with no literal data packet around them, for `--unwrap` on a read.
+impl Message<'_> {
+    /// Reads tags and lengths only, so a message for a passphrase, which gpg would open after a prompt, never reaches gpg.
+    fn is_wrap(&self) -> bool {
+        if self.0.len() > LARGEST_PGP_WRAP {
+            return false;
+        }
+        let mut tags = [0; 2];
+        let mut count = 0;
+        let mut rest = *self;
+        while !rest.0.is_empty() {
+            let Some((tag, next)) = rest.split_packet() else {
+                return false;
+            };
+            let Some(slot) = tags.get_mut(count) else {
+                return false;
+            };
+            *slot = tag;
+            count += 1;
+            rest = next;
+        }
+        count == 2 && tags[0] == SESSION_KEY && matches!(tags[1], ENCRYPTED | ENCRYPTED_OCB)
+    }
+
+    fn session_keys(&self) -> usize {
+        let mut count = 0;
+        let mut rest = *self;
+        while let Some((SESSION_KEY, next)) = rest.split_packet() {
+            count += 1;
+            rest = next;
+        }
+        count
+    }
+
+    fn split_packet(self) -> Option<(u8, Self)> {
+        let (&first, rest) = self.0.split_first()?;
+        if first & 0x80 == 0 {
+            return None;
+        }
+        let (tag, header, body) = if first & 0x40 == 0 {
+            let size = match first & 0x03 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            let body = rest
+                .get(..size)?
+                .iter()
+                .fold(0, |length, byte| (length << 8) | usize::from(*byte));
+            ((first >> 2) & 0x0f, 1 + size, body)
+        } else {
+            let tag = first & 0x3f;
+            match *rest.first()? {
+                length @ 0..=191 => (tag, 2, usize::from(length)),
+                length @ 192..=223 => (
+                    tag,
+                    3,
+                    (usize::from(length - 192) << 8) + usize::from(*rest.get(1)?) + 192,
+                ),
+                255 => {
+                    let length = u32::from_be_bytes(rest.get(1..5)?.try_into().ok()?);
+                    (tag, 6, usize::try_from(length).ok()?)
+                }
+                _ => return None,
+            }
+        };
+        Some((tag, Self(self.0.get(header.checked_add(body)?..)?)))
+    }
+}
+
 pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
     let listed = [
         "--status-fd",
@@ -255,7 +360,7 @@ pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
         GpgError::NoPublicKey => io::Error::other(GpgError::NotInKeyring(fingerprint.to_owned())),
         error => io::Error::other(error),
     })?;
-    let certs = certs(&String::from_utf8_lossy(&listing));
+    let certs = Cert::list(&String::from_utf8_lossy(&listing));
     let mut holders = certs.iter().filter(|cert| cert.holds(fingerprint));
     let Some(holder) = holders.next() else {
         return Err(io::Error::other(GpgError::NotInKeyring(
@@ -264,11 +369,14 @@ pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
     };
     let subkey = certs.iter().all(|cert| cert.primary() != fingerprint);
     let primary = (subkey && holders.next().is_none()).then(|| holder.primary().to_owned());
+    // `!` makes gpg encrypt to exactly that subkey, and refuse it when it cannot encrypt.
     let recipient = if subkey {
         format!("{fingerprint}!")
     } else {
         fingerprint.to_owned()
     };
+    // The fingerprint in the Nix config is the trust anchor, so the web of trust has no say.
+    // `--no-literal` leaves the 16 bytes of the file key bare in the encrypted data, for `--unwrap` on a read.
     let args = [
         "--trust-model",
         "always",
@@ -289,8 +397,9 @@ pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
             (error, _) => error,
         })
     })?;
-    if !is_wrap(&message) {
-        return Err(io::Error::other(if session_keys(&message) > 1 {
+    let packets = Message(&message);
+    if !packets.is_wrap() {
+        return Err(io::Error::other(if packets.session_keys() > 1 {
             GpgError::MoreRecipients(fingerprint.to_owned())
         } else {
             GpgError::Packets
@@ -299,64 +408,11 @@ pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
     Ok(message.to_vec())
 }
 
-/// Reads the certificates of a listing of `--with-colons`, where a `fpr` record follows the `pub`, `sec`, `sub` or `ssb` record of each key.
-fn certs(listing: &str) -> Vec<Cert> {
-    let mut certs: Vec<Cert> = Vec::new();
-    let mut after_key = false;
-    for line in listing.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        let field = |index: usize| fields.get(index).copied().unwrap_or_default();
-        let primary = matches!(field(0), "pub" | "sec");
-        let key = primary || matches!(field(0), "sub" | "ssb");
-        match field(0) {
-            "pub" | "sec" | "sub" | "ssb" => {
-                let key = CertKey {
-                    id: field(4).to_owned(),
-                    fingerprint: String::new(),
-                    encrypts: field(11).contains('e'),
-                };
-                if primary {
-                    certs.push(Cert { keys: vec![key] });
-                } else if let Some(cert) = certs.last_mut() {
-                    cert.keys.push(key);
-                }
-            }
-            "fpr" if after_key => {
-                if let Some(key) = certs.last_mut().and_then(|cert| cert.keys.last_mut()) {
-                    field(9).clone_into(&mut key.fingerprint);
-                }
-            }
-            _ => {}
-        }
-        after_key = key;
-    }
-    certs
-}
-
-/// The lines of a status channel of gpg, each without its prefix.
-fn status_lines(status: &str) -> impl Iterator<Item = &str> {
-    status
-        .lines()
-        .filter_map(|line| line.strip_prefix("[GNUPG:] "))
-}
-
-/// The key ID of the one recipient that the `ENC_TO` lines name, and `None` for none, more than one, or a hidden one.
-fn recipient(status: &str) -> Option<&str> {
-    let mut ids = status_lines(status)
-        .filter_map(|line| line.strip_prefix("ENC_TO "))
-        .map(|rest| rest.split(' ').next().unwrap_or_default());
-    let id = ids.next()?;
-    (ids.next().is_none() && !id.is_empty() && id != HIDDEN_RECIPIENT).then_some(id)
-}
-
-/// Runs gpg with `input` on stdin, and gives its stdout and its stderr.
-///
-/// sauce reads at most one byte more than `limit` from stdout, and stops gpg when it writes more or runs past [`DEADLINE`].
 fn run(
     args: &[&str],
     input: &[u8],
     limit: usize,
-) -> Result<(Zeroizing<Vec<u8>>, String), GpgError> {
+) -> Result<(Zeroizing<Vec<u8>>, Stderr), GpgError> {
     // A pinentry for the PIN of a card asks on the terminal, where the spinner would draw over it.
     let _hidden = Step::hide();
     let mut command = Command::new("gpg");
@@ -432,119 +488,22 @@ fn run(
             status = child.try_wait().map_err(GpgError::Run)?;
         }
     };
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    let stderr = Stderr(String::from_utf8_lossy(&stderr).into_owned());
     if !status.success() {
-        return Err(if status_lines(&stderr).any(|line| line == NO_PUBLIC_KEY) {
+        return Err(if stderr.status_lines().any(|line| line == NO_PUBLIC_KEY) {
             GpgError::NoPublicKey
         } else {
-            GpgError::Failed(message(&stderr))
+            GpgError::Failed(stderr.message())
         });
     }
     written.map_err(GpgError::Run)?;
     Ok((output, stderr))
 }
 
-/// The lines of stderr that are not status lines, for a person, or the status lines when gpg wrote its log elsewhere.
-fn message(stderr: &str) -> String {
-    let lines = |status: bool| {
-        stderr
-            .lines()
-            .filter(|line| line.starts_with("[GNUPG:] ") == status && !line.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("; ")
-    };
-    let text = lines(false);
-    let text = if text.is_empty() { lines(true) } else { text };
-    if text.is_empty() {
-        String::from("no reason given")
-    } else {
-        text
-    }
-}
-
-/// Whether a wrap is one public-key encrypted session key packet and then one encrypted data packet.
-///
-/// It reads the tags and the lengths of the packets only, and no packet body, so nothing else reaches gpg.
-/// It refuses a message for a passphrase, which gpg would open after a prompt, and anything after the encrypted data.
-fn is_wrap(message: &[u8]) -> bool {
-    if message.len() > LARGEST_PGP_WRAP {
-        return false;
-    }
-    let mut tags = [0; 2];
-    let mut count = 0;
-    let mut rest = message;
-    while !rest.is_empty() {
-        let Some((tag, length)) = packet(rest) else {
-            return false;
-        };
-        let (Some(next), Some(slot)) = (rest.get(length..), tags.get_mut(count)) else {
-            return false;
-        };
-        *slot = tag;
-        count += 1;
-        rest = next;
-    }
-    count == 2 && tags[0] == SESSION_KEY && matches!(tags[1], ENCRYPTED | ENCRYPTED_OCB)
-}
-
-/// How many public-key encrypted session key packets start the message, which is one packet for each recipient.
-fn session_keys(message: &[u8]) -> usize {
-    let mut count = 0;
-    let mut rest = message;
-    while let Some((SESSION_KEY, length)) = packet(rest) {
-        let Some(next) = rest.get(length..) else {
-            break;
-        };
-        count += 1;
-        rest = next;
-    }
-    count
-}
-
-/// The tag of the first packet and its length with its header.
-///
-/// It takes a header in the new or the old format with a definite length, and refuses a partial or an indeterminate length.
-fn packet(bytes: &[u8]) -> Option<(u8, usize)> {
-    let (&first, rest) = bytes.split_first()?;
-    if first & 0x80 == 0 {
-        return None;
-    }
-    let (tag, header, body) = if first & 0x40 == 0 {
-        let size = match first & 0x03 {
-            0 => 1,
-            1 => 2,
-            2 => 4,
-            _ => return None,
-        };
-        let body = rest
-            .get(..size)?
-            .iter()
-            .fold(0, |length, byte| (length << 8) | usize::from(*byte));
-        ((first >> 2) & 0x0f, 1 + size, body)
-    } else {
-        let tag = first & 0x3f;
-        match *rest.first()? {
-            length @ 0..=191 => (tag, 2, usize::from(length)),
-            length @ 192..=223 => (
-                tag,
-                3,
-                (usize::from(length - 192) << 8) + usize::from(*rest.get(1)?) + 192,
-            ),
-            255 => {
-                let length = u32::from_be_bytes(rest.get(1..5)?.try_into().ok()?);
-                (tag, 6, usize::try_from(length).ok()?)
-            }
-            _ => return None,
-        }
-    };
-    Some((tag, header.checked_add(body)?))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{certs, is_wrap, recipient, session_keys};
+    use super::{Cert, Message, Stderr};
 
-    /// A public-key encrypted session key packet and an encrypted data packet, both with a header of the new format.
     fn wrap() -> Vec<u8> {
         let mut message = vec![0xc1, 3, 0, 0, 0];
         message.extend([0xd2, 4, 0, 0, 0, 0]);
@@ -553,54 +512,52 @@ mod tests {
 
     #[test]
     fn wrap_for_a_public_key_passes() {
-        assert!(is_wrap(&wrap()));
+        assert!(Message(&wrap()).is_wrap());
         // A session key packet with a header of the old format, as gpg writes it.
-        assert!(is_wrap(&[0x84, 2, 0, 0, 0xd2, 1, 0]));
-        // OCB encrypted data.
-        assert!(is_wrap(&[0xc1, 1, 0, 0xd4, 1, 0]));
+        assert!(Message(&[0x84, 2, 0, 0, 0xd2, 1, 0]).is_wrap());
+        assert!(Message(&[0xc1, 1, 0, 0xd4, 1, 0]).is_wrap());
     }
 
     #[test]
     fn wrap_for_a_passphrase_is_refused() {
-        // A symmetric-key encrypted session key packet, tag 3, then encrypted data.
-        assert!(!is_wrap(&[0xc3, 1, 0, 0xd2, 1, 0]));
+        // Tag 3 is a symmetric-key encrypted session key packet.
+        assert!(!Message(&[0xc3, 1, 0, 0xd2, 1, 0]).is_wrap());
     }
 
     #[test]
     fn extra_recipients_are_counted_by_their_session_key_packets() {
         let mut two_readers = vec![0xc1, 1, 0];
         two_readers.extend(wrap());
-        assert_eq!(session_keys(&two_readers), 2);
-        assert_eq!(session_keys(&wrap()), 1);
-        // One recipient and a packet of another kind is not an extra recipient.
-        assert_eq!(session_keys(&[0xc1, 1, 0, 0xcb, 1, 0]), 1);
+        assert_eq!(Message(&two_readers).session_keys(), 2);
+        assert_eq!(Message(&wrap()).session_keys(), 1);
+        assert_eq!(Message(&[0xc1, 1, 0, 0xcb, 1, 0]).session_keys(), 1);
     }
 
     #[test]
     fn wrap_with_other_packets_is_refused() {
         let mut trailing = wrap();
         trailing.extend([0xcb, 1, 0]);
-        assert!(!is_wrap(&trailing));
+        assert!(!Message(&trailing).is_wrap());
 
         let mut two_readers = vec![0xc1, 1, 0];
         two_readers.extend(wrap());
-        assert!(!is_wrap(&two_readers));
+        assert!(!Message(&two_readers).is_wrap());
 
-        assert!(!is_wrap(&[0xc1, 1, 0]));
-        assert!(!is_wrap(&[]));
+        assert!(!Message(&[0xc1, 1, 0]).is_wrap());
+        assert!(!Message(&[]).is_wrap());
     }
 
     #[test]
     fn wrap_with_a_length_past_its_end_is_refused() {
         let mut truncated = wrap();
         truncated.pop();
-        assert!(!is_wrap(&truncated));
+        assert!(!Message(&truncated).is_wrap());
     }
 
     #[test]
     fn wrap_with_a_partial_or_indeterminate_length_is_refused() {
-        assert!(!is_wrap(&[0xc1, 1, 0, 0xd2, 0xe0, 0]));
-        assert!(!is_wrap(&[0x87, 0, 0xd2, 1, 0]));
+        assert!(!Message(&[0xc1, 1, 0, 0xd2, 0xe0, 0]).is_wrap());
+        assert!(!Message(&[0x87, 0, 0xd2, 1, 0]).is_wrap());
     }
 
     #[test]
@@ -608,7 +565,7 @@ mod tests {
         let mut large = vec![0xc1, 255, 0, 0, 0x10, 0];
         large.resize(6 + 0x1000, 0);
         large.extend([0xd2, 1, 0]);
-        assert!(!is_wrap(&large));
+        assert!(!Message(&large).is_wrap());
     }
 
     #[test]
@@ -621,7 +578,7 @@ uid:u::::1763485200::0::throwaway <t@example.invalid>::::::::::0:
 ssb:u:255:18:2377AADEF945377F:1763485200::::::e:::+:::23:
 fpr:::::::::C776E9499E788192A91F6A8F0AA589284B30DBAB:
 ";
-        let certs = certs(listing);
+        let certs = Cert::list(listing);
 
         assert_eq!(certs.len(), 1);
         assert_eq!(
@@ -633,7 +590,7 @@ fpr:::::::::C776E9499E788192A91F6A8F0AA589284B30DBAB:
         let keys: Vec<_> = certs[0]
             .keys
             .iter()
-            .map(|key| (key.id.as_str(), key.encrypts))
+            .map(|key| (key.key_id.as_str(), key.encrypts))
             .collect();
         assert_eq!(
             keys,
@@ -644,11 +601,13 @@ fpr:::::::::C776E9499E788192A91F6A8F0AA589284B30DBAB:
     #[test]
     fn recipient_is_one_named_key() {
         let one = "[GNUPG:] ENC_TO 2377AADEF945377F 18 0\n[GNUPG:] BEGIN_DECRYPTION\n";
-        assert_eq!(recipient(one), Some("2377AADEF945377F"));
+        assert_eq!(Stderr(one.to_owned()).recipient(), Some("2377AADEF945377F"));
 
         let two = format!("{one}[GNUPG:] ENC_TO 3D219C9B3557D228 1 0\n");
-        assert_eq!(recipient(&two), None);
-        assert_eq!(recipient("[GNUPG:] ENC_TO 0000000000000000 18 0\n"), None);
-        assert_eq!(recipient("[GNUPG:] BEGIN_DECRYPTION\n"), None);
+        assert_eq!(Stderr(two).recipient(), None);
+        let hidden = "[GNUPG:] ENC_TO 0000000000000000 18 0\n";
+        assert_eq!(Stderr(hidden.to_owned()).recipient(), None);
+        let none = "[GNUPG:] BEGIN_DECRYPTION\n";
+        assert_eq!(Stderr(none.to_owned()).recipient(), None);
     }
 }

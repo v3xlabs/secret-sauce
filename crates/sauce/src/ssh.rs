@@ -1,8 +1,3 @@
-//! The age X25519 keys of an ed25519 ssh key, the same keys that `ssh-to-age` makes.
-//!
-//! The X25519 private key is the scalar of the ed25519 key, from `SigningKey::to_scalar_bytes` of `ed25519-dalek`.
-//! The X25519 public key is the Montgomery form of the ed25519 point, from `VerifyingKey::to_montgomery`, so it belongs to that scalar.
-
 use age::x25519;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bech32::{
@@ -12,26 +7,19 @@ use bech32::{
 use ssh_key::{Algorithm, PrivateKey, PublicKey};
 use zeroize::Zeroizing;
 
-/// The prefix of an age X25519 identity, as `age-keygen` writes it.
 const IDENTITY_PREFIX: Hrp = Hrp::parse_unchecked("AGE-SECRET-KEY-");
-/// The prefix of an age X25519 recipient.
 const RECIPIENT_PREFIX: Hrp = Hrp::parse_unchecked("age");
-/// The label of the PEM text of an OpenSSH private key, between `-----BEGIN ` and `-----`, from `PROTOCOL.key` of OpenSSH.
 const PEM_LABEL: &[u8] = b"OPENSSH PRIVATE KEY";
-/// The magic bytes of the binary private key format, from `PROTOCOL.key` of OpenSSH.
 const MAGIC: &[u8] = b"openssh-key-v1\0";
 
-/// The parts of a binary OpenSSH private key with one key that come before its private bytes.
 struct Header<'a> {
     cipher: &'a [u8],
     public: &'a [u8],
     private: &'a [u8],
 }
 
-/// Bytes of the SSH wire format, read from the front.
 struct Wire<'a>(&'a [u8]);
 
-/// Why an ssh key has no age key.
 /// No variant holds bytes of a private key, because the errors of the parsers can hold the bytes that they refused.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
@@ -77,7 +65,6 @@ impl<'a> Header<'a> {
         })
     }
 
-    /// The algorithm at the head of the private part, after its two check numbers and before any private byte, or none when the private part is encrypted.
     fn private_algorithm(&self) -> Option<&'a [u8]> {
         let mut wire = Wire(self.private);
         wire.number()?;
@@ -87,14 +74,12 @@ impl<'a> Header<'a> {
 }
 
 impl<'a> Wire<'a> {
-    /// A number of 4 bytes, most significant first.
     fn number(&mut self) -> Option<u32> {
         let (number, rest) = self.0.split_first_chunk::<4>()?;
         self.0 = rest;
         Some(u32::from_be_bytes(*number))
     }
 
-    /// A field: its length as a number, then that many bytes.
     fn string(&mut self) -> Option<&'a [u8]> {
         let length = usize::try_from(self.number()?).ok()?;
         let (field, rest) = self.0.split_at_checked(length)?;
@@ -103,15 +88,39 @@ impl<'a> Wire<'a> {
     }
 }
 
-/// The age identity of an OpenSSH ed25519 private key, such as the content of `/etc/ssh/ssh_host_ed25519_key`.
-///
-/// It reads the cipher and the algorithms of the public part and of the private part first, so no decoder of `ssh-key` but the ed25519 one ever sees the private bytes.
-///
 /// # Panics
 ///
 /// Never, because the bech32 of 32 bytes always fits and always parses as an identity.
 pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
-    let binary = pem_body(openssh).ok_or(KeyError::NotPrivateKey)?;
+    let inner = openssh
+        .trim_ascii()
+        .strip_prefix(b"-----BEGIN ")
+        .and_then(|text| text.strip_prefix(PEM_LABEL))
+        .and_then(|text| text.strip_prefix(b"-----"))
+        .and_then(|text| text.strip_suffix(b"-----"))
+        .and_then(|text| text.strip_suffix(PEM_LABEL))
+        .and_then(|text| text.strip_suffix(b"-----END "))
+        .ok_or(KeyError::NotPrivateKey)?;
+    let binary = {
+        let mut encoded = Zeroizing::new(Vec::with_capacity(inner.len()));
+        encoded.extend(
+            inner
+                .iter()
+                .copied()
+                .filter(|byte| !byte.is_ascii_whitespace()),
+        );
+        let mut binary = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
+            encoded.len(),
+        )));
+        // The error of base64 names the byte that it refused, so only its absence is used.
+        if STANDARD
+            .decode_vec(encoded.as_slice(), &mut binary)
+            .is_err()
+        {
+            return Err(KeyError::NotPrivateKey);
+        }
+        binary
+    };
     let header = Header::parse(&binary).ok_or(KeyError::NotPrivateKey)?;
     let Ok(public) = PublicKey::from_bytes(header.public) else {
         return Err(KeyError::NotPrivateKey);
@@ -152,8 +161,6 @@ pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
         .expect("age parses the bech32 of 32 bytes as an X25519 identity"))
 }
 
-/// The age recipient of an OpenSSH ed25519 public key, such as the line of `/etc/ssh/ssh_host_ed25519_key.pub`.
-///
 /// # Panics
 ///
 /// Never, because the bech32 of 32 bytes always fits and always parses as a recipient.
@@ -173,33 +180,6 @@ pub fn recipient(openssh: &str) -> Result<x25519::Recipient, KeyError> {
     Ok(text
         .parse()
         .expect("age parses the bech32 of 32 bytes as an X25519 recipient"))
-}
-
-/// The binary key inside the PEM text of an OpenSSH private key, in memory that is wiped on drop.
-fn pem_body(text: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let inner = text
-        .trim_ascii()
-        .strip_prefix(b"-----BEGIN ")?
-        .strip_prefix(PEM_LABEL)?
-        .strip_prefix(b"-----")?
-        .strip_suffix(b"-----")?
-        .strip_suffix(PEM_LABEL)?
-        .strip_suffix(b"-----END ")?;
-    let mut encoded = Zeroizing::new(Vec::with_capacity(inner.len()));
-    encoded.extend(
-        inner
-            .iter()
-            .copied()
-            .filter(|byte| !byte.is_ascii_whitespace()),
-    );
-    let mut binary = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
-        encoded.len(),
-    )));
-    // The error of base64 names the byte that it refused, so only its absence is used.
-    STANDARD
-        .decode_vec(encoded.as_slice(), &mut binary)
-        .is_ok()
-        .then_some(binary)
 }
 
 #[cfg(test)]

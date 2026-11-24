@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,30 +11,23 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::generations::{GenerationError, Generations};
-use crate::ids::Ids;
+use crate::ids::{Gid, Ids, Uid};
 use crate::key::{KeyFile, KeyFileError};
 
-/// The bytes that `holds` reads at a time, so the old file never needs more memory than this.
 const CHUNK: usize = 8192;
 const RENDERED: &str = "rendered";
 
-/// The JSON file that the NixOS module writes for one run.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
-    /// An age X25519 identity file, as `age-keygen` writes it.
     identity_file: Option<PathBuf>,
-    /// Points at the newest generation, a numbered directory in `mount_point`.
     link: PathBuf,
-    /// A tmpfs that the NixOS module mounts before the run.
     mount_point: PathBuf,
     secrets: Vec<Secret>,
-    /// OpenSSH ed25519 private keys, which open files for the recipients that `ssh-to-age` makes from their public keys.
     ssh_key_paths: Vec<PathBuf>,
     templates: Vec<Template>,
 }
 
-/// Where a file goes on the machine and what changes when it changes.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Delivery {
@@ -99,21 +92,19 @@ pub enum Error {
     },
 }
 
-/// One file to write, relative to the generation directory.
 struct Output<'a> {
     delivery: &'a Delivery,
-    gid: u32,
+    gid: Gid,
     mode: u32,
     relative: PathBuf,
-    uid: u32,
-    value: Zeroizing<Vec<u8>>,
+    uid: Uid,
+    value: Value,
 }
 
 #[derive(Deserialize)]
 struct Secret {
     #[serde(flatten)]
     delivery: Delivery,
-    /// The `.sauce.yaml` file in the Nix store, or nothing when the declared file does not exist.
     file: Option<PathBuf>,
     placeholder: String,
 }
@@ -125,49 +116,17 @@ struct Template {
     delivery: Delivery,
 }
 
-/// The units to restart and to reload after a switch.
 #[derive(Default)]
 struct Units {
     reload: Vec<String>,
     restart: Vec<String>,
 }
 
-impl Units {
-    /// One line for each unit, `restart <unit>` or `reload <unit>`.
-    fn load(path: &Path) -> io::Result<Self> {
-        let mut units = Self::default();
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(units),
-            Err(error) => return Err(error),
-        };
-        for line in text.lines() {
-            match line.split_once(' ') {
-                Some(("restart", unit)) => units.restart.push(unit.to_owned()),
-                Some(("reload", unit)) => units.reload.push(unit.to_owned()),
-                _ => {}
-            }
-        }
-        Ok(units)
-    }
-
-    fn save(&self, path: &Path) -> io::Result<()> {
-        let lines: String = [("restart", &self.restart), ("reload", &self.reload)]
-            .into_iter()
-            .flat_map(|(verb, units)| units.iter().map(move |unit| format!("{verb} {unit}\n")))
-            .collect();
-        fs::write(path, lines)
-    }
-}
+struct Value(Zeroizing<Vec<u8>>);
 
 impl Config {
-    /// The key in `identity_file`, which must be readable, and each key in `ssh_key_paths` that is an ed25519 key, as sops-nix takes them.
-    /// Any other key in `ssh_key_paths` gets a warning and no failure, because sshd makes its host keys after the first run at boot.
     fn identities(&self) -> Result<Vec<x25519::Identity>, Error> {
-        // The owner of `/proc/self` is the effective user of this process, which is root on a machine and the user of the tests.
-        let owner = fs::metadata("/proc/self")
-            .map_err(io_error("cannot read", "/proc/self"))?
-            .uid();
+        let owner = Uid::effective().map_err(Error::io("cannot read", "/proc/self"))?;
         let mut identities = Vec::with_capacity(self.ssh_key_paths.len() + 1);
         if let Some(path) = &self.identity_file {
             let key = KeyFile::open(path, owner)?.read()?;
@@ -194,6 +153,7 @@ impl Config {
                 });
             match identity {
                 Ok(identity) => identities.push(identity),
+                // sshd makes its host keys after the first run at boot, so a key that is not there yet only warns.
                 Err(error) => eprintln!("sauce-install: {error}, so sauce-install skips it"),
             }
         }
@@ -202,11 +162,299 @@ impl Config {
         }
         Ok(identities)
     }
+
+    fn pending(&self) -> PathBuf {
+        self.mount_point.join("pending")
+    }
+
+    fn switch(
+        &self,
+        generations: &Generations,
+        next: &Path,
+        outputs: &[Output],
+    ) -> Result<(Units, PathBuf), Error> {
+        for output in outputs {
+            output.write(next)?;
+        }
+        // Before systemd runs, at boot, no unit has started yet, so there is nothing to restart.
+        let booted = Path::new("/run/systemd/system").exists();
+        let pending = self.pending();
+        let units = if booted {
+            Units::changed(generations.link(), outputs, &pending)?
+        } else {
+            Units::default()
+        };
+        // A run that fails after the switch leaves the units in `pending`, so the next run restarts them.
+        units
+            .save(&pending)
+            .map_err(Error::io("cannot write", &pending))?;
+        let served = generations.publish(next)?;
+        Ok((units, served))
+    }
 }
 
-/// Opens every secret and renders every template before it writes anything, so a failure leaves the current generation as it is.
+impl Error {
+    fn io(action: &'static str, path: impl AsRef<Path>) -> impl FnOnce(io::Error) -> Self {
+        let path = path.as_ref().to_owned();
+        move |source| Self::Io {
+            action,
+            path,
+            source,
+        }
+    }
+}
+
+impl<'a> Output<'a> {
+    fn new(
+        delivery: &'a Delivery,
+        relative: PathBuf,
+        value: Value,
+        users: &Ids<Uid>,
+        groups: &Ids<Gid>,
+    ) -> Result<Self, Error> {
+        let _: Name = delivery.name.parse().map_err(|source| Error::Name {
+            name: delivery.name.clone(),
+            source,
+        })?;
+        let unknown = |kind, file, id: &String| Error::UnknownId {
+            file,
+            id: id.clone(),
+            kind,
+            name: delivery.name.clone(),
+        };
+        let uid = users
+            .get(&delivery.owner)
+            .ok_or_else(|| unknown("owner", "/etc/passwd", &delivery.owner))?;
+        let gid = groups
+            .get(&delivery.group)
+            .ok_or_else(|| unknown("group", "/etc/group", &delivery.group))?;
+        let mode = u32::from_str_radix(&delivery.mode, 8)
+            .ok()
+            .filter(|mode| *mode <= 0o7777)
+            .ok_or_else(|| Error::Mode {
+                mode: delivery.mode.clone(),
+                name: delivery.name.clone(),
+            })?;
+        Ok(Self {
+            delivery,
+            gid,
+            mode,
+            relative,
+            uid,
+            value,
+        })
+    }
+
+    fn write(&self, generation: &Path) -> Result<(), Error> {
+        let mut folder = generation.to_path_buf();
+        if let Some(parent) = self.relative.parent() {
+            for name in parent.components() {
+                folder.push(name);
+                match DirBuilder::new().mode(0o700).create(&folder) {
+                    // The mode follows `mkdir`, because a umask such as `0077` would close the folder to the owners of its files.
+                    Ok(()) => fs::set_permissions(&folder, Permissions::from_mode(0o751))
+                        .map_err(Error::io("cannot set the mode of", &folder))?,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(Error::io("cannot create", &folder)(error)),
+                }
+            }
+        }
+        let path = generation.join(&self.relative);
+        // Mode 0600 and the owner of this process, so no other user reads the file before its owner and mode are set.
+        let write = || -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(self.value.as_bytes())?;
+            fchown(&file, Some(self.uid.into()), Some(self.gid.into()))?;
+            file.set_permissions(Permissions::from_mode(self.mode))
+        };
+        write().map_err(Error::io("cannot write", &path))
+    }
+}
+
+impl Secret {
+    fn open(&self, identities: &[x25519::Identity]) -> Result<Value, Error> {
+        let name = &self.delivery.name;
+        let expected: Name = name.parse().map_err(|source| Error::Name {
+            name: name.clone(),
+            source,
+        })?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| Error::NoFile(name.clone()))?;
+        let text = format::load(file).map_err(Error::io("cannot read", file))?;
+        // A wrap that fails for one identity can sit next to the wrap of another, so only a success or a failure of the whole file ends the search.
+        let mut failure = None;
+        let read = identities
+            .iter()
+            .find_map(
+                |identity| match format::read(&text, &expected, Opener::Age(identity)) {
+                    Err(ReadError::NotAReader) => None,
+                    Err(error @ (ReadError::Unwrap(_) | ReadError::Commitment)) => {
+                        failure.get_or_insert(error);
+                        None
+                    }
+                    read => Some(read),
+                },
+            )
+            .unwrap_or_else(|| Err(failure.unwrap_or(ReadError::NotAReader)));
+        let (value, _facts) = read.map_err(|source| Error::Open {
+            name: name.clone(),
+            source,
+        })?;
+        Ok(Value(Zeroizing::new(value.expose().to_vec())))
+    }
+}
+
+impl Template {
+    /// A value goes in as it is and is never searched again, so a value that holds a placeholder cannot pull in another secret.
+    fn render(&self, secrets: &[Secret], values: &[Value]) -> Value {
+        let content = self.content.as_bytes();
+        let mut rendered = Zeroizing::new(Vec::with_capacity(content.len()));
+        let mut at = 0;
+        while at < content.len() {
+            let rest = &content[at..];
+            let found = secrets.iter().zip(values).find(|(secret, _)| {
+                !secret.placeholder.is_empty() && rest.starts_with(secret.placeholder.as_bytes())
+            });
+            if let Some((secret, value)) = found {
+                rendered.extend_from_slice(value.as_bytes());
+                at += secret.placeholder.len();
+            } else {
+                rendered.push(content[at]);
+                at += 1;
+            }
+        }
+        Value(rendered)
+    }
+}
+
+impl Units {
+    fn apply(&self) -> Result<(), Error> {
+        for (verb, units) in [
+            ("try-restart", &self.restart),
+            ("try-reload-or-restart", &self.reload),
+        ] {
+            if units.is_empty() {
+                continue;
+            }
+            let status = Command::new("systemctl")
+                .args(["--no-block", verb])
+                .args(units)
+                .status()
+                .map_err(|source| Error::Systemctl { source, verb })?;
+            if !status.success() {
+                return Err(Error::SystemctlFailed {
+                    units: units.join(" "),
+                    verb,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(link: &Path, outputs: &[Output], pending: &Path) -> Result<Self, Error> {
+        let mut units = Self::load(pending).map_err(Error::io("cannot read", pending))?;
+        // A pending unit that no file declares any more is dropped, so a removed unit does not fail every later run.
+        units.restart.retain(|unit| {
+            outputs
+                .iter()
+                .any(|output| output.delivery.restart_units.contains(unit))
+        });
+        units.reload.retain(|unit| {
+            outputs
+                .iter()
+                .any(|output| output.delivery.reload_units.contains(unit))
+        });
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        for output in outputs {
+            let same =
+                File::open(link.join(&output.relative)).and_then(|old| output.value.holds(old));
+            match same {
+                Ok(true) => continue,
+                Ok(false) => modified.push(output.delivery.name.as_str()),
+                Err(_) => added.push(output.delivery.name.as_str()),
+            }
+            units
+                .restart
+                .extend_from_slice(&output.delivery.restart_units);
+            units
+                .reload
+                .extend_from_slice(&output.delivery.reload_units);
+        }
+        for (verb, names) in [("adding", added), ("modifying", modified)] {
+            if !names.is_empty() {
+                eprintln!("sauce-install: {verb} {}", names.join(", "));
+            }
+        }
+        for list in [&mut units.restart, &mut units.reload] {
+            list.sort();
+            list.dedup();
+        }
+        Ok(units)
+    }
+
+    fn load(path: &Path) -> io::Result<Self> {
+        let mut units = Self::default();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(units),
+            Err(error) => return Err(error),
+        };
+        for line in text.lines() {
+            match line.split_once(' ') {
+                Some(("restart", unit)) => units.restart.push(unit.to_owned()),
+                Some(("reload", unit)) => units.reload.push(unit.to_owned()),
+                _ => {}
+            }
+        }
+        Ok(units)
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let lines: String = [("restart", &self.restart), ("reload", &self.reload)]
+            .into_iter()
+            .flat_map(|(verb, units)| units.iter().map(move |unit| format!("{verb} {unit}\n")))
+            .collect();
+        fs::write(path, lines)
+    }
+}
+
+impl Value {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Reads at most one byte past `self`, because a service that owns the old file can make it longer than memory without filling the tmpfs, as a sparse file.
+    fn holds(&self, old: impl Read) -> io::Result<bool> {
+        let mut rest = self.as_bytes();
+        let mut old = old.take(rest.len() as u64 + 1);
+        let mut chunk = Zeroizing::new([0; CHUNK]);
+        loop {
+            let read = match old.read(chunk.as_mut_slice()) {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if read == 0 {
+                return Ok(rest.is_empty());
+            }
+            match rest.split_at_checked(read) {
+                Some((head, tail)) if head == &chunk[..read] => rest = tail,
+                _ => return Ok(false),
+            }
+        }
+    }
+}
+
+/// Everything is opened and rendered before anything is written, so a failure leaves the current generation as it is.
 pub fn run(config_path: &Path) -> Result<(), Error> {
-    let text = fs::read(config_path).map_err(io_error("cannot read", config_path))?;
+    let text = fs::read(config_path).map_err(Error::io("cannot read", config_path))?;
     let config: Config = serde_json::from_slice(&text).map_err(|source| Error::Config {
         path: config_path.to_owned(),
         source,
@@ -219,20 +467,20 @@ pub fn run(config_path: &Path) -> Result<(), Error> {
     let values = config
         .secrets
         .iter()
-        .map(|secret| open(secret, &identities))
+        .map(|secret| secret.open(&identities))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered: Vec<_> = config
         .templates
         .iter()
-        .map(|template| render(&template.content, &config.secrets, &values))
+        .map(|template| template.render(&config.secrets, &values))
         .collect();
 
-    let users =
-        Ids::load(Path::new("/etc/passwd")).map_err(io_error("cannot read", "/etc/passwd"))?;
-    let groups =
-        Ids::load(Path::new("/etc/group")).map_err(io_error("cannot read", "/etc/group"))?;
+    let users: Ids<Uid> =
+        Ids::load(Path::new("/etc/passwd")).map_err(Error::io("cannot read", "/etc/passwd"))?;
+    let groups: Ids<Gid> =
+        Ids::load(Path::new("/etc/group")).map_err(Error::io("cannot read", "/etc/group"))?;
     let secrets = config.secrets.iter().zip(values).map(|(secret, value)| {
-        output(
+        Output::new(
             &secret.delivery,
             PathBuf::from(&secret.delivery.name),
             value,
@@ -246,7 +494,7 @@ pub fn run(config_path: &Path) -> Result<(), Error> {
         .zip(rendered)
         .map(|(template, value)| {
             let relative = Path::new(RENDERED).join(&template.delivery.name);
-            output(&template.delivery, relative, value, &users, &groups)
+            Output::new(&template.delivery, relative, value, &users, &groups)
         });
     let outputs = secrets.chain(templates).collect::<Result<Vec<_>, _>>()?;
 
@@ -268,296 +516,54 @@ pub fn run(config_path: &Path) -> Result<(), Error> {
         error => error,
     };
     let next = generations.stage().map_err(|error| full(error.into()))?;
-    let (units, served) = match switch(&config, &generations, &next, &outputs) {
+    let (units, served) = match config.switch(&generations, &next, &outputs) {
         Ok(switched) => switched,
         Err(error) => {
             generations.discard();
             return Err(full(error));
         }
     };
-    // After the exchange, staging holds the old generation, which a former owner of a removed or changed file can open until it is retired, so that comes before the restarts.
-    // A run that stops before it leaves the old generation to `clean` of the next run.
+    // Retire before the restarts: staging holds the old generation, which a former owner of a changed file can still open.
     generations.retire(&served)?;
-    let pending = config.mount_point.join("pending");
-    systemctl("try-restart", &units.restart)?;
-    systemctl("try-reload-or-restart", &units.reload)?;
+    units.apply()?;
+    let pending = config.pending();
     match fs::remove_file(&pending) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(io_error("cannot remove", &pending)(error))
+            Err(Error::io("cannot remove", &pending)(error))
         }
         _ => Ok(()),
     }
-}
-
-/// The units of the files that are new or differ from the current generation, and the units that an earlier run left pending.
-/// A pending unit that no file declares any more is dropped, so a removed unit does not fail every later run.
-fn changes(link: &Path, outputs: &[Output], pending: &Path) -> Result<Units, Error> {
-    let mut units = Units::load(pending).map_err(io_error("cannot read", pending))?;
-    units.restart.retain(|unit| {
-        outputs
-            .iter()
-            .any(|output| output.delivery.restart_units.contains(unit))
-    });
-    units.reload.retain(|unit| {
-        outputs
-            .iter()
-            .any(|output| output.delivery.reload_units.contains(unit))
-    });
-    let mut added = Vec::new();
-    let mut modified = Vec::new();
-    for output in outputs {
-        let same =
-            File::open(link.join(&output.relative)).and_then(|old| holds(old, &output.value));
-        match same {
-            Ok(true) => continue,
-            Ok(false) => modified.push(output.delivery.name.as_str()),
-            Err(_) => added.push(output.delivery.name.as_str()),
-        }
-        units
-            .restart
-            .extend_from_slice(&output.delivery.restart_units);
-        units
-            .reload
-            .extend_from_slice(&output.delivery.reload_units);
-    }
-    for (verb, names) in [("adding", added), ("modifying", modified)] {
-        if !names.is_empty() {
-            eprintln!("sauce-install: {verb} {}", names.join(", "));
-        }
-    }
-    for list in [&mut units.restart, &mut units.reload] {
-        list.sort();
-        list.dedup();
-    }
-    Ok(units)
-}
-
-/// Whether `old` holds exactly `value`.
-/// It reads at most one byte past the length of `value`, because a service that owns the old file can make it longer than memory without filling the tmpfs, as a sparse file.
-fn holds(old: impl Read, value: &[u8]) -> io::Result<bool> {
-    let mut old = old.take(value.len() as u64 + 1);
-    let mut chunk = Zeroizing::new([0; CHUNK]);
-    let mut rest = value;
-    loop {
-        let read = match old.read(chunk.as_mut_slice()) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if read == 0 {
-            return Ok(rest.is_empty());
-        }
-        match rest.split_at_checked(read) {
-            Some((head, tail)) if head == &chunk[..read] => rest = tail,
-            _ => return Ok(false),
-        }
-    }
-}
-
-fn io_error(action: &'static str, path: impl AsRef<Path>) -> impl FnOnce(io::Error) -> Error {
-    let path = path.as_ref().to_owned();
-    move |source| Error::Io {
-        action,
-        path,
-        source,
-    }
-}
-
-/// The value of a secret, from the first identity that is a reader of its file.
-fn open(secret: &Secret, identities: &[x25519::Identity]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let name = &secret.delivery.name;
-    let expected: Name = name.parse().map_err(|source| Error::Name {
-        name: name.clone(),
-        source,
-    })?;
-    let file = secret
-        .file
-        .as_ref()
-        .ok_or_else(|| Error::NoFile(name.clone()))?;
-    let text = format::load(file).map_err(io_error("cannot read", file))?;
-    // A wrap that fails for one identity can sit next to the wrap of another, so only a success or a failure of the whole file ends the search.
-    let mut failure = None;
-    let read = identities
-        .iter()
-        .find_map(
-            |identity| match format::read(&text, &expected, Opener::Age(identity)) {
-                Err(ReadError::NotAReader) => None,
-                Err(error @ (ReadError::Unwrap(_) | ReadError::Commitment)) => {
-                    failure.get_or_insert(error);
-                    None
-                }
-                read => Some(read),
-            },
-        )
-        .unwrap_or_else(|| Err(failure.unwrap_or(ReadError::NotAReader)));
-    let (value, _facts) = read.map_err(|source| Error::Open {
-        name: name.clone(),
-        source,
-    })?;
-    Ok(Zeroizing::new(value.expose().to_vec()))
-}
-
-fn output<'a>(
-    delivery: &'a Delivery,
-    relative: PathBuf,
-    value: Zeroizing<Vec<u8>>,
-    users: &Ids,
-    groups: &Ids,
-) -> Result<Output<'a>, Error> {
-    let _: Name = delivery.name.parse().map_err(|source| Error::Name {
-        name: delivery.name.clone(),
-        source,
-    })?;
-    let unknown = |kind, file, id: &String| Error::UnknownId {
-        file,
-        id: id.clone(),
-        kind,
-        name: delivery.name.clone(),
-    };
-    let uid = users
-        .get(&delivery.owner)
-        .ok_or_else(|| unknown("owner", "/etc/passwd", &delivery.owner))?;
-    let gid = groups
-        .get(&delivery.group)
-        .ok_or_else(|| unknown("group", "/etc/group", &delivery.group))?;
-    let mode = u32::from_str_radix(&delivery.mode, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-        .ok_or_else(|| Error::Mode {
-            mode: delivery.mode.clone(),
-            name: delivery.name.clone(),
-        })?;
-    Ok(Output {
-        delivery,
-        gid,
-        mode,
-        relative,
-        uid,
-        value,
-    })
-}
-
-/// Puts each value in place of its placeholder, in one pass over `content`.
-/// A value goes in as it is and is never searched again, so a value that holds a placeholder cannot pull in another secret.
-fn render(content: &str, secrets: &[Secret], values: &[Zeroizing<Vec<u8>>]) -> Zeroizing<Vec<u8>> {
-    let content = content.as_bytes();
-    let mut rendered = Zeroizing::new(Vec::with_capacity(content.len()));
-    let mut at = 0;
-    while at < content.len() {
-        let rest = &content[at..];
-        let found = secrets.iter().zip(values).find(|(secret, _)| {
-            !secret.placeholder.is_empty() && rest.starts_with(secret.placeholder.as_bytes())
-        });
-        if let Some((secret, value)) = found {
-            rendered.extend_from_slice(value);
-            at += secret.placeholder.len();
-        } else {
-            rendered.push(content[at]);
-            at += 1;
-        }
-    }
-    rendered
-}
-
-/// Writes the new generation, records its units in `pending`, and publishes it, which gives the path of the served generation.
-/// An error before the publication leaves the link on the current generation.
-fn switch(
-    config: &Config,
-    generations: &Generations,
-    next: &Path,
-    outputs: &[Output],
-) -> Result<(Units, PathBuf), Error> {
-    write_all(next, outputs)?;
-    // Before systemd runs, at boot, no unit has started yet, so there is nothing to restart.
-    let booted = Path::new("/run/systemd/system").exists();
-    let pending = config.mount_point.join("pending");
-    let units = if booted {
-        changes(generations.link(), outputs, &pending)?
-    } else {
-        Units::default()
-    };
-    // A run that fails after the switch leaves the units in `pending`, so the next run restarts them.
-    units
-        .save(&pending)
-        .map_err(io_error("cannot write", &pending))?;
-    let served = generations.publish(next)?;
-    Ok((units, served))
-}
-
-fn systemctl(verb: &'static str, units: &[String]) -> Result<(), Error> {
-    if units.is_empty() {
-        return Ok(());
-    }
-    let status = Command::new("systemctl")
-        .args(["--no-block", verb])
-        .args(units)
-        .status()
-        .map_err(|source| Error::Systemctl { source, verb })?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::SystemctlFailed {
-            units: units.join(" "),
-            verb,
-        })
-    }
-}
-
-/// Each folder gets its mode after `mkdir`, so a umask such as `0077` does not close it to the owners of its files.
-fn write_all(generation: &Path, outputs: &[Output]) -> Result<(), Error> {
-    for output in outputs {
-        let mut folder = generation.to_path_buf();
-        if let Some(parent) = output.relative.parent() {
-            for name in parent.components() {
-                folder.push(name);
-                match DirBuilder::new().mode(0o700).create(&folder) {
-                    Ok(()) => fs::set_permissions(&folder, Permissions::from_mode(0o751))
-                        .map_err(io_error("cannot set the mode of", &folder))?,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(io_error("cannot create", &folder)(error)),
-                }
-            }
-        }
-        let path = generation.join(&output.relative);
-        write_file(&path, output).map_err(io_error("cannot write", &path))?;
-    }
-    Ok(())
-}
-
-/// The file starts with mode 0600 and the owner of this process, so no other user can read it before its owner and mode are set.
-fn write_file(path: &Path, output: &Output) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(&output.value)?;
-    fchown(&file, Some(output.uid), Some(output.gid))?;
-    file.set_permissions(Permissions::from_mode(output.mode))
 }
 
 #[cfg(test)]
 mod tests {
     use std::io;
 
-    use super::{CHUNK, holds};
+    use zeroize::Zeroizing;
+
+    use super::{CHUNK, Value};
+
+    fn value(bytes: Vec<u8>) -> Value {
+        Value(Zeroizing::new(bytes))
+    }
 
     #[test]
     fn an_endless_old_file_differs_and_is_read_only_past_the_value() {
-        assert!(!holds(io::repeat(0), &vec![0; CHUNK * 3]).unwrap());
+        assert!(!value(vec![0; CHUNK * 3]).holds(io::repeat(0)).unwrap());
     }
 
     #[test]
     fn only_the_same_bytes_hold_the_value() {
-        let value: Vec<u8> = (0..=u8::MAX).cycle().take(CHUNK * 2 + 7).collect();
-        let longer = [value.as_slice(), &[0]].concat();
-        let mut changed = value.clone();
+        let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(CHUNK * 2 + 7).collect();
+        let longer = [bytes.as_slice(), &[0]].concat();
+        let mut changed = bytes.clone();
         changed[CHUNK + 1] ^= 1;
+        let expected = value(bytes.clone());
 
-        assert!(holds(value.as_slice(), &value).unwrap());
-        assert!(!holds(longer.as_slice(), &value).unwrap());
-        assert!(!holds(&value[..value.len() - 1], &value).unwrap());
-        assert!(!holds(changed.as_slice(), &value).unwrap());
-        assert!(holds(&b""[..], b"").unwrap());
+        assert!(expected.holds(bytes.as_slice()).unwrap());
+        assert!(!expected.holds(longer.as_slice()).unwrap());
+        assert!(!expected.holds(&bytes[..bytes.len() - 1]).unwrap());
+        assert!(!expected.holds(changed.as_slice()).unwrap());
+        assert!(value(Vec::new()).holds(&b""[..]).unwrap());
     }
 }

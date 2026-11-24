@@ -4,7 +4,6 @@
   writeText,
   sauce,
 }:
-# A directory with one `<name>.sauce.yaml` file for each name in `values`, that only `machine` and the admins open.
 machine: values:
 let
   host = machine.networking.hostName;

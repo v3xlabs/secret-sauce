@@ -38,7 +38,6 @@ let
 
   once = types.submodule { options = textRecipeOptions; };
 
-  # Every key but `type` and `days` belongs to the plugin, so a new plugin needs no change here.
   issuer = types.submodule {
     freeformType = (pkgs.formats.json { }).type;
     options = {
@@ -132,7 +131,7 @@ let
     else
       null;
 
-  # A path in a flake evaluates to /nix/store/<hash>-source/<path from the root of the flake source>.
+  # A path in a flake evaluates to /nix/store/<hash>-source/<path from the flake root>.
   inSource = "${lib.escapeRegex builtins.storeDir}/[^/]+/(.+)";
 
   fileOf =
@@ -154,10 +153,9 @@ let
 
   present = lib.filterAttrs (_: value: value != null);
 
-  # In bytes, as `sauce` counts it.
   prefixLength = recipe: if recipe.prefix == null then 0 else lib.stringLength recipe.prefix;
 
-  # The longest value of a `generator` or `once` in bytes, as `sauce` makes it, prefix included, or null for a shape that `sauce` refuses.
+  # Null for a shape that `sauce` refuses.
   longestOf =
     recipe:
     let
@@ -254,8 +252,7 @@ let
 
   hostKeys = import ./host-keys.nix config.services.openssh;
 
-  # Every install and removal of `link` holds `<link>.lock`, a file of root outside the mount, from the first look at the mount to the end, so two of them never overlap.
-  # sauce-install takes the same lock itself, and gets the descriptor of this one in SAUCE_LOCK_FD, so its lock returns at once instead of waiting on this shell.
+  # `<link>.lock` lies outside the mount, because its inode must outlive the mount it guards.
   withTools = link: script: ''
     (
       # An activation script runs without errexit, so without this a failed mount goes on to write plaintext onto /run.
@@ -293,8 +290,7 @@ let
         let
           file = sauceFile name secret;
         in
-        # A missing path becomes null, so that the evaluation reaches the assertion of the missing file, and not a Nix error about the path.
-        # A file given as a string, such as a store path, is not checked here, and sauce-install stops on it at activation.
+        # A missing path gives null so the assertion of the missing file runs; a string path is left to sauce-install at activation.
         if file == null || (lib.isPath file && !builtins.pathExists file) then null else "${file}";
       json = pkgs.writeText "sauce-install.json" (
         builtins.toJSON {
@@ -341,7 +337,6 @@ let
         exit 1
       fi
       # A default ACL on the mount gives each new file an entry for another user, which the mode of the file does not take away.
-      # A failed getfacl prints nothing, so its status is tested on its own and stops the run.
       if ! acl=$(getfacl --absolute-names --skip-base ${link}.d); then
         echo "cannot read the ACL of ${link}.d, so sauce-install does not use it" >&2
         exit 1

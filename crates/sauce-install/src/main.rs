@@ -26,10 +26,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Keeps the values out of a core dump, before the run reads any file.
-///
-/// The kernel checks the dumpable flag before it writes a core file or starts a core handler, so a process that is not dumpable gets no dump, whatever `fs.suid_dumpable` says.
-/// The core size limit of zero is a second guard, which also makes systemd-coredump keep nothing.
+/// The dumpable flag beats `fs.suid_dumpable`, and the zero limit also makes systemd-coredump keep nothing.
 fn forbid_core_dumps() -> io::Result<()> {
     // SAFETY: PR_SET_DUMPABLE takes integers only and touches no memory of this process.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
