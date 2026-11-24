@@ -7,11 +7,12 @@ use std::{
 use sauce::format::{self, Date, Facts, Name, NameError, Value};
 
 use crate::{
+    address,
     color::Color,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
         self, Check, Inputs, Plugin, RequestError,
-        input::{self, Moved, Opened},
+        input::{self, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError, Secret},
     rotate,
@@ -225,12 +226,7 @@ fn target<'a>(
         }
         Err(source) => return Err(CheckError::Read { path, source }),
     };
-    let declaration = secret
-        .definition
-        .issuer
-        .as_ref()
-        .expect("a secret with a plugin has an issuer");
-    let opened = match input::open_urls(secrets, root, admin, name, declaration) {
+    let opened = match input::open_urls(secrets, root, admin, name) {
         Ok(opened) => opened,
         Err(error) => return Ok(failed(fixed_host, error.to_string(), false)),
     };
@@ -274,7 +270,7 @@ fn confirm_address(err: &Paint, target: &mut Target<'_>, glob: bool) -> Result<(
     };
     let host = target.host.as_deref().expect("a ready target has a host");
     let confirmed = !glob
-        && confirm_moved(err, target.name, &moved, target.plugin, host, "check")
+        && address::confirm(err, target.name, &moved, target.plugin, host, "check")
             .map_err(CheckError::Prompt)?;
     if !confirmed {
         target.state = State::Failed {
@@ -455,27 +451,6 @@ fn hint(fixes: &[Name]) -> String {
         .map(|name| format!("sauce set {name}"))
         .collect();
     format!("\nhint: run {}", commands.join(" and "))
-}
-
-/// Warns that the address of `name` changed since its token was set, and asks on the terminal whether to `verb` it at `host` anyway; no by default, and `false` with no terminal.
-pub fn confirm_moved(
-    err: &Paint,
-    name: &Name,
-    moved: &Moved<'_>,
-    plugin: &dyn Plugin,
-    host: &str,
-    verb: &str,
-) -> io::Result<bool> {
-    let shown = err.host(plugin, host);
-    eprintln!(
-        "{} {moved}; {shown} may not be the server that issued this token.",
-        err.mark(Mark::Warning)
-    );
-    say::ask(
-        err,
-        format!("Send and {verb} {} at {shown}?", err.name(name.as_str())),
-        false,
-    )
 }
 
 fn plugin(secret: &Secret<'_>) -> Option<&'static dyn Plugin> {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sauce::format::{Name, NameError};
 
-use super::{DeclarationError, Inputs, printable};
+use super::{DeclarationError, Input, Inputs, printable};
 use crate::manifest::Secret;
 
 /// An issuer declaration, or a reference inside one, that the manifests of all machines refuse.
@@ -54,17 +54,19 @@ pub enum IssuerError {
     },
 }
 
-/// Checks the issuer of every secret, and gives the secrets in an order where each comes after the secrets it refers to.
+/// Checks the issuer of every secret, and gives each secret with the references of its declaration to secrets that a machine declares, in an order where each comes after the secrets it refers to.
 ///
 /// Secrets with no reference between them keep the order of their names.
 /// With `partial`, a reference to a secret that no machine declares is left out, because a machine that failed may declare it.
-pub fn order<'a>(
-    secrets: &'a BTreeMap<Name, Secret<'_>>,
+pub fn resolve(
+    secrets: &BTreeMap<Name, Secret<'_>>,
     partial: bool,
-) -> Result<Vec<&'a Name>, IssuerError> {
+) -> Result<Vec<(Name, Vec<Input>)>, IssuerError> {
     let mut needs = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
     for (name, secret) in secrets {
         let mut own = BTreeSet::new();
+        let mut found = Vec::new();
         if let Some(declaration) = &secret.definition.issuer {
             let plugin = super::find(&declaration.r#type).ok_or_else(|| IssuerError::Type {
                 name: name.clone(),
@@ -89,17 +91,24 @@ pub fn order<'a>(
                         target,
                     });
                 }
-                if !plugin.reads().iter().any(|read| read.key == reference.key) {
+                let Some(read) = plugin.reads().iter().find(|read| read.key == reference.key)
+                else {
                     return Err(IssuerError::Unread {
                         name: name.clone(),
                         key: printable(&reference.key),
                         target,
                         plugin: plugin.r#type(),
                     });
+                };
+                if let Some(declared) = declared {
+                    own.insert(declared);
+                    found.push(Input {
+                        key: read,
+                        secret: declared.clone(),
+                    });
                 }
-                own.extend(declared);
             }
-            let description = plugin
+            plugin
                 .describe(name, declaration, &Inputs::default())
                 .map_err(|source| IssuerError::Declaration {
                     name: name.clone(),
@@ -107,7 +116,7 @@ pub fn order<'a>(
                     source,
                 })?;
             let bound = secret.definition.bound(None);
-            if let Some(longest) = description.longest.filter(|longest| *longest > bound) {
+            if let Some(longest) = plugin.longest().filter(|longest| *longest > bound) {
                 return Err(IssuerError::Bound {
                     name: name.clone(),
                     plugin: plugin.r#type(),
@@ -117,8 +126,23 @@ pub fn order<'a>(
             }
         }
         needs.insert(name, own);
+        inputs.insert(name, found);
     }
-    sort(&needs).map_err(IssuerError::Cycle)
+    let order = sort(&needs).map_err(IssuerError::Cycle)?;
+    Ok(order
+        .into_iter()
+        .map(|name| {
+            let found = inputs.remove(name).expect("every secret has its inputs");
+            (name.clone(), found)
+        })
+        .collect())
+}
+
+/// The secrets in the order that [`resolve`] found when the manifests were joined, where each comes after the secrets it refers to.
+pub fn order<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>) -> Vec<&'a Name> {
+    let mut names: Vec<&Name> = secrets.keys().collect();
+    names.sort_by_key(|name| secrets[*name].rank);
+    names
 }
 
 /// Kahn's algorithm over the secrets that each secret needs, which takes the first name among the secrets that are ready, or the names of a loop.

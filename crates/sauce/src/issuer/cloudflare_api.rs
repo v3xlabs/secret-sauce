@@ -3,10 +3,19 @@
 //! Every reply is the envelope `{"success": .., "errors": [{"code": .., "message": ..}], "result": ..}`.
 //! The endpoints are in "User > Tokens" of <https://developers.cloudflare.com/api/>.
 
-use sauce::format::{Date, Value};
-use serde::{Deserialize, de::DeserializeOwned};
+use std::{fmt, marker::PhantomData};
 
-use super::{RequestError, http, timestamp};
+use sauce::format::{Date, Value};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
+
+use super::{
+    RequestError,
+    http::{self, Fault, bearer},
+    timestamp,
+};
 
 /// The host of the Cloudflare API, the only host that gets a token.
 pub const HOST: &str = "api.cloudflare.com";
@@ -38,13 +47,24 @@ struct Answer {
     body: String,
 }
 
-/// What the envelope of every reply says about the request, without its result.
-#[derive(Deserialize)]
-struct Verdict {
-    #[serde(default)]
+/// The envelope of a reply, with its result as `R`: [`IgnoredAny`] for a request that needs only the verdict, else the JSON that only a reply that succeeded is read for.
+///
+/// A reply that failed may give its result in any form, even twice, so the result never stops the envelope from giving its verdict.
+struct Envelope<R> {
     success: bool,
-    #[serde(default)]
     errors: Vec<Problem>,
+    result: Option<R>,
+}
+
+/// A member of the envelope.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum Member {
+    Success,
+    Errors,
+    Result,
+    #[serde(other)]
+    Other,
 }
 
 /// An error of the envelope, of which only the code reaches a message.
@@ -53,10 +73,45 @@ struct Problem {
     code: u64,
 }
 
-/// The envelope of a reply with a result.
-#[derive(Deserialize)]
-struct Success<T> {
-    result: T,
+impl<'de, R: Deserialize<'de>> Deserialize<'de> for Envelope<R> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<R>(PhantomData<R>);
+
+        impl<'de, R: Deserialize<'de>> Visitor<'de> for Members<R> {
+            type Value = Envelope<R>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Cloudflare envelope")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Envelope<R>, A::Error> {
+                let (mut success, mut errors, mut result) = (None, None, None);
+                while let Some(member) = map.next_key()? {
+                    match member {
+                        Member::Success if success.is_some() => {
+                            return Err(de::Error::duplicate_field("success"));
+                        }
+                        Member::Success => success = Some(map.next_value()?),
+                        Member::Errors if errors.is_some() => {
+                            return Err(de::Error::duplicate_field("errors"));
+                        }
+                        Member::Errors => errors = Some(map.next_value()?),
+                        Member::Result => result = map.next_value()?,
+                        Member::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Envelope {
+                    success: success.unwrap_or_default(),
+                    errors: errors.unwrap_or_default(),
+                    result,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Members(PhantomData))
+    }
 }
 
 /// The reply of `POST /user/tokens`, which gives the value of the token once.
@@ -208,39 +263,59 @@ impl<'a> Api<'a> {
 impl Answer {
     /// Whether the status is 2xx and the envelope says success, or else why not.
     fn succeeded(&self) -> Result<(), RequestError> {
-        let ok = (200..300).contains(&self.status);
-        let verdict: Verdict = match http::reply(HOST, self.request, self.status, &self.body) {
-            Ok(verdict) => verdict,
-            Err(_) if !ok => {
-                return Err(RequestError::Status {
-                    host: HOST.into(),
-                    status: self.status,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        if !verdict.success {
-            return Err(RequestError::Refused {
-                host: HOST.into(),
-                status: self.status,
-                codes: verdict.errors.iter().map(|problem| problem.code).collect(),
-            });
-        }
-        if ok {
-            Ok(())
-        } else {
-            Err(RequestError::Status {
-                host: HOST.into(),
-                status: self.status,
-            })
-        }
+        self.envelope::<IgnoredAny>().map(drop)
     }
 
     /// The result of a reply that succeeded.
     fn result<T: DeserializeOwned>(&self) -> Result<T, RequestError> {
-        self.succeeded()?;
-        http::reply(HOST, self.request, self.status, &self.body)
-            .map(|success: Success<T>| success.result)
+        let result = self
+            .envelope::<serde_json::Value>()?
+            .ok_or_else(|| self.fault(Fault::Missing("result".to_owned())))?;
+        T::deserialize(result).map_err(|error| self.fault(Fault::from(&error)))
+    }
+
+    /// The result of the envelope, read once, when the status is 2xx and the envelope says success, or else why not.
+    fn envelope<R: DeserializeOwned>(&self) -> Result<Option<R>, RequestError> {
+        let envelope = match http::reply::<Envelope<R>>(HOST, self.request, self.status, &self.body)
+        {
+            Ok(envelope) => envelope,
+            Err(_) if !self.ok() => return Err(self.unexpected()),
+            Err(error) => return Err(error),
+        };
+        if !envelope.success {
+            return Err(RequestError::Refused {
+                host: HOST.into(),
+                status: self.status,
+                codes: envelope.errors.iter().map(|problem| problem.code).collect(),
+            });
+        }
+        if self.ok() {
+            Ok(envelope.result)
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The error for a status that is not 2xx, with an envelope that says nothing about why.
+    fn unexpected(&self) -> RequestError {
+        RequestError::Status {
+            host: HOST.into(),
+            status: self.status,
+        }
+    }
+
+    /// The error of a reply that is not what the plugin reads, with no value of it.
+    fn fault(&self, fault: Fault) -> RequestError {
+        RequestError::Reply {
+            host: HOST.into(),
+            request: self.request,
+            status: self.status,
+            fault,
+        }
     }
 
     /// The date of a Cloudflare timestamp such as `2027-02-22T00:00:00Z` in this reply.
@@ -282,10 +357,6 @@ pub fn is_id(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn bearer(token: &Value) -> String {
-    format!("Bearer {}", String::from_utf8_lossy(token.expose()))
-}
-
 fn json(body: &serde_json::Map<String, serde_json::Value>) -> String {
     serde_json::to_string(body).expect("a JSON object with text keys is JSON")
 }
@@ -295,13 +366,7 @@ fn read(
     request: &'static str,
     reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Answer, RequestError> {
-    let reach = |source| RequestError::Reach {
-        host: HOST.into(),
-        source,
-    };
-    let mut reply = reply.map_err(reach)?;
-    let status = reply.status().as_u16();
-    let body = reply.body_mut().read_to_string().map_err(reach)?;
+    let (status, body) = http::read(HOST, reply)?;
     Ok(Answer {
         request,
         status,
@@ -345,6 +410,30 @@ mod tests {
             error.to_string(),
             "api.cloudflare.com refused the request, status 403, error codes 9109, 1"
         );
+    }
+
+    #[test]
+    fn a_refusal_gives_its_codes_whatever_its_result_holds() {
+        let refusal =
+            r#"{"success":false,"errors":[{"code":9109}],"result":{"id":1},"result":null}"#;
+        let server = Server::start([
+            reply("403 Forbidden", refusal),
+            reply("403 Forbidden", refusal),
+        ]);
+        let agent = agent();
+        let api = Api::new(&agent, server.base());
+        let id = TokenId::try_from(ID).unwrap();
+
+        let ended = api.delete(&credential(), &id);
+        let groups = api.permission_groups(&credential());
+
+        server.finish();
+        for result in [ended, groups.map(|_| ())] {
+            assert!(
+                matches!(&result, Err(RequestError::Refused { status: 403, codes, .. }) if codes == &[9109]),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

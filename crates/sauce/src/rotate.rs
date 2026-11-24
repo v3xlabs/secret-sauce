@@ -8,7 +8,9 @@ use std::{
 use sauce::format::{self, Date, Facts, Issuer, IssuerReferenceError, Name, NameError, Value};
 
 use crate::{
-    check, credential, gpg,
+    address,
+    credential::{self, Resolved},
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
         self, Declaration, Plugin, RequestError,
@@ -42,14 +44,8 @@ pub enum RotateError {
     NoCredentialGiven(String),
     #[error("the declaration of {0} has no provider address, so sauce cannot make its token")]
     NoHost(Name),
-    #[error(
-        "{name} was not sent to {host}: {change}\nhint: run sauce set {name} to record the new address"
-    )]
-    Moved {
-        name: Name,
-        host: String,
-        change: String,
-    },
+    #[error(transparent)]
+    Moved(#[from] address::Refused),
     /// A request that rolls a token failed after the provider may have taken it, which ends the old value.
     #[error("{source}\nThe current token of {name} may already be invalid; check it at {page}.")]
     Rolled {
@@ -182,6 +178,12 @@ enum Source<'a> {
     },
 }
 
+/// The facts of the file of a rotation, opened once, and the version that its new value takes.
+struct Old {
+    facts: Facts,
+    next: u32,
+}
+
 impl Rotation<'_> {
     /// The ref to roll in place when the provider can, and then a warning that the current token stops working.
     ///
@@ -228,8 +230,19 @@ impl Rotation<'_> {
         Ok(Some(reference.to_owned()))
     }
 
-    /// The facts of the file, after the checks that need no request: the file is the one that was read, a replacement can be staged beside it, its facts open, and its readers can be encrypted for.
-    fn preflight(&self, admin: &Admin) -> Result<Facts, RotateError> {
+    /// The facts of the file, opened once, with the version that the new value takes.
+    ///
+    /// A file at the last version that a file can count stops the run with nothing changed, because no rotation can write it.
+    fn old(&self, admin: &Admin) -> Result<Old, RotateError> {
+        let (_, facts) = admin.open(&self.text, self.name)?;
+        let next = facts.version.checked_add(1).ok_or_else(|| {
+            RotateError::Unchanged(Box::new(RotateError::Version(self.name.clone())))
+        })?;
+        Ok(Old { facts, next })
+    }
+
+    /// The checks that need no request: the file is the one that was read, a replacement can be staged beside it, and its readers can be encrypted for.
+    fn preflight(&self, old: &Old) -> Result<(), RotateError> {
         self.unchanged()?;
         // A folder where the replacement cannot be staged fails here, before a provider ends the old value.
         let write = |source| RotateError::Write {
@@ -237,11 +250,10 @@ impl Rotation<'_> {
             source,
         };
         fs::remove_file(publish::stage(&self.path, b"").map_err(write)?).map_err(write)?;
-        let (_, old) = admin.open(&self.text, self.name)?;
         format::write(
             self.name,
             &Value::from(vec![0]),
-            &old,
+            &old.facts,
             self.bound(),
             &self.secret.readers,
             gpg::wrap,
@@ -250,7 +262,7 @@ impl Rotation<'_> {
             name: self.name.clone(),
             source: Box::new(source),
         })?;
-        Ok(old)
+        Ok(())
     }
 
     /// The update that writes the new value of this rotation, and the `.pub` file of a key pair, unless the file changed since it was read.
@@ -299,27 +311,22 @@ impl Rotation<'_> {
     }
 
     /// Refuses an issuer rotation whose address is not the one that the token was set for, unless the user confirms it on a terminal, before any request.
-    fn destination(&self, opened: &Opened, admin: &Admin, err: &Paint) -> Result<(), RotateError> {
+    fn destination(&self, opened: &Opened, old: &Old, err: &Paint) -> Result<(), RotateError> {
         let Source::Issuer { plugin, .. } = self.source else {
             return Ok(());
         };
-        let (_, old) = admin.open(&self.text, self.name)?;
-        let Some(moved) = opened.moved(old.issuer.as_ref()) else {
+        let Some(moved) = opened.moved(old.facts.issuer.as_ref()) else {
             return Ok(());
         };
         let host = plugin
             .host(&opened.inputs())
             .ok_or_else(|| RotateError::NoHost(self.name.clone()))?;
-        if check::confirm_moved(err, self.name, &moved, plugin, &host, "rotate")
+        if address::confirm(err, self.name, &moved, plugin, &host, "rotate")
             .map_err(RotateError::Prompt)?
         {
             return Ok(());
         }
-        Err(RotateError::Moved {
-            name: self.name.clone(),
-            change: moved.to_string(),
-            host,
-        })
+        Err(address::Refused::new(self.name, &moved, host).into())
     }
 
     /// The secrets that the declaration of an issuer rotation refers to, which its provider gets.
@@ -330,9 +337,7 @@ impl Rotation<'_> {
         admin: &Admin,
     ) -> Result<Opened, InputError> {
         match &self.source {
-            Source::Issuer { declaration, .. } => {
-                input::open(secrets, root, admin, self.name, declaration)
-            }
+            Source::Issuer { .. } => input::open(secrets, root, admin, self.name),
             Source::Recipe(_) => Ok(Opened::default()),
         }
     }
@@ -340,7 +345,7 @@ impl Rotation<'_> {
     /// The new value and facts after `old`, made by the recipe, or by the provider with the credential of its plugin, with a request line for each request.
     fn renew(
         &self,
-        old: Facts,
+        old: Old,
         opened: &Opened,
         credentials: &[(String, Value)],
         roll: Option<&str>,
@@ -349,10 +354,10 @@ impl Rotation<'_> {
     ) -> Result<Renewal, RotateError> {
         let inputs = opened.inputs();
         let inputs = &inputs;
-        let version = old
-            .version
-            .checked_add(1)
-            .ok_or_else(|| RotateError::Version(self.name.clone()))?;
+        let Old {
+            facts: old,
+            next: version,
+        } = old;
         let definition = self.secret.definition;
         match &self.source {
             Source::Recipe(recipe) => {
@@ -400,15 +405,11 @@ impl Rotation<'_> {
                 };
                 let failed =
                     |roll, source| RotateError::request(self.name, *plugin, &host, roll, source);
-                let rolled = match roll {
+                let is_rolled = roll.is_some();
+                let made = match roll {
                     Some(reference) => line("Rotating")
                         .end(plugin.roll(credential, reference, declaration, inputs))
                         .map_err(|source| failed(true, source))?,
-                    None => None,
-                };
-                let is_rolled = rolled.is_some();
-                let made = match rolled {
-                    Some(made) => made,
                     None => line("Creating")
                         .end(plugin.make(credential, self.name, declaration, inputs))
                         .map_err(|source| failed(false, source))?,
@@ -471,34 +472,38 @@ pub fn rotate(
     let secrets = machines.secrets()?;
     let say = Say::new(&secrets);
     let admin = Admin::find(identity)?;
-    let Some(rotations) = select(&secrets, root, pattern, yes, &say)? else {
+    let Some(rotations) = select(&secrets, root, pattern, &say)? else {
         return Ok(());
     };
+    let names: Vec<&Name> = rotations.iter().map(|rotation| rotation.name).collect();
 
     let mut rotations = rotations;
     // A secret that uses a credential comes before the credential, so a roll of the credential cannot end the value that it opened for them.
-    let order = issuer::order(&secrets, true).expect("the manifest check ordered the secrets");
-    rotations
-        .sort_by_key(|rotation| cmp::Reverse(order.iter().position(|name| *name == rotation.name)));
+    rotations.sort_by_key(|rotation| cmp::Reverse(rotation.secret.rank));
+    // The facts open once, and a file at the last version stops the run before any question, request or write.
+    let olds = rotations
+        .iter()
+        .map(|rotation| rotation.old(&admin))
+        .collect::<Result<Vec<_>, _>>()?;
+    if pattern.contains('*') && !yes && !confirm(&say.err, &names)? {
+        println!("{} Nothing was rotated.", say.out.mark(Mark::Skipped));
+        return Ok(());
+    }
     let opened = rotations
         .iter()
         .map(|rotation| rotation.open(&secrets, root, &admin))
         .collect::<Result<Vec<_>, _>>()?;
-    for (rotation, opened) in rotations.iter().zip(&opened) {
-        rotation.destination(opened, &admin, &say.err)?;
+    for ((rotation, opened), old) in rotations.iter().zip(&opened).zip(&olds) {
+        rotation.destination(opened, old, &say.err)?;
     }
     let Some(credentials) = credentials(&rotations, &opened, &say.err)? else {
-        println!(
-            "{} Cancelled. Nothing was sent.",
-            say.out.mark(Mark::Skipped)
-        );
+        credential::cancelled(&say.out);
         return Ok(());
     };
     // Everything local that can fail does so before the first request to a provider.
-    let olds = rotations
-        .iter()
-        .map(|rotation| rotation.preflight(&admin))
-        .collect::<Result<Vec<_>, _>>()?;
+    for (rotation, old) in rotations.iter().zip(&olds) {
+        rotation.preflight(old)?;
+    }
     if rotations
         .iter()
         .all(|rotation| matches!(rotation.source, Source::Recipe(_)))
@@ -515,7 +520,7 @@ fn recipes(
     root: &Path,
     rotations: &[Rotation<'_>],
     opened: &[Opened],
-    olds: Vec<Facts>,
+    olds: Vec<Old>,
 ) -> Result<(), RotateError> {
     let mut renewals = Vec::with_capacity(rotations.len());
     for ((rotation, opened), old) in rotations.iter().zip(opened).zip(olds) {
@@ -541,25 +546,27 @@ fn one_by_one(
     root: &Path,
     rotations: &[Rotation<'_>],
     opened: &[Opened],
-    olds: Vec<Facts>,
+    olds: Vec<Old>,
     credentials: &[(String, Value)],
 ) -> Result<(), RotateError> {
     let mut saved = Vec::new();
     for (index, ((rotation, opened), old)) in rotations.iter().zip(opened).zip(olds).enumerate() {
         let mut token = None;
-        let renewal = rotation.roll(&old, opened, &say.err).and_then(|roll| {
-            let lock = rotation.lock(root)?;
-            let renewal = rotation.renew(
-                old,
-                opened,
-                credentials,
-                roll.as_deref(),
-                &mut token,
-                &say.err,
-            )?;
-            lock.publish(&[rotation.update(&renewal)?])?;
-            Ok(renewal)
-        });
+        let renewal = rotation
+            .roll(&old.facts, opened, &say.err)
+            .and_then(|roll| {
+                let lock = rotation.lock(root)?;
+                let renewal = rotation.renew(
+                    old,
+                    opened,
+                    credentials,
+                    roll.as_deref(),
+                    &mut token,
+                    &say.err,
+                )?;
+                lock.publish(&[rotation.update(&renewal)?])?;
+                Ok(renewal)
+            });
         match renewal {
             Ok(renewal) => {
                 rotated(&say.out, rotation, &renewal);
@@ -592,12 +599,11 @@ fn one_by_one(
     Ok(())
 }
 
-/// The rotations of the secrets that `pattern` names, or `None` when a pattern finds nothing to rotate or the user says no.
+/// The rotations of the secrets that `pattern` names, or `None` when a pattern finds nothing to rotate.
 fn select<'a>(
     secrets: &'a BTreeMap<Name, Secret<'a>>,
     root: &Path,
     pattern: &str,
-    yes: bool,
     say: &Say,
 ) -> Result<Option<Vec<Rotation<'a>>>, RotateError> {
     let mut rotations = Vec::new();
@@ -629,11 +635,6 @@ fn select<'a>(
             return Err(RotateError::NoMatch(pattern.to_owned()));
         }
         if rotations.is_empty() {
-            return Ok(None);
-        }
-        let names: Vec<&Name> = rotations.iter().map(|rotation| rotation.name).collect();
-        if !yes && !confirm(&say.err, &names)? {
-            println!("{} Nothing was rotated.", say.out.mark(Mark::Skipped));
             return Ok(None);
         }
     } else {
@@ -738,20 +739,17 @@ fn credentials(
         let (Some(host), Some(base)) = (plugin.host(&inputs), plugin.base(&inputs)) else {
             return Err(RotateError::NoHost(rotation.name.clone()));
         };
-        if credential::declared(plugin, &inputs).is_some()
-            || credentials.iter().any(|(known, _)| *known == base)
-        {
+        if credentials.iter().any(|(known, _)| *known == base) {
             continue;
         }
-        let Some(credential) = credential::ask(err, plugin, &host, "Rotate", "", "Enter to cancel")
+        match credential::resolve(err, plugin, &inputs, &host, "Rotate", "", "Enter to cancel")
             .map_err(RotateError::Prompt)?
-        else {
-            if !say::terminal() {
-                return Err(RotateError::NoCredentialGiven(host));
-            }
-            return Ok(None);
-        };
-        credentials.push((base, credential));
+        {
+            Resolved::Declared(_) => {}
+            Resolved::Asked(credential) => credentials.push((base, credential)),
+            Resolved::NoTerminal => return Err(RotateError::NoCredentialGiven(host)),
+            Resolved::Cancelled => return Ok(None),
+        }
     }
     Ok(Some(credentials))
 }

@@ -124,9 +124,7 @@ impl Plugin for NpmToken {
 }
 
 fn describe(name: &Name, declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings: Settings =
-        serde_json::from_value(serde_json::Value::Object(declaration.settings.clone()))
-            .map_err(SettingsError::Shape)?;
+    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
     let days = declaration.days.ok_or(SettingsError::NoDays)?.get();
     if READ_AS_NULL.contains(&name.as_str()) {
         return Err(SettingsError::NullName(name.to_string()));
@@ -184,7 +182,6 @@ fn describe(name: &Name, declaration: &Declaration) -> Result<Description, Setti
                 "Enter your password at the prompt, complete npm's two-factor challenge, then copy the token.",
             ),
         ],
-        longest: None,
     })
 }
 

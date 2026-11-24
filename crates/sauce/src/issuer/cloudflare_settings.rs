@@ -11,7 +11,7 @@ use serde_json::{Map, json};
 
 use super::{
     Declaration, Description, RequestError, SecretSetting,
-    cloudflare_api::{Group, HOST, LONGEST_TOKEN, is_id},
+    cloudflare_api::{Group, HOST, is_id},
     http,
 };
 
@@ -56,6 +56,13 @@ pub enum SettingsError {
 #[derive(Debug, thiserror::Error)]
 #[error("{0:?} is not a zone ID; a zone ID is 32 lowercase hex characters")]
 struct ZoneError(String);
+
+/// Cloudflare has no zone permission group of the name that the declaration asks for.
+#[derive(Debug, thiserror::Error)]
+#[error("{} has no permission named {:?}", HOST, .name)]
+pub struct NoPermission {
+    pub name: String,
+}
 
 /// An IP range in CIDR notation, such as `2001:db8::/48`.
 #[derive(Deserialize)]
@@ -275,21 +282,22 @@ impl Settings {
             Some(days) => format!("{days} days"),
             None => String::from("no expiry"),
         };
-        let mut permissions: Vec<&str> = self
+        let (last, rest) = self
             .permissions
-            .iter()
-            .map(|permission| permission.name.as_str())
-            .collect();
-        let last = permissions.pop().unwrap_or_default();
-        let permissions = if permissions.is_empty() {
-            last.to_owned()
+            .split_last()
+            .expect("`Settings::try_from` rejects an empty permission list");
+        let permissions = if rest.is_empty() {
+            last.name.clone()
         } else {
-            format!("{} and {last}", permissions.join(", "))
+            let rest: Vec<&str> = rest
+                .iter()
+                .map(|permission| permission.name.as_str())
+                .collect();
+            format!("{} and {}", rest.join(", "), last.name)
         };
         Ok(Description {
             summary: format!("Cloudflare token, {zones}, {permissions}, {lifetime}"),
             steps,
-            longest: Some(LONGEST_TOKEN),
         })
     }
 
@@ -310,9 +318,10 @@ impl Settings {
                             && group.scopes.iter().any(|scope| scope == ZONE_SCOPE)
                     })
                     .map(|group| json!({ "id": group.id }))
-                    .ok_or_else(|| RequestError::Permission {
-                        host: HOST.into(),
-                        name: permission.name.clone(),
+                    .ok_or_else(|| {
+                        RequestError::rule(NoPermission {
+                            name: permission.name.clone(),
+                        })
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;

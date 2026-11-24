@@ -4,11 +4,18 @@
 //! The endpoints are in "API Keys" and "OAuth" of <https://openrouter.ai/docs/api/api-reference/api-keys/create-a-new-api-key>.
 //! The management key that makes, changes and ends keys is on <https://openrouter.ai/docs/guides/overview/auth/management-api-keys>.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::{RngCore as _, rngs::OsRng};
 use sauce::format::{Date, Value};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
-use super::{RequestError, http, timestamp};
+use super::{
+    RequestError,
+    http::{self, bearer},
+    timestamp,
+};
 
 /// The host of the OpenRouter API, the only host that gets a key, a management key or a code.
 pub const HOST: &str = "openrouter.ai";
@@ -30,8 +37,12 @@ pub const LONGEST_KEY: usize = KEY_PREFIX.len() + KEY_HEX;
 /// The characters of a key hash, which the examples of the API docs show as 64 lowercase hex characters, the SHA-256 digest of something.
 const HASH_LENGTH: usize = 64;
 
-/// The method of the code challenge, which the link of the plugin always sets to S256.
-const CHALLENGE_METHOD: &str = "S256";
+/// The method of the code challenge, S256 of RFC 7636, which the link and the exchange both name.
+pub const CHALLENGE_METHOD: &str = "S256";
+
+/// The random bytes of a verifier.
+/// Base64url writes 32 bytes as 43 characters, which is the shortest verifier that RFC 7636 allows, and 256 bits are the entropy that the RFC recommends.
+const VERIFIER_BYTES: usize = 32;
 
 /// The requests to one address of the OpenRouter API, with the agent that sends them.
 pub struct Api<'a> {
@@ -71,11 +82,17 @@ pub struct Created {
     pub key: String,
 }
 
-/// What `POST /keys` and `PATCH /keys/{hash}` say about a key.
+/// What `POST /keys` says about the key that it made.
 #[derive(Deserialize)]
 pub struct Key {
     pub hash: String,
     pub expires_at: Option<String>,
+}
+
+/// What `PATCH /keys/{hash}` says about the key that it changed, of which the caller needs only the expiry, because it has the hash.
+#[derive(Deserialize)]
+struct Updated {
+    expires_at: Option<String>,
 }
 
 /// What `GET /key` says about the key that sends it, as it comes.
@@ -154,7 +171,7 @@ impl<'a> Api<'a> {
         credential: &Value,
         hash: &KeyHash<'_>,
         body: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Key, RequestError> {
+    ) -> Result<Option<String>, RequestError> {
         read(
             "PATCH /keys/{hash}",
             self.agent
@@ -164,7 +181,7 @@ impl<'a> Api<'a> {
                 .send(json_text(body)),
         )?
         .parse()
-        .map(|updated: Data<Key>| updated.data)
+        .map(|updated: Data<Updated>| updated.data.expires_at)
     }
 
     pub fn delete(&self, credential: &Value, hash: &KeyHash<'_>) -> Result<(), RequestError> {
@@ -262,12 +279,22 @@ fn is_hash(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn bearer(key: &Value) -> String {
-    format!("Bearer {}", String::from_utf8_lossy(key.expose()))
-}
-
 fn json_text(body: &serde_json::Map<String, serde_json::Value>) -> String {
     serde_json::to_string(body).expect("a JSON object with text keys is JSON")
+}
+
+/// A new code verifier of PKCE, as RFC 7636 section 4.1 says: 43 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`, from the random generator of the system.
+///
+/// A person gets a code from the page of OpenRouter, and OpenRouter gives a key for that code only to whoever has the verifier whose challenge the link carried.
+pub fn verifier() -> Value {
+    let mut bytes = [0; VERIFIER_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    Value::from(URL_SAFE_NO_PAD.encode(bytes).into_bytes())
+}
+
+/// The code challenge of `verifier` by [`CHALLENGE_METHOD`], as RFC 7636 section 4.2 says: the SHA-256 digest of its characters, in base64url with no padding.
+pub fn challenge(verifier: &Value) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose()))
 }
 
 /// The reply to `request`, with the request that it answers.
@@ -275,13 +302,7 @@ fn read(
     request: &'static str,
     reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 ) -> Result<Answer, RequestError> {
-    let reach = |source| RequestError::Reach {
-        host: HOST.into(),
-        source,
-    };
-    let mut reply = reply.map_err(reach)?;
-    let status = reply.status().as_u16();
-    let body = reply.body_mut().read_to_string().map_err(reach)?;
+    let (status, body) = http::read(HOST, reply)?;
     Ok(Answer {
         request,
         status,
@@ -293,7 +314,7 @@ fn read(
 mod tests {
     use sauce::format::Value;
 
-    use super::{Api, KeyHash, RequestError};
+    use super::{Api, KeyHash, RequestError, challenge, verifier};
     use crate::issuer::http::{
         Fault,
         testing::{Server, agent, reply},
@@ -303,6 +324,32 @@ mod tests {
 
     fn credential() -> Value {
         Value::from(b"sk-or-v1-credential".to_vec())
+    }
+
+    /// The pair of Appendix B of RFC 7636.
+    #[test]
+    fn the_challenge_is_the_s256_of_the_verifier_in_base64url() {
+        let verifier = Value::from(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_vec());
+
+        assert_eq!(
+            challenge(&verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn a_verifier_is_43_characters_of_the_unreserved_set_and_a_new_one_each_time() {
+        let first = verifier();
+        let second = verifier();
+
+        assert_eq!(first.expose().len(), 43);
+        assert!(
+            first
+                .expose()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte))
+        );
+        assert_ne!(first.expose(), second.expose());
     }
 
     #[test]

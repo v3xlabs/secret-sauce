@@ -1,16 +1,17 @@
 use std::{
     io,
-    num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Issuer, IssuerReferenceError, Name, NameError, Value};
+use sauce::format::{self, Date, Facts, IssuerReferenceError, Name, NameError, Value};
 
 use crate::{
-    check, credential, gpg,
+    address,
+    credential::{self, Resolved},
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
-        self, Declaration, Inputs, Plan, Plugin, RequestError,
+        self, Declaration, Inputs, NoReference, Plan, Plugin, RequestError,
         input::{self, InputError, Opened as OpenedInputs},
     },
     manifest::{FolderError, Machines, RuleError, Secret},
@@ -71,14 +72,8 @@ pub enum UpdateError {
     NotConfirmed,
     #[error("no credential for {0}, and no terminal to ask for one")]
     NoCredential(String),
-    #[error(
-        "{name} was not sent to {host}: {change}\nhint: run sauce set {name} to record the new address"
-    )]
-    Moved {
-        name: Name,
-        host: String,
-        change: String,
-    },
+    #[error(transparent)]
+    Moved(#[from] address::Refused),
     #[error("cannot update {name}: {source}\nNothing changed.")]
     Request {
         name: Name,
@@ -139,13 +134,13 @@ struct Opened<'a> {
 impl UpdateError {
     /// The error for a record with no `ref`, with the reason and the page that the plugin gives when `sauce set` cannot help.
     fn unreferenced(name: &Name, plugin: &dyn Plugin) -> Self {
-        match (plugin.no_reference(), plugin.keys_page()) {
-            (Some(reason), Some(page)) => Self::Unreferenced {
+        match plugin.no_reference() {
+            Some(NoReference { reason, page }) => Self::Unreferenced {
                 name: name.clone(),
                 reason,
                 page,
             },
-            _ => Self::NoReference(name.clone()),
+            None => Self::NoReference(name.clone()),
         }
     }
 
@@ -240,34 +235,22 @@ impl Opened<'_> {
             .expect("a plugin that updates in place has a host");
         let err = &say.err;
         if let Some(moved) = opened.moved(self.facts.issuer.as_ref())
-            && !check::confirm_moved(err, name, &moved, plugin, &host, "update")
+            && !address::confirm(err, name, &moved, plugin, &host, "update")
                 .map_err(UpdateError::Prompt)?
         {
-            return Err(UpdateError::Moved {
-                name: name.clone(),
-                change: moved.to_string(),
-                host,
-            });
+            return Err(address::Refused::new(name, &moved, host).into());
         }
-        let asked;
-        let credential = if let Some(credential) = credential::declared(plugin, &inputs) {
-            credential
-        } else {
-            let Some(credential) =
-                credential::ask(err, plugin, &host, "Update", "", "Enter to cancel")
-                    .map_err(UpdateError::Prompt)?
-            else {
-                if !say::terminal() {
-                    return Err(UpdateError::NoCredential(host));
-                }
-                println!(
-                    "{} Cancelled. Nothing was sent.",
-                    say.out.mark(Mark::Skipped)
-                );
+        let resolved =
+            credential::resolve(err, plugin, &inputs, &host, "Update", "", "Enter to cancel")
+                .map_err(UpdateError::Prompt)?;
+        let credential = match &resolved {
+            Resolved::Declared(credential) => *credential,
+            Resolved::Asked(credential) => credential,
+            Resolved::NoTerminal => return Err(UpdateError::NoCredential(host)),
+            Resolved::Cancelled => {
+                credential::cancelled(&say.out);
                 return Ok(());
-            };
-            asked = credential;
-            &asked
+            }
         };
         let issuer = declaration
             .record(Some(reference))
@@ -422,8 +405,7 @@ pub fn update(
     let Some(record) = &opened.facts.issuer else {
         return opened.adopt(&say, declaration, dry_run);
     };
-    let renew = renews(declaration.days, &opened.facts);
-    let Some(plan) = plan(record, declaration, &opened.facts) else {
+    let Some(plan) = Plan::decide(record, declaration, &opened.facts) else {
         println!(
             "{} {} is up to date",
             out.mark(Mark::Done),
@@ -431,8 +413,8 @@ pub fn update(
         );
         return Ok(());
     };
-    match &plan {
-        Plan::Api => {
+    let renew = match &plan {
+        Plan::Api { renew } => {
             let host = plugin
                 .host(&Inputs::default())
                 .map(|host| format!(" at {}", out.host(plugin, host)))
@@ -442,6 +424,7 @@ pub fn update(
                 out.name(name.as_str()),
                 out.dim("(value unchanged)")
             );
+            *renew
         }
         Plan::New(reason) => {
             println!(
@@ -457,7 +440,7 @@ pub fn update(
             );
             return Ok(());
         }
-    }
+    };
     if dry_run {
         println!("{}", out.dim("Dry run. Nothing was sent."));
         return Ok(());
@@ -466,26 +449,8 @@ pub fn update(
     let reference = record
         .reference()
         .ok_or_else(|| UpdateError::unreferenced(name, plugin))?;
-    let inputs = input::open(&secrets, root, &admin, name, declaration)?;
+    let inputs = input::open(&secrets, root, &admin, name)?;
     opened.apply(&say, plugin, declaration, reference, &inputs, renew)
-}
-
-/// How `sauce update` brings the token of `facts`, set for `record`, to `declaration`, or `None` when the record is of that declaration already.
-///
-/// `sauce status` names the same plan in its fix, so the two never disagree.
-pub fn plan(record: &Issuer, declaration: &Declaration, facts: &Facts) -> Option<Plan> {
-    if record.r#type() != declaration.r#type {
-        return Some(Plan::New(format!(
-            "the type changed from {} to {}",
-            record.r#type(),
-            declaration.r#type
-        )));
-    }
-    if record.declaration() == declaration.digest() {
-        return None;
-    }
-    let plugin = issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
-    Some(plugin.plan(renews(declaration.days, facts)))
 }
 
 /// What `sauce update` changed at the provider, for an error after the change.
@@ -497,29 +462,15 @@ fn change(renew: bool, expires: Option<Date>) -> String {
     }
 }
 
-/// Whether the lifetime that the declaration gives differs from the one that the facts show, so that the expiry of the token changes.
-///
-/// `days` differs from the lifetime from `issued` to `expires`, or the declaration has no `days` and the token has an expiry, or it has `days` and the token has none.
-/// Facts with an expiry and no `issued` show no lifetime to compare, so a declaration with `days` leaves the expiry.
-fn renews(days: Option<NonZeroU16>, facts: &Facts) -> bool {
-    match (days, facts.expires) {
-        (None, expires) => expires.is_some(),
-        (Some(_), None) => true,
-        (Some(days), Some(expires)) => facts
-            .issued
-            .is_some_and(|issued| issued.days_until(expires) != i64::from(days.get())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{fs, num::NonZeroU16, path::Path};
+    use std::{fs, path::Path};
 
     use age::x25519::Identity;
     use sauce::format::{Date, Facts, Key, Name, Reader, Value, write};
     use serde_json::json;
 
-    use super::{UpdateError, renews, update};
+    use super::{UpdateError, update};
     use crate::{issuer::Declaration, manifest::Machines};
 
     fn date(text: &str) -> Date {
@@ -537,29 +488,6 @@ mod tests {
             formerly: Vec::new(),
             revoke: false,
         }
-    }
-
-    #[test]
-    fn only_a_lifetime_that_differs_from_the_facts_renews() {
-        let days = NonZeroU16::new;
-        let made = facts(Some("2026-11-24"), Some("2027-02-22"));
-        let by_hand = facts(None, Some("2027-02-22"));
-        let no_expiry = facts(Some("2026-11-24"), None);
-
-        assert!(!renews(days(90), &made), "the same lifetime");
-        assert!(renews(days(30), &made), "a shorter lifetime");
-        assert!(renews(None, &made), "a dropped expiry");
-        assert!(!renews(days(30), &by_hand), "no lifetime to compare");
-        assert!(
-            renews(None, &by_hand),
-            "a dropped expiry of a token by hand"
-        );
-        assert!(
-            renews(days(90), &no_expiry),
-            "a new expiry for a token with none"
-        );
-        assert!(renews(days(90), &facts(None, None)));
-        assert!(!renews(None, &no_expiry), "no expiry on either side");
     }
 
     /// Runs `sauce update` of a secret whose file records `old`, with no `ref`, and whose declaration is now `new`, with no terminal to ask for a credential.

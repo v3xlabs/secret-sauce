@@ -4,7 +4,6 @@
 //! The steps are in "Building your first Discord Bot" and the URL is in "Bot authorization flow" of the Discord docs.
 
 use crate::color::Brand;
-use std::fmt::Write as _;
 
 use sauce::format::{Name, Value};
 use serde::Deserialize;
@@ -62,9 +61,7 @@ impl Plugin for DiscordBotToken {
 }
 
 fn describe(declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings: Settings =
-        serde_json::from_value(serde_json::Value::Object(declaration.settings.clone()))
-            .map_err(SettingsError::Shape)?;
+    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
     if declaration
         .settings
         .get("permissions")
@@ -96,18 +93,13 @@ fn describe(declaration: &Declaration) -> Result<Description, SettingsError> {
         String::from("Copy the token."),
     ];
     if let Some(permissions) = settings.permissions {
-        let mut url = String::from("https://discord.com/oauth2/authorize");
-        write!(
-            url,
-            "?client_id={application}&scope=bot&permissions={permissions}"
-        )
-        .expect("a String takes any text");
-        steps.push(format!("Add the bot to a server at {url}"));
+        steps.push(format!(
+            "Add the bot to a server at https://discord.com/oauth2/authorize?client_id={application}&scope=bot&permissions={permissions}"
+        ));
     }
     Ok(Description {
         summary: format!("Discord bot token, application {application}, no expiry"),
         steps,
-        longest: None,
     })
 }
 

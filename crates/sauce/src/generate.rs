@@ -9,7 +9,7 @@ use sauce::format::{self, Date, Facts, Name, Reader};
 use crate::{
     gpg,
     identity::{Admin, IdentityError, OpenError},
-    issuer::{self, Inputs, Role, input},
+    issuer::{self, Inputs, Role},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
     publish::{self, PublishError, Update, public_path},
@@ -115,8 +115,7 @@ pub fn generate(
     dry_run: bool,
 ) -> Result<(), GenerateError> {
     let secrets = machines.secrets()?;
-    let order =
-        crate::issuer::order(&secrets, false).expect("the manifest check ordered the secrets");
+    let order = issuer::order(&secrets);
     let mut creations = Vec::new();
     let mut changes = Vec::new();
     let mut unset = Vec::new();
@@ -219,7 +218,8 @@ fn walk<'a>(
         set::header(say, name, plugin, declaration, &Inputs::default());
         let err = &say.err;
         // A declared credential makes the token with no other question, so the question names what happens.
-        let makes = input::inputs(secrets, declaration)
+        let makes = secrets[name]
+            .inputs
             .iter()
             .any(|input| input.key.role == Role::Credential);
         let question = match plugin.host(&Inputs::default()).filter(|_| makes) {

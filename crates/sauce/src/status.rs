@@ -10,11 +10,10 @@ use crate::{
     color::Color,
     files::{declared_files, sauce_files},
     identity::{Admin, IdentityError, KeySource, OpenError},
-    issuer::{self, Declaration, Plan, Role, input},
+    issuer::{self, Declaration, Plan, Role},
     manifest::{ReadManifests, RuleError, Secret},
     say::{Mark, Paint, Say},
     spinner::Step,
-    update,
 };
 
 /// How many days before `expires` a secret shows up, so that a token from a provider can be renewed in time.
@@ -242,8 +241,8 @@ impl<'a> Evaluator<'a> {
             &facts,
             secret.definition.issuer.as_ref(),
         ));
-        if let (Some(issuer), Some(declaration)) = (&facts.issuer, &secret.definition.issuer) {
-            problems.extend(self.moved(admin, name, issuer, declaration));
+        if let Some(issuer) = &facts.issuer {
+            problems.extend(self.moved(admin, name, issuer, secret));
         }
         if facts.revoke {
             let fix = match (&secret.definition.generator, &secret.definition.once) {
@@ -263,7 +262,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    /// A problem for each address that `declaration` refers to and whose version is not the one in the facts of the token.
+    /// A problem for each address that the declaration of `secret` refers to and whose version is not the one in the facts of the token.
     ///
     /// A version recorded for another secret is not compared, because the reference changed, and so did the declaration, which `issuer_problem` names.
     fn moved(
@@ -271,19 +270,20 @@ impl<'a> Evaluator<'a> {
         admin: &Admin,
         name: &Name,
         issuer: &Issuer,
-        declaration: &Declaration,
+        secret: &Secret<'_>,
     ) -> Vec<Problem> {
         let mut problems = Vec::new();
-        let urls = input::inputs(self.secrets, declaration)
-            .into_iter()
+        let urls = secret
+            .inputs
+            .iter()
             .filter(|input| input.key.role == Role::Url);
         for input in urls {
             let kept = issuer
                 .inputs()
                 .iter()
-                .find(|kept| kept.key() == input.key.key && kept.secret() == input.secret);
+                .find(|kept| kept.key() == input.key.key && *kept.secret() == input.secret);
             if let Some(kept) = kept
-                && let Some(now) = self.version(admin, input.secret)
+                && let Some(now) = self.version(admin, &input.secret)
                 && now != kept.version()
             {
                 problems.push(Problem::warning(
@@ -453,8 +453,8 @@ fn issuer_problem(name: &Name, facts: &Facts, declared: Option<&Declaration>) ->
     };
     match (facts.issuer.as_ref(), declared) {
         (Some(record), Some(declaration)) => {
-            update::plan(record, declaration, facts).map(|plan| match plan {
-                Plan::Api => changed("update"),
+            Plan::decide(record, declaration, facts).map(|plan| match plan {
+                Plan::Api { .. } => changed("update"),
                 Plan::New(_) => changed("set"),
             })
         }

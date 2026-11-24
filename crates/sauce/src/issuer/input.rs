@@ -8,7 +8,7 @@ use std::{
 
 use sauce::format::{self, InputVersion, Issuer, Name, Value};
 
-use super::{Declaration, Plugin, find, order};
+use super::{Plugin, find, order};
 use crate::{
     identity::{Admin, OpenError},
     manifest::{FolderError, Secret},
@@ -23,6 +23,11 @@ pub enum Role {
     /// A token that can make, change or revoke the token.
     Credential,
 }
+
+/// The address of a provider, such as `https://chat.example.org/mattermost`, with the shape that the `url` role checks.
+///
+/// It has no `Debug`, because the address is the value of a secret.
+pub struct Address<'a>(&'a str);
 
 /// A secret that a declaration refers to and that a command outside `sauce set` cannot use.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +100,7 @@ impl fmt::Display for Moved<'_> {
 }
 
 /// A key of a declaration where a plugin reads the value of another secret.
+#[derive(Debug)]
 pub struct InputKey {
     pub key: &'static str,
     pub role: Role,
@@ -108,10 +114,11 @@ pub struct Inputs<'a> {
     values: BTreeMap<&'static str, &'a Value>,
 }
 
-/// A reference of a declaration at a key that its plugin reads.
-pub struct Input<'a> {
+/// A reference of a declaration at a key that its plugin reads, to a secret that a machine declares.
+#[derive(Debug)]
+pub struct Input {
     pub key: &'static InputKey,
-    pub secret: &'a Name,
+    pub secret: Name,
 }
 
 impl Role {
@@ -131,6 +138,32 @@ impl Role {
     }
 }
 
+impl<'a> TryFrom<&'a Value> for Address<'a> {
+    type Error = &'static str;
+
+    fn try_from(value: &'a Value) -> Result<Self, &'static str> {
+        url(value.expose())?;
+        Ok(Self(
+            std::str::from_utf8(value.expose()).expect("the url check passes only ASCII"),
+        ))
+    }
+}
+
+impl<'a> Address<'a> {
+    /// The host and port, such as `home.example.org:8123`, for a line that names where a request goes.
+    pub fn host(&self) -> &'a str {
+        let rest = self.0.split_once("://").map_or(self.0, |(_, rest)| rest);
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// The scheme, host, port and path, with no query, fragment or slash at the end, so that a path can follow it.
+    pub fn base(&self) -> &'a str {
+        let end = self.0.find(['?', '#']).unwrap_or(self.0.len());
+        self.0[..end].trim_end_matches('/')
+    }
+}
+
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -140,9 +173,29 @@ impl fmt::Display for Role {
     }
 }
 
+impl InputKey {
+    /// The version of `secret` that the facts of a token keep at this key, or `None` for a role whose version is not kept.
+    pub fn recorded(&self, secret: &Name, version: u32) -> Option<InputVersion> {
+        self.role.kept().then(|| {
+            InputVersion::new(self.key, secret.clone(), version)
+                .expect("the key of a built-in plugin is a valid input key")
+        })
+    }
+}
+
 impl<'a> Inputs<'a> {
     pub fn get(&self, key: &str) -> Option<&'a Value> {
         self.values.get(key).copied()
+    }
+
+    /// The `url` input at `key` as an address, with no second check, because `sauce` checks every `url` input by its role before a plugin sees it.
+    pub fn address(&self, key: &str) -> Option<Address<'a>> {
+        self.get(key).map(|value| {
+            Address(
+                std::str::from_utf8(value.expose())
+                    .expect("the check of the url role passes only ASCII"),
+            )
+        })
     }
 }
 
@@ -166,11 +219,7 @@ impl Opened {
     pub fn versions(&self) -> Vec<InputVersion> {
         self.entries
             .iter()
-            .filter(|entry| entry.key.role.kept())
-            .map(|entry| {
-                InputVersion::new(entry.key.key, entry.secret.clone(), entry.version)
-                    .expect("the key of a built-in plugin is a valid input key")
-            })
+            .filter_map(|entry| entry.key.recorded(&entry.secret, entry.version))
             .collect()
     }
 
@@ -203,9 +252,8 @@ pub fn open(
     root: &Path,
     admin: &Admin,
     name: &Name,
-    declaration: &Declaration,
 ) -> Result<Opened, InputError> {
-    open_where(secrets, root, admin, name, declaration, |_| true)
+    open_where(secrets, root, admin, name, |_| true)
 }
 
 /// Like [`open`], for the `url` inputs only, which is all that a check of a token reads, so that a check never opens a credential.
@@ -214,11 +262,8 @@ pub fn open_urls(
     root: &Path,
     admin: &Admin,
     name: &Name,
-    declaration: &Declaration,
 ) -> Result<Opened, InputError> {
-    open_where(secrets, root, admin, name, declaration, |role| {
-        role == Role::Url
-    })
+    open_where(secrets, root, admin, name, |role| role == Role::Url)
 }
 
 fn open_where(
@@ -226,69 +271,63 @@ fn open_where(
     root: &Path,
     admin: &Admin,
     name: &Name,
-    declaration: &Declaration,
     keep: impl Fn(Role) -> bool,
 ) -> Result<Opened, InputError> {
     let mut entries = Vec::new();
-    for input in inputs(secrets, declaration)
-        .into_iter()
+    for input in secrets[name]
+        .inputs
+        .iter()
         .filter(|input| keep(input.key.role))
     {
-        let dependency = input.secret;
-        let path = secrets[dependency].path(dependency, root)?;
-        let text = format::load(&path).map_err(|source| {
-            if source.kind() == io::ErrorKind::NotFound {
-                InputError::Missing {
-                    name: name.clone(),
-                    dependency: dependency.clone(),
-                }
-            } else {
-                InputError::Read {
-                    path: path.clone(),
-                    source,
-                }
-            }
-        })?;
-        let (value, facts) = {
-            let _step = Step::show(format!("Opening {dependency}…"));
-            admin.open(&text, dependency)?
-        };
-        let role = input.key.role;
-        role.inspect(&value).map_err(|problem| InputError::Role {
-            name: name.clone(),
-            dependency: dependency.clone(),
-            role,
-            problem,
-        })?;
+        let dependency = &input.secret;
+        let text = load(secrets, root, name, dependency)?;
+        let (value, version) = unlock(admin, &text, dependency)?;
+        check(name, dependency, input.key.role, &value)?;
         entries.push(Entry {
             key: input.key,
             secret: dependency.clone(),
-            version: facts.version,
+            version,
             value,
         });
     }
     Ok(Opened { entries })
 }
 
-/// The references of `declaration` at keys that its plugin reads, to secrets that a machine declares.
-pub fn inputs<'a>(
-    secrets: &'a BTreeMap<Name, Secret<'_>>,
-    declaration: &Declaration,
-) -> Vec<Input<'a>> {
-    let plugin = find(&declaration.r#type).expect("the manifest check found the plugin");
-    declaration
-        .references()
-        .into_iter()
-        .filter_map(|reference| {
-            let key = plugin
-                .reads()
-                .iter()
-                .find(|read| read.key == reference.key)?;
-            let target = reference.secret.parse::<Name>().ok()?;
-            let (secret, _) = secrets.get_key_value(&target)?;
-            Some(Input { key, secret })
-        })
-        .collect()
+/// The text of the file of `dependency`, the secret that `name` needs, which is missing when the file does not exist.
+pub fn load(
+    secrets: &BTreeMap<Name, Secret<'_>>,
+    root: &Path,
+    name: &Name,
+    dependency: &Name,
+) -> Result<String, InputError> {
+    let path = secrets[dependency].path(dependency, root)?;
+    format::load(&path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            InputError::Missing {
+                name: name.clone(),
+                dependency: dependency.clone(),
+            }
+        } else {
+            InputError::Read { path, source }
+        }
+    })
+}
+
+/// The value and the version of `dependency` in `text`, its file, opened with the key of `admin`.
+pub fn unlock(admin: &Admin, text: &str, dependency: &Name) -> Result<(Value, u32), InputError> {
+    let _step = Step::show(format!("Opening {dependency}…"));
+    let (value, facts) = admin.open(text, dependency)?;
+    Ok((value, facts.version))
+}
+
+/// Checks the value of `dependency`, which `name` reads in `role`, before the plugin of `name` sees it, by its shape with no network.
+pub fn check(name: &Name, dependency: &Name, role: Role, value: &Value) -> Result<(), InputError> {
+    role.inspect(value).map_err(|problem| InputError::Role {
+        name: name.clone(),
+        dependency: dependency.clone(),
+        role,
+        problem,
+    })
 }
 
 /// The secrets that `name` refers to, and the secrets that those refer to, each after the secrets it refers to.
@@ -296,17 +335,13 @@ pub fn dependencies<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>, name: &Name) ->
     let mut found = BTreeSet::new();
     let mut next = vec![name];
     while let Some(current) = next.pop() {
-        let Some(declaration) = &secrets[current].definition.issuer else {
-            continue;
-        };
-        for input in inputs(secrets, declaration) {
-            if found.insert(input.secret) {
-                next.push(input.secret);
+        for input in &secrets[current].inputs {
+            if found.insert(&input.secret) {
+                next.push(&input.secret);
             }
         }
     }
-    order(secrets, true)
-        .expect("the manifest check ordered the secrets")
+    order(secrets)
         .into_iter()
         .filter(|secret| found.contains(secret))
         .collect()
@@ -319,9 +354,10 @@ pub fn url_readers(secrets: &BTreeMap<Name, Secret<'_>>, name: &Name) -> Vec<&'s
         let Some(declaration) = &secret.definition.issuer else {
             continue;
         };
-        let reads_url = inputs(secrets, declaration)
+        let reads_url = secret
+            .inputs
             .iter()
-            .any(|input| input.secret == name && input.key.role == Role::Url);
+            .any(|input| input.secret == *name && input.key.role == Role::Url);
         let plugin = find(&declaration.r#type).expect("the manifest check found the plugin");
         if reads_url
             && plugins
@@ -341,24 +377,13 @@ pub fn inspect(
     value: &Value,
 ) -> Result<(), &'static str> {
     for secret in secrets.values() {
-        let Some(declaration) = &secret.definition.issuer else {
-            continue;
-        };
-        for input in inputs(secrets, declaration) {
-            if input.secret == name {
+        for input in &secret.inputs {
+            if input.secret == *name {
                 input.key.role.inspect(value)?;
             }
         }
     }
     Ok(())
-}
-
-/// The host and port of an address that passed the check of the `url` role, such as `home.example.org:8123`, for a line that names where a request goes.
-pub fn host_of(value: &Value) -> String {
-    let text = String::from_utf8_lossy(value.expose());
-    let rest = text.split_once("://").map_or(&*text, |(_, rest)| rest);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    rest[..end].to_owned()
 }
 
 /// Why `value` is not an `https` address with a host, such as `https://home.example.org:8123`.
@@ -415,7 +440,41 @@ fn url(value: &[u8]) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::url;
+    use sauce::format::Value;
+
+    use super::{Address, url};
+
+    #[test]
+    fn an_address_gives_its_host_and_a_base_for_paths() {
+        for (value, host, base) in [
+            (
+                "https://chat.example.org/mattermost/?q=1#top",
+                "chat.example.org",
+                "https://chat.example.org/mattermost",
+            ),
+            (
+                "http://127.0.0.1:8123",
+                "127.0.0.1:8123",
+                "http://127.0.0.1:8123",
+            ),
+            (
+                "https://home.example.org:8123/",
+                "home.example.org:8123",
+                "https://home.example.org:8123",
+            ),
+            (
+                "https://home.example.org?kiosk",
+                "home.example.org",
+                "https://home.example.org",
+            ),
+        ] {
+            let value = Value::from(value.as_bytes().to_vec());
+            let address = Address::try_from(&value).unwrap();
+
+            assert_eq!(address.host(), host, "{value:?}");
+            assert_eq!(address.base(), base, "{value:?}");
+        }
+    }
 
     #[test]
     fn only_an_https_address_with_a_host_passes() {

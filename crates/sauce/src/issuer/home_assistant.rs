@@ -97,19 +97,13 @@ fn describe(
     if let Some(days) = declaration.days.map(u16::from).filter(|days| *days != DAYS) {
         return Err(SettingsError::Days(days));
     }
-    let url = inputs
-        .get("url")
-        .map(|value| String::from_utf8_lossy(value.expose()));
-    let (summary, page) = match url.as_deref().map(base) {
-        Some(base) => (
+    let (summary, page) = match inputs.address("url") {
+        Some(address) => (
+            format!("Home Assistant token, {}, {DAYS} days", address.host()),
             format!(
-                "Home Assistant token, {}, {DAYS} days",
-                base.trim_start_matches("https://")
-                    .split('/')
-                    .next()
-                    .unwrap_or_default()
+                "Open {}/profile/security, the Security tab of your profile.",
+                address.base()
             ),
-            format!("Open {base}/profile/security, the Security tab of your profile."),
         ),
         None => (
             format!("Home Assistant token, {DAYS} days"),
@@ -127,14 +121,7 @@ fn describe(
             String::from("The old token works until you delete it."),
             String::from("Copy the token. Home Assistant shows it one time only."),
         ],
-        longest: None,
     })
-}
-
-/// The scheme, host, port and path of `url`, with no query, fragment or slash at the end, so that a path can follow it.
-fn base(url: &str) -> &str {
-    let end = url.find(['?', '#']).unwrap_or(url.len());
-    url[..end].trim_end_matches('/')
 }
 
 /// The day of the `exp` claim of an HS256 JWT, with no check of its signature.

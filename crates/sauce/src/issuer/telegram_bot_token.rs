@@ -75,7 +75,6 @@ fn describe(declaration: &Declaration) -> Result<Description, SettingsError> {
             String::from("To replace it, send /token and pick the bot."),
             String::from("Copy the token that BotFather shows."),
         ],
-        longest: None,
     })
 }
 

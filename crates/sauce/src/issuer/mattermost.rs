@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made, Plugin,
-    RequestError, Role, SecretSetting, UrlCheck,
-    http::{self, Fault},
+    Address, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made,
+    Plugin, RequestError, Role, SecretSetting, UrlCheck,
+    http::{self, Fault, agent, bearer},
     timestamp,
 };
 
@@ -64,6 +64,16 @@ enum SettingsError {
     Bot(String),
     #[error("days = {0} is out of range; sauce cannot store a date after the year 9999")]
     Days(u16),
+}
+
+/// The account that the declaration names as a bot is a person, so the server would make a token that acts as that person.
+///
+/// `username` is the bot that the declaration names, never a name from a reply.
+#[derive(Debug, thiserror::Error)]
+#[error("{username} is a person at {host}, not a bot; sauce makes tokens only for bots")]
+struct NotBot {
+    host: String,
+    username: String,
 }
 
 /// The settings of the plugin in the declaration.
@@ -136,13 +146,12 @@ impl Plugin for MattermostToken {
 
     /// The host and port of the `url` input, which passed the check of its role.
     fn host(&self, inputs: &Inputs<'_>) -> Option<String> {
-        let url = inputs.get("url")?;
-        Some(host(&String::from_utf8_lossy(url.expose())).to_owned())
+        Some(inputs.address("url")?.host().to_owned())
     }
 
     /// The address of the server with its path, because two servers can share a host under two paths.
     fn base(&self, inputs: &Inputs<'_>) -> Option<String> {
-        inputs.get("url").map(|_| url(inputs))
+        Some(inputs.address("url")?.base().to_owned())
     }
 
     fn checks(&self) -> bool {
@@ -151,14 +160,13 @@ impl Plugin for MattermostToken {
 
     /// `GET /api/v4/users/me` answers 401 for a token that does not work, and names the user of one that works.
     fn check(&self, value: &Value, inputs: &Inputs<'_>) -> Result<Check, RequestError> {
-        check_at(&agent(), &url(inputs), value)
+        check_at(&agent(), &address(inputs), value)
     }
 
     /// `GET /api/v4/system/ping` needs no login, and its reply gives the version of the server in `X-Version-Id`.
     fn check_url(&self) -> Option<UrlCheck> {
-        Some(|url| {
-            let url = String::from_utf8_lossy(url.expose());
-            version_at(&agent(), base(&url)).map(|version| match version {
+        Some(|address| {
+            version_at(&agent(), address).map(|version| match version {
                 Some((major, minor, patch)) => format!("Mattermost {major}.{minor}.{patch}"),
                 None => String::from("a Mattermost server that gives no version"),
             })
@@ -169,6 +177,10 @@ impl Plugin for MattermostToken {
         Some(CREDENTIAL)
     }
 
+    fn longest(&self) -> Option<usize> {
+        Some(ID_LENGTH)
+    }
+
     fn make(
         &self,
         credential: &Value,
@@ -176,12 +188,12 @@ impl Plugin for MattermostToken {
         declaration: &Declaration,
         inputs: &Inputs<'_>,
     ) -> Result<Made, RequestError> {
-        make_at(&agent(), &url(inputs), credential, name, declaration)
+        make_at(&agent(), &address(inputs), credential, name, declaration)
     }
 
     /// From server 11.10 on, which has `POST /api/v4/users/tokens/rotate`.
     fn can_roll(&self, inputs: &Inputs<'_>) -> Result<bool, RequestError> {
-        let version = version_at(&agent(), &url(inputs))?;
+        let version = version_at(&agent(), &address(inputs))?;
         Ok(version.is_some_and(|(major, minor, _)| (major, minor) >= ROTATE_VERSION))
     }
 
@@ -191,8 +203,14 @@ impl Plugin for MattermostToken {
         reference: &str,
         declaration: &Declaration,
         inputs: &Inputs<'_>,
-    ) -> Result<Option<Made>, RequestError> {
-        roll_at(&agent(), &url(inputs), credential, reference, declaration)
+    ) -> Result<Made, RequestError> {
+        roll_at(
+            &agent(),
+            &address(inputs),
+            credential,
+            reference,
+            declaration,
+        )
     }
 
     fn revoke(
@@ -201,32 +219,15 @@ impl Plugin for MattermostToken {
         reference: &str,
         inputs: &Inputs<'_>,
     ) -> Result<(), RequestError> {
-        revoke_at(&agent(), &url(inputs), credential, reference)
+        revoke_at(&agent(), &address(inputs), credential, reference)
     }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::new_with_config(http::config().build())
-}
-
 /// The address of the server, which every request needs and `sauce` gives after the check of its shape.
-fn url(inputs: &Inputs<'_>) -> String {
-    let url = inputs
-        .get("url")
-        .expect("sauce gives the inputs of a declaration that describe passed");
-    base(&String::from_utf8_lossy(url.expose())).to_owned()
-}
-
-/// The host and the port of `url`, which names the server in prompts and errors.
-fn host(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split(['/', '?', '#']).next().unwrap_or_default()
-}
-
-/// The scheme, host, port and path of `url`, with no query, fragment or slash at the end, so that a path can follow it.
-fn base(url: &str) -> &str {
-    let end = url.find(['?', '#']).unwrap_or(url.len());
-    url[..end].trim_end_matches('/')
+fn address<'a>(inputs: &Inputs<'a>) -> Address<'a> {
+    inputs
+        .address("url")
+        .expect("sauce gives the inputs of a declaration that describe passed")
 }
 
 fn settings(declaration: &Declaration) -> Result<Settings, SettingsError> {
@@ -248,15 +249,13 @@ fn describe(
     {
         return Err(SettingsError::Days(days.get()));
     }
-    let address = inputs
-        .get("url")
-        .map(|url| base(&String::from_utf8_lossy(url.expose())).to_owned());
+    let address = inputs.address("url");
     let at = address
         .as_ref()
-        .map(|address| format!(" at {address}"))
+        .map(|address| format!(" at {}", address.base()))
         .unwrap_or_default();
     let server = address
-        .map(|address| format!(", {address}"))
+        .map(|address| format!(", {}", address.base()))
         .unwrap_or_default();
     let days = declaration.days.map_or_else(
         || String::from(", no expiry"),
@@ -285,11 +284,7 @@ fn describe(
     steps.push(String::from(
         "Copy the access token. Mattermost shows it one time only.",
     ));
-    Ok(Description {
-        summary,
-        steps,
-        longest: Some(ID_LENGTH),
-    })
+    Ok(Description { summary, steps })
 }
 
 /// The description of a new token: the name of the secret and the day, so that the tokens of one secret tell apart on the page.
@@ -312,15 +307,18 @@ fn is_username(text: &str) -> bool {
         })
 }
 
-/// The version of the server at `url` from the reply of `GET /api/v4/system/ping`, as its first three numbers, or `None` when the reply has none.
-fn version_at(agent: &ureq::Agent, url: &str) -> Result<Option<(u32, u32, u32)>, RequestError> {
+/// The version of the server at `address` from the reply of `GET /api/v4/system/ping`, as its first three numbers, or `None` when the reply has none.
+fn version_at(
+    agent: &ureq::Agent,
+    address: &Address,
+) -> Result<Option<(u32, u32, u32)>, RequestError> {
     let reply = agent
-        .get(format!("{url}/api/v4/system/ping"))
+        .get(format!("{}/api/v4/system/ping", address.base()))
         .call()
-        .map_err(|source| reach(url, source))?;
+        .map_err(|source| http::reach(address.host(), source))?;
     if reply.status().as_u16() != 200 {
         return Err(RequestError::Status {
-            host: host(url).to_owned(),
+            host: address.host().to_owned(),
             status: reply.status().as_u16(),
         });
     }
@@ -339,17 +337,17 @@ fn version_at(agent: &ureq::Agent, url: &str) -> Result<Option<(u32, u32, u32)>,
     Ok(version)
 }
 
-fn check_at(agent: &ureq::Agent, url: &str, value: &Value) -> Result<Check, RequestError> {
-    let (status, body) = send(
-        url,
+fn check_at(agent: &ureq::Agent, address: &Address, value: &Value) -> Result<Check, RequestError> {
+    let (status, body) = http::read(
+        address.host(),
         agent
-            .get(format!("{url}/api/v4/users/me"))
+            .get(format!("{}/api/v4/users/me", address.base()))
             .header("Authorization", bearer(value))
             .call(),
     )?;
     match status {
         200 => {
-            parse::<User>(url, "GET /api/v4/users/me", status, &body)?;
+            parse::<User>(address, "GET /api/v4/users/me", status, &body)?;
             Ok(Check::Works {
                 expires: None,
                 reference: None,
@@ -357,7 +355,7 @@ fn check_at(agent: &ureq::Agent, url: &str, value: &Value) -> Result<Check, Requ
         }
         401 => Ok(Check::Refused),
         status => Err(RequestError::Status {
-            host: host(url).to_owned(),
+            host: address.host().to_owned(),
             status,
         }),
     }
@@ -366,139 +364,146 @@ fn check_at(agent: &ureq::Agent, url: &str, value: &Value) -> Result<Check, Requ
 /// Makes a token for the bot of the declaration, or for the user of `credential`, with an expiry from server 11.9 on.
 fn make_at(
     agent: &ureq::Agent,
-    url: &str,
+    address: &Address,
     credential: &Value,
     name: &Name,
     declaration: &Declaration,
 ) -> Result<Made, RequestError> {
-    let version = version_at(agent, url).map_err(RequestError::unsent)?;
+    let version = version_at(agent, address).map_err(RequestError::unsent)?;
     let settings = settings(declaration)
         .expect("`describe` passed the declaration before sauce asked to make a token");
-    let user = owner_at(agent, url, credential, settings.bot).map_err(RequestError::unsent)?;
+    let user = owner_at(agent, address, credential, settings.bot).map_err(RequestError::unsent)?;
     let mut request = json!({ "description": label(name) });
-    if let Some(expires_at) = expires_at(url, version, EXPIRY_VERSION, declaration)? {
+    if let Some(expires_at) = expires_at(address, version, declaration)? {
         request["expires_at"] = expires_at.into();
     }
-    let (status, body) = send(
-        url,
+    let (status, body) = http::read(
+        address.host(),
         agent
-            .post(format!("{url}/api/v4/users/{}/tokens", user.id))
+            .post(format!(
+                "{}/api/v4/users/{}/tokens",
+                address.base(),
+                user.id
+            ))
             .header("Authorization", bearer(credential))
             .content_type("application/json")
             .send(request.to_string()),
     )?;
     // The 11.10.1 handler writes the token with no status, which is 200, and the API reference names 201, so both count.
-    expect(url, status, &[200, 201])?;
-    made(url, CREATE_REQUEST, status, &body)
+    expect(address, status, &[200, 201])?;
+    made(address, CREATE_REQUEST, status, &body)
 }
 
 /// The bot `bot`, or the user of `credential` with no bot, which owns the token that `make_at` makes.
 fn owner_at(
     agent: &ureq::Agent,
-    url: &str,
+    address: &Address,
     credential: &Value,
     bot: Option<String>,
 ) -> Result<User, RequestError> {
+    let base = address.base();
     let (user, user_request) = match &bot {
         Some(bot) => (
-            format!("{url}/api/v4/users/username/{bot}"),
+            format!("{base}/api/v4/users/username/{bot}"),
             "GET /api/v4/users/username/{username}",
         ),
-        None => (format!("{url}/api/v4/users/me"), "GET /api/v4/users/me"),
+        None => (format!("{base}/api/v4/users/me"), "GET /api/v4/users/me"),
     };
-    let (status, body) = send(
-        url,
+    let (status, body) = http::read(
+        address.host(),
         agent
             .get(user)
             .header("Authorization", bearer(credential))
             .call(),
     )?;
-    expect(url, status, &[200])?;
-    let user = parse::<User>(url, user_request, status, &body)?;
+    expect(address, status, &[200])?;
+    let user = parse::<User>(address, user_request, status, &body)?;
     if let Some(bot) = bot.filter(|_| !user.is_bot) {
-        return Err(RequestError::NotBot {
-            host: host(url).to_owned(),
+        return Err(RequestError::rule(NotBot {
+            host: address.host().to_owned(),
             // The declaration names the bot, and the reply of the server is never quoted.
             username: bot,
-        });
+        }));
     }
     if !is_id(user.id.as_bytes()) {
-        return Err(malformed(url, user_request, status, "id"));
+        return Err(malformed(address, user_request, status, "id"));
     }
     Ok(user)
 }
 
-/// Gives the token `reference` a new value with `POST /api/v4/users/tokens/rotate` from server 11.10 on, and `None` before.
+/// Gives the token `reference` a new value with `POST /api/v4/users/tokens/rotate`, which a server of 11.10 or later has.
+///
+/// A server that rolls is past 11.9, so the request has the expiry whenever the declaration has days.
 fn roll_at(
     agent: &ureq::Agent,
-    url: &str,
+    address: &Address,
     credential: &Value,
     reference: &str,
     declaration: &Declaration,
-) -> Result<Option<Made>, RequestError> {
-    let reference = token_id(url, reference)?;
-    let version = version_at(agent, url).map_err(RequestError::unsent)?;
-    if version.is_none_or(|(major, minor, _)| (major, minor) < ROTATE_VERSION) {
-        return Ok(None);
-    }
+) -> Result<Made, RequestError> {
+    let reference = token_id(address, reference)?;
     let mut request = json!({ "token_id": reference });
-    if let Some(expires_at) = expires_at(url, version, ROTATE_VERSION, declaration)? {
-        request["expires_at"] = expires_at.into();
+    if let Some(days) = declaration.days {
+        request["expires_at"] = (timestamp::end(address.host(), days)? * 1000).into();
     }
-    let (status, body) = send(
-        url,
+    let (status, body) = http::read(
+        address.host(),
         agent
-            .post(format!("{url}/api/v4/users/tokens/rotate"))
+            .post(format!("{}/api/v4/users/tokens/rotate", address.base()))
             .header("Authorization", bearer(credential))
             .content_type("application/json")
             .send(request.to_string()),
     )?;
-    expect(url, status, &[200])?;
-    made(url, ROTATE_REQUEST, status, &body).map(Some)
+    expect(address, status, &[200])?;
+    made(address, ROTATE_REQUEST, status, &body)
 }
 
 /// Ends the token `reference` with `POST /api/v4/users/tokens/revoke`.
 fn revoke_at(
     agent: &ureq::Agent,
-    url: &str,
+    address: &Address,
     credential: &Value,
     reference: &str,
 ) -> Result<(), RequestError> {
-    let request = json!({ "token_id": token_id(url, reference)? });
-    let (status, _) = send(
-        url,
+    let request = json!({ "token_id": token_id(address, reference)? });
+    let (status, _) = http::read(
+        address.host(),
         agent
-            .post(format!("{url}/api/v4/users/tokens/revoke"))
+            .post(format!("{}/api/v4/users/tokens/revoke", address.base()))
             .header("Authorization", bearer(credential))
             .content_type("application/json")
             .send(request.to_string()),
     )?;
-    expect(url, status, &[200])
+    expect(address, status, &[200])
 }
 
-/// The expiry in Unix milliseconds `days` from now, for a server of at least version `from`.
+/// The expiry in Unix milliseconds `days` from now, for a server of at least version `EXPIRY_VERSION`.
 fn expires_at(
-    url: &str,
+    address: &Address,
     version: Option<(u32, u32, u32)>,
-    from: (u32, u32),
     declaration: &Declaration,
 ) -> Result<Option<u64>, RequestError> {
     let (Some((major, minor, _)), Some(days)) = (version, declaration.days) else {
         return Ok(None);
     };
-    if (major, minor) < from {
+    if (major, minor) < EXPIRY_VERSION {
         return Ok(None);
     }
-    Ok(Some(timestamp::end(host(url), days)? * 1000))
+    Ok(Some(timestamp::end(address.host(), days)? * 1000))
 }
 
-fn made(url: &str, request: &'static str, status: u16, body: &str) -> Result<Made, RequestError> {
-    let token = parse::<AccessToken>(url, request, status, body)?;
+fn made(
+    address: &Address,
+    request: &'static str,
+    status: u16,
+    body: &str,
+) -> Result<Made, RequestError> {
+    let token = parse::<AccessToken>(address, request, status, body)?;
     if !is_id(token.token.as_bytes()) {
-        return Err(malformed(url, request, status, "token"));
+        return Err(malformed(address, request, status, "token"));
     }
     if !is_id(token.id.as_bytes()) {
-        return Err(malformed(url, request, status, "id"));
+        return Err(malformed(address, request, status, "id"));
     }
     Ok(Made {
         value: Value::from(token.token.into_bytes()),
@@ -510,65 +515,45 @@ fn made(url: &str, request: &'static str, status: u16, body: &str) -> Result<Mad
 }
 
 /// A `ref` that is a Mattermost ID, which is the only text that goes into a request.
-fn token_id<'a>(url: &str, reference: &'a str) -> Result<&'a str, RequestError> {
+fn token_id<'a>(address: &Address, reference: &'a str) -> Result<&'a str, RequestError> {
     if is_id(reference.as_bytes()) {
         Ok(reference)
     } else {
         Err(RequestError::Reference {
-            host: host(url).to_owned(),
+            host: address.host().to_owned(),
             reference: reference.to_owned(),
         })
     }
 }
 
 /// The error for the reply to `request` with `status` whose `field` is not a Mattermost ID.
-fn malformed(url: &str, request: &'static str, status: u16, field: &'static str) -> RequestError {
+fn malformed(
+    address: &Address,
+    request: &'static str,
+    status: u16,
+    field: &'static str,
+) -> RequestError {
     RequestError::Reply {
-        host: host(url).to_owned(),
+        host: address.host().to_owned(),
         request,
         status,
         fault: Fault::Form(field),
     }
 }
 
-fn bearer(token: &Value) -> String {
-    format!("Bearer {}", String::from_utf8_lossy(token.expose()))
-}
-
-fn reach(url: &str, source: ureq::Error) -> RequestError {
-    RequestError::Reach {
-        host: host(url).to_owned(),
-        source,
-    }
-}
-
-/// The status and the body of a reply.
-fn send(
-    url: &str,
-    reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<(u16, String), RequestError> {
-    let mut reply = reply.map_err(|source| reach(url, source))?;
-    let status = reply.status().as_u16();
-    let body = reply
-        .body_mut()
-        .read_to_string()
-        .map_err(|source| reach(url, source))?;
-    Ok((status, body))
-}
-
 /// Refuses a reply whose status is none of `wanted`.
 ///
 /// A Mattermost error names a text ID and no number, and its message can quote the request, so the error keeps the status only.
-fn expect(url: &str, status: u16, wanted: &[u16]) -> Result<(), RequestError> {
+fn expect(address: &Address, status: u16, wanted: &[u16]) -> Result<(), RequestError> {
     match status {
         status if wanted.contains(&status) => Ok(()),
         400 | 401 | 403 | 404 => Err(RequestError::Refused {
-            host: host(url).to_owned(),
+            host: address.host().to_owned(),
             status,
             codes: Vec::new(),
         }),
         status => Err(RequestError::Status {
-            host: host(url).to_owned(),
+            host: address.host().to_owned(),
             status,
         }),
     }
@@ -576,19 +561,22 @@ fn expect(url: &str, status: u16, wanted: &[u16]) -> Result<(), RequestError> {
 
 /// `body`, the reply to `request` with `status`, read as `T`; its error names the request and what is wrong, and never a value of the reply.
 fn parse<'a, T: Deserialize<'a>>(
-    url: &str,
+    address: &Address,
     request: &'static str,
     status: u16,
     body: &'a str,
 ) -> Result<T, RequestError> {
-    http::reply(host(url), request, status, body)
+    http::reply(address.host(), request, status, body)
 }
 
 #[cfg(test)]
 mod tests {
     use sauce::format::{Name, Value};
 
-    use super::{Declaration, RequestError, make_at, revoke_at, roll_at};
+    use super::{
+        Address, Declaration, Inputs, MattermostToken, NotBot, Plugin, RequestError, make_at,
+        revoke_at, roll_at,
+    };
     use crate::issuer::http::{
         Fault,
         testing::{Server, agent},
@@ -616,6 +604,10 @@ mod tests {
             "HTTP/1.1 {status}\r\nx-version-id: {version}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    fn url(base: &str) -> Value {
+        Value::from(base.as_bytes().to_vec())
     }
 
     fn name() -> Name {
@@ -651,7 +643,7 @@ mod tests {
 
             let made = make_at(
                 &agent(),
-                server.base(),
+                &Address::try_from(&url(server.base())).unwrap(),
                 &credential(),
                 &name(),
                 &declaration(Some(90)),
@@ -680,36 +672,27 @@ mod tests {
     #[test]
     fn a_server_before_11_10_rolls_nothing_and_a_later_one_rotates_in_place() {
         let older = Server::start([reply("200 OK", "11.9.0.1.abc.false", r#"{"status":"OK"}"#)]);
-        let rolled = roll_at(
-            &agent(),
-            older.base(),
-            &credential(),
-            TOKEN_ID,
-            &declaration(None),
-        )
-        .unwrap();
-        assert!(rolled.is_none());
+        let older_url = url(older.base());
+        let inputs: Inputs<'_> = [("url", &older_url)].into_iter().collect();
+        assert!(!MattermostToken.can_roll(&inputs).unwrap());
         assert_eq!(older.finish().len(), 1);
 
-        let newer = Server::start([
-            reply("200 OK", "11.10.0.1.abc.false", r#"{"status":"OK"}"#),
-            reply("200 OK", "11.10.0.1.abc.false", &token(0)),
-        ]);
+        let newer = Server::start([reply("200 OK", "11.10.0.1.abc.false", &token(0))]);
         let rolled = roll_at(
             &agent(),
-            newer.base(),
+            &Address::try_from(&url(newer.base())).unwrap(),
             &credential(),
             TOKEN_ID,
             &declaration(None),
         )
-        .unwrap()
         .unwrap();
         let requests = newer.finish();
+        assert_eq!(requests.len(), 1);
         assert_eq!(
-            requests[1].line,
+            requests[0].line,
             "POST /api/v4/users/tokens/rotate HTTP/1.1"
         );
-        assert_eq!(requests[1].body, format!(r#"{{"token_id":"{TOKEN_ID}"}}"#));
+        assert_eq!(requests[0].body, format!(r#"{{"token_id":"{TOKEN_ID}"}}"#));
         assert_eq!(rolled.reference, TOKEN_ID);
     }
 
@@ -726,7 +709,7 @@ mod tests {
 
         let made = make_at(
             &agent(),
-            server.base(),
+            &Address::try_from(&url(server.base())).unwrap(),
             &credential(),
             &name(),
             &declaration(None),
@@ -763,9 +746,15 @@ mod tests {
             reply("200 OK", version, r#"{"id":"x"}"#),
         ]);
         let make = |declaration: &Declaration| {
-            make_at(&agent(), server.base(), &credential(), &name(), declaration)
-                .err()
-                .unwrap()
+            make_at(
+                &agent(),
+                &Address::try_from(&url(server.base())).unwrap(),
+                &credential(),
+                &name(),
+                declaration,
+            )
+            .err()
+            .unwrap()
         };
 
         let wrong_type = make(&declaration(None));
@@ -799,7 +788,11 @@ mod tests {
             "{bad_id:?}"
         );
         assert!(
-            matches!(person.cause(), RequestError::NotBot { username, .. } if username == "teapot"),
+            matches!(
+                person.cause(),
+                RequestError::Rule(rule)
+                    if rule.downcast_ref::<NotBot>().is_some_and(|rule| rule.username == "teapot")
+            ),
             "{person:?}"
         );
         assert!(
@@ -820,7 +813,12 @@ mod tests {
     fn a_ref_that_is_not_an_id_never_reaches_the_server() {
         let server = Server::start(Vec::<String>::new());
 
-        let ended = revoke_at(&agent(), server.base(), &credential(), "../users/me");
+        let ended = revoke_at(
+            &agent(),
+            &Address::try_from(&url(server.base())).unwrap(),
+            &credential(),
+            "../users/me",
+        );
 
         assert!(ended.is_err());
         assert!(server.finish().is_empty());

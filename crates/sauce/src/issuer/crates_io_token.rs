@@ -88,9 +88,7 @@ impl Plugin for CratesIoToken {
 }
 
 fn describe(name: &Name, declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings: Settings =
-        serde_json::from_value(serde_json::Value::Object(declaration.settings.clone()))
-            .map_err(SettingsError::Shape)?;
+    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
     if settings.scopes.is_empty() {
         return Err(SettingsError::NoScopes);
     }
@@ -131,7 +129,6 @@ fn describe(name: &Name, declaration: &Declaration) -> Result<Description, Setti
     Ok(Description {
         summary: format!("crates.io token, {reach}, {scopes}, {life}"),
         steps,
-        longest: None,
     })
 }
 

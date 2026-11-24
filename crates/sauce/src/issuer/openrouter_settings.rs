@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde_json::{Map, json};
 
 use super::{
-    Declaration, Description, Link, SecretSetting, http, openrouter_api::LONGEST_KEY, pkce,
+    Declaration, Description, Link, SecretSetting, http,
+    openrouter_api::{CHALLENGE_METHOD, challenge},
 };
 
 /// The page of OpenRouter where a person makes a key by hand.
@@ -196,7 +197,6 @@ impl Settings {
         Ok(Description {
             summary: format!("OpenRouter key, {limit}, {lifetime}"),
             steps,
-            longest: Some(LONGEST_KEY),
         })
     }
 
@@ -232,8 +232,8 @@ impl Settings {
     /// It takes only the expiries of [`EXPIRATIONS`], so the link asks for the longest one that is not longer than `days`, and the note says so when that is shorter.
     pub fn link(&self, name: &Name, days: Option<NonZeroU16>, verifier: Value) -> Link {
         let mut url = format!(
-            "{AUTH_PAGE}?code_challenge={}&code_challenge_method=S256&key_label={}",
-            pkce::challenge(&verifier),
+            "{AUTH_PAGE}?code_challenge={}&code_challenge_method={CHALLENGE_METHOD}&key_label={}",
+            challenge(&verifier),
             http::encode(name.as_str())
         );
         if let Some(limit) = self.limit {

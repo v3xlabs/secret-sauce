@@ -23,16 +23,15 @@ mod openrouter;
 mod openrouter_api;
 mod openrouter_settings;
 mod order;
-mod pkce;
 mod telegram_bot_token;
 mod timestamp;
 
 pub use check::Check;
 pub use declaration::{Declaration, SecretSetting};
 pub use http::RequestError;
-pub use input::{InputKey, Inputs, Role};
+pub use input::{Address, Input, InputKey, Inputs, Role};
 pub use make::{Link, Made, Plan, Redeemed};
-pub use order::{IssuerError, order};
+pub use order::{IssuerError, order, resolve};
 
 use std::fmt;
 
@@ -64,12 +63,18 @@ pub struct Description {
     pub summary: String,
     /// The steps that make the token by hand, in order.
     pub steps: Vec<String>,
-    /// The bytes of the longest token that the provider makes by API, which the declared bound must hold, for a plugin with a [`Plugin::credential`].
-    pub longest: Option<usize>,
+}
+
+/// Why a record can have no `ref`, with the page where a person changes or deletes the token.
+pub struct NoReference {
+    /// The reason, as a sentence.
+    pub reason: &'static str,
+    /// The page of the provider.
+    pub page: &'static str,
 }
 
 /// A request that asks an address what answers there, such as "Mattermost 11.10.0".
-pub type UrlCheck = fn(&Value) -> Result<String, RequestError>;
+pub type UrlCheck = fn(&Address) -> Result<String, RequestError>;
 
 /// The credential that makes, changes and revokes tokens, in the words of the provider.
 #[derive(Clone, Copy, Debug)]
@@ -155,6 +160,11 @@ pub trait Plugin: Sync {
         None
     }
 
+    /// The bytes of the longest token that the provider makes by API, which the declared bound must hold, for a plugin with a [`Plugin::credential`].
+    fn longest(&self) -> Option<usize> {
+        None
+    }
+
     /// Makes the token of secret `name` with `credential`, as the declaration says.
     ///
     /// `sauce` asks only a plugin that has a [`Plugin::credential`].
@@ -172,35 +182,49 @@ pub trait Plugin: Sync {
     }
 
     /// Whether the provider at the address of `inputs` can give a token a new value in place with [`Plugin::roll`], which `sauce rotate` says before it asks.
+    ///
+    /// This is the one probe of the provider for a roll, so [`Plugin::roll`] needs none.
     fn can_roll(&self, _inputs: &Inputs<'_>) -> Result<bool, RequestError> {
         Ok(false)
     }
 
-    /// Gives the token that `reference` finds a new value in place, which ends the old value at once, or `None` when the provider cannot, so that `sauce rotate` makes a new token instead.
+    /// Gives the token that `reference` finds a new value in place, which ends the old value at once.
     ///
-    /// `sauce` asks only a plugin that has a [`Plugin::credential`].
+    /// `sauce` asks only a plugin whose [`Plugin::can_roll`] said yes for the same inputs.
     fn roll(
         &self,
         _credential: &Value,
         _reference: &str,
         _declaration: &Declaration,
         _inputs: &Inputs<'_>,
-    ) -> Result<Option<Made>, RequestError> {
-        Ok(None)
+    ) -> Result<Made, RequestError> {
+        unreachable!(
+            "the {} plugin cannot roll a token, so sauce never asks it to",
+            self.r#type()
+        )
     }
 
-    /// A page of the provider where a person makes the token of secret `name` with no credential, or `None` when the provider has no such page.
+    /// Whether the plugin has a [`Plugin::link`], which `sauce set` asks before it builds one.
+    fn links(&self) -> bool {
+        false
+    }
+
+    /// A page of the provider where a person makes the token of secret `name` with no credential.
     ///
     /// The page shows a code, and [`Plugin::redeem`] turns the code into the token with the verifier of the [`Link`].
     /// The link is built with no network, from a declaration that `describe` passed.
     /// A plugin with a link has a [`Plugin::host`], and sends the code and the verifier there only.
-    fn link(&self, _name: &Name, _declaration: &Declaration, _inputs: &Inputs<'_>) -> Option<Link> {
-        None
+    /// `sauce` asks only a plugin whose [`Plugin::links`] is true.
+    fn link(&self, _name: &Name, _declaration: &Declaration, _inputs: &Inputs<'_>) -> Link {
+        unreachable!(
+            "the {} plugin has no link, so sauce never asks it for one",
+            self.r#type()
+        )
     }
 
     /// Turns the `code` that the page of a [`Plugin::link`] showed into the token, with the `verifier` of that link.
     ///
-    /// `sauce` asks only a plugin that gave a link.
+    /// `sauce` asks only a plugin whose [`Plugin::links`] is true.
     fn redeem(
         &self,
         _code: &Value,
@@ -218,17 +242,17 @@ pub trait Plugin: Sync {
         None
     }
 
-    /// Why a record of this plugin can have no `ref`, as a sentence for the errors of `sauce update` and `sauce revoke`, which name the [`Plugin::keys_page`] where a person changes or deletes such a token; `None` when `sauce set` with a check records a `ref`.
+    /// Why a record of this plugin can have no `ref`, and the page where a person changes or deletes such a token, for the errors of `sauce update` and `sauce revoke`; `None` when `sauce set` with a check records a `ref`.
     ///
     /// A provider that names no token in its replies to `check` and `redeem` gives a reason, and then a new `sauce set` cannot help, so the reason gives no such advice.
-    fn no_reference(&self) -> Option<&'static str> {
+    fn no_reference(&self) -> Option<NoReference> {
         None
     }
 
     /// How `sauce update` brings a token to a changed declaration.
     ///
     /// `renew` is whether `days` differs from the lifetime that the facts of the token show.
-    /// A provider that fixes the expiry of a token when it makes the token plans [`Plan::New`] with `renew`.
+    /// A provider that changes the token in place plans [`Plan::Api`] with `renew`, and one that fixes the expiry of a token when it makes the token plans [`Plan::New`] with `renew`.
     fn plan(&self, _renew: bool) -> Plan {
         Plan::New(format!("{} cannot update in place", self.r#type()))
     }

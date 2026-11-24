@@ -15,10 +15,10 @@ use serde_json::json;
 
 use super::{
     Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Link, Made,
-    Plan, Plugin, Redeemed, RequestError, Role, http,
-    openrouter_api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash},
+    NoReference, Plan, Plugin, Redeemed, RequestError, Role,
+    http::agent,
+    openrouter_api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash, LONGEST_KEY, verifier},
     openrouter_settings::Settings,
-    pkce,
     timestamp::{self, later},
 };
 
@@ -89,12 +89,19 @@ impl Plugin for OpenRouterKey {
         Some(CREDENTIAL)
     }
 
+    fn longest(&self) -> Option<usize> {
+        Some(LONGEST_KEY)
+    }
+
     fn keys_page(&self) -> Option<&'static str> {
         Some(KEYS_PAGE)
     }
 
-    fn no_reference(&self) -> Option<&'static str> {
-        Some(NO_REFERENCE)
+    fn no_reference(&self) -> Option<NoReference> {
+        Some(NoReference {
+            reason: NO_REFERENCE,
+            page: KEYS_PAGE,
+        })
     }
 
     fn make(
@@ -107,8 +114,12 @@ impl Plugin for OpenRouterKey {
         make_at(&agent(), BASE, credential, name, declaration)
     }
 
-    fn link(&self, name: &Name, declaration: &Declaration, _: &Inputs<'_>) -> Option<Link> {
-        Some(Settings::checked(declaration).link(name, declaration.days, pkce::verifier()))
+    fn links(&self) -> bool {
+        true
+    }
+
+    fn link(&self, name: &Name, declaration: &Declaration, _: &Inputs<'_>) -> Link {
+        Settings::checked(declaration).link(name, declaration.days, verifier())
     }
 
     fn redeem(
@@ -127,7 +138,7 @@ impl Plugin for OpenRouterKey {
                 "OpenRouter sets the expiry of a key only when it makes the key",
             ))
         } else {
-            Plan::Api
+            Plan::Api { renew }
         }
     }
 
@@ -155,10 +166,6 @@ impl Plugin for OpenRouterKey {
     ) -> Result<(), RequestError> {
         revoke_at(&agent(), BASE, credential, reference)
     }
-}
-
-fn agent() -> ureq::Agent {
-    ureq::Agent::new_with_config(http::config().build())
 }
 
 fn inspect(value: &Value) -> Result<(), &'static str> {
@@ -227,9 +234,9 @@ fn update_at(
 ) -> Result<Option<Date>, RequestError> {
     let hash = KeyHash::try_from(reference)?;
     let body = Settings::checked(declaration).changes(name);
-    let updated = Api::new(agent, base).update(credential, &hash, &body)?;
+    let expires_at = Api::new(agent, base).update(credential, &hash, &body)?;
     // The key changed at OpenRouter now, so an expiry that does not parse must not hide that; the record keeps no date then.
-    Ok(updated.expires_at.as_deref().and_then(timestamp::date))
+    Ok(expires_at.as_deref().and_then(timestamp::date))
 }
 
 /// The end of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
@@ -281,9 +288,10 @@ mod tests {
 
     use super::{
         Check, Declaration, Inputs, OpenRouterKey, Plan, Plugin as _, RequestError, check_at,
-        inspect, make_at, pkce, redeem_at, revoke_at, update_at,
+        inspect, make_at, redeem_at, revoke_at, update_at,
     };
     use crate::issuer::http::testing::{Server, agent, reply};
+    use crate::issuer::openrouter_api::{challenge, verifier};
 
     const HASH: &str = "f01d52606dc8f0a8303a7b5cc3fa07109c2e346cec7c0a16b40de462992ce943";
     const CREDENTIAL: &str = concat!(
@@ -504,7 +512,7 @@ mod tests {
             ),
         ]);
         let base = format!("{}/api/v1", server.base());
-        let verifier = pkce::verifier();
+        let verifier = verifier();
 
         let redeemed = redeem_at(&agent(), &base, &key("auth_code_abc123"), &verifier).unwrap();
 
@@ -547,7 +555,7 @@ mod tests {
         ]);
         let base = format!("{}/api/v1", server.base());
 
-        let redeemed = redeem_at(&agent(), &base, &key("code"), &pkce::verifier()).unwrap();
+        let redeemed = redeem_at(&agent(), &base, &key("code"), &verifier()).unwrap();
 
         server.finish();
         assert_eq!(redeemed.expires.unwrap(), None);
@@ -564,7 +572,7 @@ mod tests {
         ]);
         let base = format!("{}/api/v1", server.base());
 
-        let redeemed = redeem_at(&agent(), &base, &key("code"), &pkce::verifier()).unwrap();
+        let redeemed = redeem_at(&agent(), &base, &key("code"), &verifier()).unwrap();
 
         server.finish();
         assert_eq!(redeemed.value.expose(), MADE.as_bytes());
@@ -582,11 +590,9 @@ mod tests {
     fn the_link_carries_the_challenge_of_the_verifier_that_it_gives() {
         let declaration = declaration(json!({ "limit": 25, "days": 30 }));
 
-        let link = OpenRouterKey
-            .link(&name(), &declaration, &Inputs::default())
-            .unwrap();
+        let link = OpenRouterKey.link(&name(), &declaration, &Inputs::default());
 
-        let challenge = pkce::challenge(&link.verifier);
+        let challenge = challenge(&link.verifier);
         assert_eq!(
             link.url,
             format!(
@@ -597,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_new_expiry_is_a_new_key_and_the_rest_changes_in_place() {
-        assert_eq!(OpenRouterKey.plan(false), Plan::Api);
+        assert_eq!(OpenRouterKey.plan(false), Plan::Api { renew: false });
         assert!(matches!(OpenRouterKey.plan(true), Plan::New(_)));
     }
 

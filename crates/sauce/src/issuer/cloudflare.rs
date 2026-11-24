@@ -13,7 +13,7 @@ use super::{
     Plugin, RequestError, Role,
     cloudflare_api::{Api, BASE, HOST, LONGEST_TOKEN, TokenId, Verified},
     cloudflare_settings::Settings,
-    http,
+    http::agent,
     timestamp::{self, later},
 };
 
@@ -89,6 +89,10 @@ impl Plugin for CloudflareToken {
         Some(CREDENTIAL)
     }
 
+    fn longest(&self) -> Option<usize> {
+        Some(LONGEST_TOKEN)
+    }
+
     fn make(
         &self,
         credential: &Value,
@@ -99,8 +103,8 @@ impl Plugin for CloudflareToken {
         make_at(&agent(), BASE, credential, name, declaration)
     }
 
-    fn plan(&self, _renew: bool) -> Plan {
-        Plan::Api
+    fn plan(&self, renew: bool) -> Plan {
+        Plan::Api { renew }
     }
 
     fn update(
@@ -131,10 +135,6 @@ impl Plugin for CloudflareToken {
     ) -> Result<(), RequestError> {
         revoke_at(&agent(), BASE, credential, reference)
     }
-}
-
-fn agent() -> ureq::Agent {
-    ureq::Agent::new_with_config(http::config().build())
 }
 
 /// The characters of a token, which has no whitespace.
@@ -255,7 +255,10 @@ mod tests {
     use super::{
         Check, Declaration, RequestError, check_at, inspect, make_at, revoke_at, update_at,
     };
-    use crate::issuer::http::testing::{Server, agent, reply};
+    use crate::issuer::{
+        cloudflare_settings::NoPermission,
+        http::testing::{Server, agent, reply},
+    };
 
     const ZONE: &str = "023e105f4ecef8ad9ca31a8372d0c353";
     const OTHER_ZONE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -385,10 +388,13 @@ mod tests {
         let result = make_at(&agent(), &base, &credential(), &name(), &declaration);
 
         assert_eq!(server.finish().len(), 1);
-        let Err(RequestError::Permission { name, .. }) = result else {
+        let Err(RequestError::Rule(rule)) = result else {
             panic!("Cloudflare has no Teapot Write group");
         };
-        assert_eq!(name, "Teapot Write");
+        let missing = rule
+            .downcast_ref::<NoPermission>()
+            .expect("the rule is the lookup of a permission");
+        assert_eq!(missing.name, "Teapot Write");
     }
 
     #[test]

@@ -8,17 +8,18 @@ use std::{
 use sauce::format::{self, Facts, Issuer, Name, NameError, Value};
 
 use crate::{
-    check,
+    address,
     color::Color,
-    credential, gpg,
+    credential::{self, Resolved},
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
-        self, Plugin, RequestError,
+        self, NoReference, Plugin, RequestError,
         input::{self, InputError, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError},
     publish::{self, Lock, PublishError},
-    say::{self, Mark, Paint, Request, Say},
+    say::{Mark, Paint, Request, Say},
     spinner::Step,
 };
 
@@ -96,14 +97,8 @@ pub enum RevokeError {
         path: PathBuf,
         unlink: io::Error,
     },
-    #[error(
-        "{name} was not sent to {host}: {change}\nhint: run sauce set {name} to record the new address"
-    )]
-    Moved {
-        name: Name,
-        host: String,
-        change: String,
-    },
+    #[error(transparent)]
+    Moved(#[from] address::Refused),
     #[error("cannot revoke the token of {name}: {source}")]
     Request {
         name: Name,
@@ -121,13 +116,13 @@ pub enum RevokeError {
 impl RevokeError {
     /// The error for a record with no `ref`, with the reason and the page that the plugin gives when `sauce set` cannot help.
     fn unreferenced(name: &Name, plugin: &dyn Plugin) -> Self {
-        match (plugin.no_reference(), plugin.keys_page()) {
-            (Some(reason), Some(page)) => Self::Unreferenced {
+        match plugin.no_reference() {
+            Some(NoReference { reason, page }) => Self::Unreferenced {
                 name: name.clone(),
                 reason,
                 page,
             },
-            _ => Self::NoReference(name.clone()),
+            None => Self::NoReference(name.clone()),
         }
     }
 }
@@ -168,7 +163,7 @@ pub fn revoke(
     let plugin = plugin_of(&name, &record)?;
     let opened = match &secret.definition.issuer {
         Some(declaration) if declaration.r#type == plugin.r#type() => {
-            input::open(&secrets, root, &admin, &name, declaration)?
+            input::open(&secrets, root, &admin, &name)?
         }
         _ => Opened::default(),
     };
@@ -184,30 +179,38 @@ pub fn revoke(
         .ok_or_else(|| RevokeError::unreferenced(&name, plugin))?;
     let err = &say.err;
     if let Some(moved) = opened.moved(Some(&record))
-        && !check::confirm_moved(err, &name, &moved, plugin, &host, "revoke")
+        && !address::confirm(err, &name, &moved, plugin, &host, "revoke")
             .map_err(RevokeError::Prompt)?
     {
-        return Err(RevokeError::Moved {
-            change: moved.to_string(),
-            name,
-            host,
-        });
+        return Err(address::Refused::new(&name, &moved, host).into());
     }
     if !previous {
         warn(err, &secret.machines, plugin, &host);
     }
-    let asked = if credential::declared(plugin, &inputs).is_some() {
-        None
-    } else {
-        let Some(asked) = ask_credential(&say, plugin, &host, &name)? else {
+    let purpose = format!(
+        " to {} {}",
+        err.paint(Color::Red, "revoke"),
+        err.name(name.as_str())
+    );
+    let resolved = credential::resolve(
+        err,
+        plugin,
+        &inputs,
+        &host,
+        "Revoke",
+        &purpose,
+        "Enter to cancel",
+    )
+    .map_err(RevokeError::Prompt)?;
+    let credential = match &resolved {
+        Resolved::Declared(credential) => *credential,
+        Resolved::Asked(credential) => credential,
+        Resolved::NoTerminal => return Err(RevokeError::NoCredentialGiven(host)),
+        Resolved::Cancelled => {
+            credential::cancelled(&say.out);
             return Ok(());
-        };
-        Some(asked)
+        }
     };
-    let credential = asked
-        .as_ref()
-        .or_else(|| credential::declared(plugin, &inputs))
-        .expect("the declaration names a credential, or the user gave one");
     let lock = lock(root, &path, &text)?;
     // The record with no `ref` is ready before the request, which cannot be undone.
     let staged = if previous {
@@ -273,33 +276,6 @@ fn plugin_of(name: &Name, record: &Issuer) -> Result<&'static dyn Plugin, Revoke
         });
     }
     Ok(plugin)
-}
-
-/// Asks for the credential that revokes the token of `name` at `host`, and gives `None` after Enter, which cancels.
-fn ask_credential(
-    say: &Say,
-    plugin: &dyn Plugin,
-    host: &str,
-    name: &Name,
-) -> Result<Option<Value>, RevokeError> {
-    let err = &say.err;
-    let purpose = format!(
-        " to {} {}",
-        err.paint(Color::Red, "revoke"),
-        err.name(name.as_str())
-    );
-    let asked = credential::ask(err, plugin, host, "Revoke", &purpose, "Enter to cancel")
-        .map_err(RevokeError::Prompt)?;
-    if asked.is_none() {
-        if !say::terminal() {
-            return Err(RevokeError::NoCredentialGiven(host.to_owned()));
-        }
-        println!(
-            "{} Cancelled. Nothing was sent.",
-            say.out.mark(Mark::Skipped)
-        );
-    }
-    Ok(asked)
 }
 
 /// The text of the file of `name`.

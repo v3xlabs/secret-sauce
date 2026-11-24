@@ -1,5 +1,6 @@
 use std::{fmt::Write as _, time::Duration};
 
+use sauce::format::Value;
 use serde::Deserialize;
 use serde_json::error::Category;
 use ureq::{config::ConfigBuilder, typestate::AgentScope};
@@ -56,25 +57,27 @@ pub enum RequestError {
     /// A `ref` of the issuer fact that is not what the provider gives, which sauce does not send in a URL.
     #[error("{reference:?} is not a token ID of {host}; sauce sent nothing")]
     Reference { host: String, reference: String },
-    /// The account that the declaration names as a bot is a person, so the provider would make a token that acts as that person.
-    ///
-    /// `username` is the bot that the declaration names, never a name from a reply.
-    #[error("{username} is a person at {host}, not a bot; sauce makes tokens only for bots")]
-    NotBot { host: String, username: String },
     /// The declaration has a `days` whose expiry ends after the year 9999, which no fact can write, and which `describe` refuses first.
     #[error(
         "an expiry of {days} days for {host} ends after the year 9999; sauce cannot store that date"
     )]
     Days { host: String, days: u16 },
-    /// The provider has no permission of the name that the declaration asks for.
-    #[error("{host} has no permission named {name:?}")]
-    Permission { host: String, name: String },
+    /// A rule of the plugin stopped the request before sauce sent anything that changes a token, such as a bot that is a person.
+    ///
+    /// The plugin defines the error, which carries only what the declaration says, never a value of a reply.
+    #[error(transparent)]
+    Rule(Box<dyn std::error::Error + Send + Sync>),
     /// A request that reads failed before the request that changes a token, such as the lookup of the user that owns it.
     #[error("{0}; sauce sent nothing that changes the token")]
     Unsent(Box<RequestError>),
 }
 
 impl RequestError {
+    /// A rule of the plugin that stopped the request, with the error of the plugin as its message.
+    pub fn rule(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Rule(Box::new(error))
+    }
+
     /// `self`, which a request that reads failed with before the request that changes a token, so the provider changed nothing.
     pub fn unsent(self) -> Self {
         Self::Unsent(Box::new(self))
@@ -102,11 +105,7 @@ impl RequestError {
             Self::Refused { status, .. } | Self::Status { status, .. } => {
                 (400..500).contains(status)
             }
-            Self::Reference { .. }
-            | Self::NotBot { .. }
-            | Self::Days { .. }
-            | Self::Permission { .. }
-            | Self::Unsent(_) => true,
+            Self::Reference { .. } | Self::Days { .. } | Self::Rule(_) | Self::Unsent(_) => true,
             Self::Reply { .. } | Self::Expiry { .. } => false,
         }
     }
@@ -148,12 +147,44 @@ impl From<&serde_json::Error> for Fault {
 /// The configuration of an agent that follows no redirect and uses no proxy, so that a value goes only to the host of its request, and that gives every status as a reply.
 ///
 /// A proxy from the environment would see the token of a request to a loopback address in plain HTTP.
-pub fn config() -> ConfigBuilder<AgentScope> {
+fn config() -> ConfigBuilder<AgentScope> {
     ureq::Agent::config_builder()
         .proxy(None)
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
+}
+
+/// The agent of a plugin, with the configuration of [`config`].
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(config().build())
+}
+
+/// The value of the `Authorization` header that sends `secret` as a bearer token.
+pub fn bearer(secret: &Value) -> String {
+    format!("Bearer {}", String::from_utf8_lossy(secret.expose()))
+}
+
+/// The error for a request to `host` that failed before its reply was whole.
+pub fn reach(host: &str, source: ureq::Error) -> RequestError {
+    RequestError::Reach {
+        host: host.to_owned(),
+        source,
+    }
+}
+
+/// The status and the body of `reply` from `host`, or why they did not arrive.
+pub fn read(
+    host: &str,
+    reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(u16, String), RequestError> {
+    let mut reply = reply.map_err(|source| reach(host, source))?;
+    let status = reply.status().as_u16();
+    let body = reply
+        .body_mut()
+        .read_to_string()
+        .map_err(|source| reach(host, source))?;
+    Ok((status, body))
 }
 
 /// Percent-encodes every byte but the unreserved characters of RFC 3986, for a query value.
@@ -214,7 +245,7 @@ pub mod testing {
         time::{Duration, Instant},
     };
 
-    use super::config;
+    pub use super::agent;
 
     /// How long the test server waits for each request, so that a request that goes elsewhere or never comes fails the test and does not hang it.
     const WAIT: Duration = Duration::from_secs(10);
@@ -276,11 +307,6 @@ pub mod testing {
         pub fn finish(self) -> Vec<Request> {
             self.thread.join().unwrap()
         }
-    }
-
-    /// The agent of a plugin, which reaches 127.0.0.1 because it uses no proxy.
-    pub fn agent() -> ureq::Agent {
-        ureq::Agent::new_with_config(config().build())
     }
 
     /// A reply of Cloudflare style: `status` such as `200 OK`, and `body` as JSON.

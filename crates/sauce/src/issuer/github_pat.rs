@@ -237,11 +237,7 @@ impl Plugin for GithubPat {
 
     /// GitHub answers 401 for a token that does not work, and gives the expiry of one that works in a header.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
-        check_at(
-            &ureq::Agent::new_with_config(http::config().build()),
-            USER,
-            value,
-        )
+        check_at(&http::agent(), USER, value)
     }
 }
 
@@ -253,9 +249,7 @@ fn describe(name: &Name, declaration: &Declaration) -> Result<Description, Setti
     {
         return Err(SettingsError::Null(key.clone()));
     }
-    let settings: Settings =
-        serde_json::from_value(serde_json::Value::Object(declaration.settings.clone()))
-            .map_err(SettingsError::Shape)?;
+    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
     if let Some(length) = settings
         .description
         .as_ref()
@@ -330,7 +324,6 @@ fn describe(name: &Name, declaration: &Declaration) -> Result<Description, Setti
     Ok(Description {
         summary: format!("fine-grained GitHub token, {owner}, {days} days"),
         steps,
-        longest: None,
     })
 }
 
@@ -354,19 +347,13 @@ fn inspect(value: &Value) -> Result<(), &'static str> {
 
 /// The check of [`GithubPat`] with `agent` at the address of `GET /user`, which only a test changes.
 fn check_at(agent: &ureq::Agent, user: &str, value: &Value) -> Result<Check, RequestError> {
-    let reach = |source| RequestError::Reach {
-        host: HOST.into(),
-        source,
-    };
-    let token = std::str::from_utf8(value.expose())
-        .expect("`inspect` passes only ASCII letters, digits and `_`");
     let mut reply = agent
         .get(user)
         .header("Accept", "application/vnd.github+json")
-        .header("Authorization", format!("Bearer {token}"))
+        .header("Authorization", http::bearer(value))
         .header("X-GitHub-Api-Version", API_VERSION)
         .call()
-        .map_err(reach)?;
+        .map_err(|source| http::reach(HOST, source))?;
     let status = reply.status().as_u16();
     match status {
         200 => {}
@@ -389,7 +376,10 @@ fn check_at(agent: &ureq::Agent, user: &str, value: &Value) -> Result<Check, Req
             })
         })
         .transpose()?;
-    let body = reply.body_mut().read_to_string().map_err(reach)?;
+    let body = reply
+        .body_mut()
+        .read_to_string()
+        .map_err(|source| http::reach(HOST, source))?;
     http::reply::<User>(HOST, REQUEST, status, &body)?;
     Ok(Check::Works {
         expires,

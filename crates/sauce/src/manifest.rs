@@ -11,7 +11,7 @@ use sauce::format::{self, Key, Name, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::issuer::{Declaration, IssuerError};
+use crate::issuer::{self, Declaration, Input, IssuerError};
 use crate::make::{LARGEST, Recipe};
 use crate::spinner::Step;
 
@@ -201,6 +201,12 @@ pub struct Secret<'a> {
     pub machines: Vec<&'a str>,
     /// The admins of those machines, then the machines.
     pub readers: Vec<Reader>,
+    /// The secrets that the issuer declaration refers to, at the keys that its plugin reads, from the check of the issuers.
+    ///
+    /// A reference to a secret that no machine declares is left out, which only a partial read allows.
+    pub inputs: Vec<Input>,
+    /// The place of the secret in the order of the check of the issuers, where each comes after the secrets it refers to.
+    pub rank: usize,
 }
 
 impl AdminRecipients {
@@ -525,6 +531,8 @@ impl Machines {
                             definition,
                             machines: vec![machine.as_str()],
                             readers: Vec::new(),
+                            inputs: Vec::new(),
+                            rank: 0,
                         });
                     }
                     Entry::Occupied(mut entry) => {
@@ -581,7 +589,13 @@ impl Machines {
             }
         }
         check_files(&secrets)?;
-        crate::issuer::order(&secrets, partial)?;
+        for (rank, (name, inputs)) in issuer::resolve(&secrets, partial)?.into_iter().enumerate() {
+            let secret = secrets
+                .get_mut(&name)
+                .expect("the check of the issuers names the secrets that it got");
+            secret.inputs = inputs;
+            secret.rank = rank;
+        }
         Ok(secrets)
     }
 }

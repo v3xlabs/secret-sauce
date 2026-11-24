@@ -14,8 +14,9 @@ use crate::{
     credential, gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
-        self, Check, Credential, Declaration, Inputs, Made, Plugin, Redeemed, RequestError, Role,
-        input::{self, Input},
+        self, Address, Check, Credential, Declaration, Inputs, Made, Plugin, Redeemed,
+        RequestError, Role,
+        input::{self, Input, InputError},
     },
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
@@ -164,6 +165,28 @@ impl SetError {
                 self,
                 Self::Check { .. } | Self::Make { .. } | Self::Redeem { .. }
             )
+    }
+}
+
+impl From<InputError> for SetError {
+    fn from(error: InputError) -> Self {
+        match error {
+            InputError::Missing { name, dependency } => Self::Missing { name, dependency },
+            InputError::Folder(error) => Self::Folder(error),
+            InputError::Read { path, source } => Self::Read { path, source },
+            InputError::Open(error) => Self::Open(error),
+            InputError::Role {
+                name,
+                dependency,
+                role,
+                problem,
+            } => Self::Input {
+                name,
+                dependency,
+                role,
+                problem,
+            },
+        }
     }
 }
 
@@ -361,15 +384,13 @@ impl Run<'_> {
             self.approve(name, change)?;
         }
 
-        let references = issuer
-            .map(|(_, declaration)| input::inputs(secrets, declaration))
-            .unwrap_or_default();
-        self.open_all(name, &references)?;
-        let versions = self.versions(&references);
+        let references = secret.inputs.as_slice();
+        self.open_all(name, references)?;
+        let versions = self.versions(references);
         if header {
-            self.header(name, issuer, &references);
+            self.header(name, issuer, references);
         }
-        let inputs = self.inputs(&references);
+        let inputs = self.inputs(references);
         let target = Target::new(self.root, &path, read.as_deref());
         let token = self.token(name, issuer, bound, &inputs, required_by, &target)?;
         let made = token.made(issuer.map(|(plugin, _)| plugin), &inputs);
@@ -455,7 +476,7 @@ impl Run<'_> {
         &self,
         name: &Name,
         issuer: Option<(&dyn Plugin, &Declaration)>,
-        references: &[Input<'_>],
+        references: &[Input],
     ) {
         let Some((plugin, declaration)) = issuer.filter(|_| self.terminal) else {
             return;
@@ -470,10 +491,10 @@ impl Run<'_> {
     }
 
     /// The values of the secrets of `references`, which [`Run::open_all`] opened.
-    fn inputs(&self, references: &[Input<'_>]) -> Inputs<'_> {
+    fn inputs(&self, references: &[Input]) -> Inputs<'_> {
         references
             .iter()
-            .map(|reference| (reference.key.key, &self.known[reference.secret].0))
+            .map(|reference| (reference.key.key, &self.known[&reference.secret].0))
             .collect()
     }
 
@@ -493,14 +514,16 @@ impl Run<'_> {
     }
 
     /// Opens each secret of `references` that this run did not write or open yet, which `name` needs, and checks each by its role before a plugin sees it.
-    fn open_all(&mut self, name: &Name, references: &[Input<'_>]) -> Result<(), SetError> {
+    fn open_all(&mut self, name: &Name, references: &[Input]) -> Result<(), SetError> {
+        let (secrets, root) = (self.secrets, self.root);
         for reference in references {
-            let dependency = reference.secret;
+            let dependency = &reference.secret;
             if !self.known.contains_key(dependency) {
-                let opened = self.open(name, dependency)?;
+                let text = input::load(secrets, root, name, dependency)?;
+                let opened = input::unlock(self.admin()?, &text, dependency)?;
                 self.known.insert(dependency.clone(), opened);
             }
-            check_input(
+            input::check(
                 name,
                 dependency,
                 reference.key.role,
@@ -523,33 +546,14 @@ impl Run<'_> {
         Ok((opened, readers))
     }
 
-    /// The value and the version of `dependency`, which `name` needs.
-    fn open(&mut self, name: &Name, dependency: &Name) -> Result<(Value, u32), SetError> {
-        let path = self.secrets[dependency].path(dependency, self.root)?;
-        let text = match format::load(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(SetError::Missing {
-                    name: name.clone(),
-                    dependency: dependency.clone(),
-                });
-            }
-            Err(source) => return Err(SetError::Read { path, source }),
-        };
-        let _step = Step::show(format!("Opening {dependency}…"));
-        let (value, facts) = self.admin()?.open(&text, dependency)?;
-        Ok((value, facts.version))
-    }
-
     /// The versions of the secrets of `references` that the facts of the token keep.
-    fn versions(&self, references: &[Input<'_>]) -> Vec<InputVersion> {
+    fn versions(&self, references: &[Input]) -> Vec<InputVersion> {
         references
             .iter()
-            .filter(|reference| reference.key.role.kept())
-            .map(|reference| {
-                let secret = reference.secret;
-                InputVersion::new(reference.key.key, secret.clone(), self.known[secret].1)
-                    .expect("the key of a built-in plugin is a valid input key")
+            .filter_map(|reference| {
+                reference
+                    .key
+                    .recorded(&reference.secret, self.known[&reference.secret].1)
             })
             .collect()
     }
@@ -655,17 +659,21 @@ impl Run<'_> {
             let Some(check) = plugin.check_url() else {
                 continue;
             };
+            let address = Address::try_from(value).map_err(|problem| SetError::Shape {
+                name: name.clone(),
+                problem,
+            })?;
             let request = Request::start(
                 err,
                 format!(
                     "Checking {} at {}",
                     err.name(name.as_str()),
-                    err.host(plugin, input::host_of(value))
+                    err.host(plugin, address.host())
                 ),
             );
             found = Some(
                 request
-                    .end(check(value))
+                    .end(check(&address))
                     .map_err(|source| SetError::Check {
                         name: name.clone(),
                         source,
@@ -775,7 +783,7 @@ impl Run<'_> {
             credential
         } else {
             // Enter leads to the next step of `offer`, which is the link when the plugin has one.
-            let skip = if plugin.link(name, declaration, inputs).is_some() {
+            let skip = if plugin.links() {
                 "Enter for the link"
             } else {
                 "Enter for manual steps"
@@ -824,9 +832,10 @@ impl Run<'_> {
         inputs: &Inputs<'_>,
         target: &Target<'_>,
     ) -> Result<Option<(Redeemed, Lock)>, SetError> {
-        let Some(link) = plugin.link(name, declaration, inputs) else {
+        if !plugin.links() {
             return Ok(None);
-        };
+        }
+        let link = plugin.link(name, declaration, inputs);
         let host = plugin
             .host(inputs)
             .expect("a plugin with a link has a host");
@@ -1005,14 +1014,9 @@ fn make_hint(name: &Name, credential: Option<&Credential>, source: &RequestError
 /// Whether the issuer declaration of `name` refers to `dependency`.
 fn refers_to(secrets: &BTreeMap<Name, Secret<'_>>, name: &Name, dependency: &Name) -> bool {
     secrets[name]
-        .definition
-        .issuer
-        .as_ref()
-        .is_some_and(|declaration| {
-            input::inputs(secrets, declaration)
-                .iter()
-                .any(|input| input.secret == dependency)
-        })
+        .inputs
+        .iter()
+        .any(|input| input.secret == *dependency)
 }
 
 /// Prints the line that names `name` and what its token is: `name  Cloudflare token, 1 zone, DNS Write, 90 days`.
@@ -1060,16 +1064,6 @@ pub fn check_value(
         plugin.inspect(value).map_err(shape)?;
     }
     Ok(())
-}
-
-/// Checks the value of `dependency`, which `name` reads in `role`, before the plugin of `name` sees it, by its shape with no network.
-fn check_input(name: &Name, dependency: &Name, role: Role, value: &Value) -> Result<(), SetError> {
-    role.inspect(value).map_err(|problem| SetError::Input {
-        name: name.clone(),
-        dependency: dependency.clone(),
-        role,
-        problem,
-    })
 }
 
 /// Puts `text` in place of the file of `target` under `lock`, or under a new lock, which writes nothing when the file no longer holds the text that was read.
