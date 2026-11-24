@@ -277,9 +277,13 @@ Answer `y` to open one, press Enter to skip it, or enter `q` to stop without ope
 Edits you already saved still apply.
 
 `sauce edit` writes the value to a file with mode 0600, in a folder of its own in `$XDG_RUNTIME_DIR`, and removes the folder when the editor closes.
-It refuses to start when that folder is not in memory.
-Use an editor that does not persist value contents or print them outside its editor view.
-Turn off swap, backup, and undo files that the editor may keep outside the runtime folder.
+It refuses to start when that folder can reach disk, or when another user can change `$XDG_RUNTIME_DIR` or a folder above it.
+Only a ramfs or a tmpfs mounted with `noswap` passes, because any other tmpfs can go to swap, and swap that is in memory today, such as zram, can write back to disk.
+The `/run/user` tmpfs of most desktops has no `noswap`, so mount a ramfs or a `noswap` tmpfs that you own and point `XDG_RUNTIME_DIR` at it for the edit.
+
+When the first word of `$EDITOR` is `vim` or `nvim`, by its file name, and `$EDITOR` has no quote, `sauce` starts the editor with no swap file, no backup, no undo file, no `patchmode` file and no viminfo or shada file, so a vimrc that keeps them in your home folder does not get the value.
+An `$EDITOR` with a quote or that starts with a variable assignment, such as `VIM=/opt/vim vim`, a wrapper script and any other editor get no options from `sauce`.
+Turn off the swap, backup, undo and history files that such an editor keeps outside the runtime folder.
 
 Remove the file of a secret after you remove its declaration from Nix, such as the made-up `old/api-token` here.
 

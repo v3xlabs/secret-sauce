@@ -1279,6 +1279,7 @@ dependencies = [
  "dialoguer",
  "ed25519-dalek",
  "hkdf",
+ "libc",
  "rand",
  "rpassword",
  "serde",

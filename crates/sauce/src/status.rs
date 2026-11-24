@@ -158,8 +158,8 @@ impl<'a> Evaluator<'a> {
             return Findings::of(problems);
         };
         self.tried += 1;
-        let facts = match admin.open_facts(text, name) {
-            Ok(facts) => facts,
+        let facts = match admin.open(text, name) {
+            Ok((_, facts)) => facts,
             Err(error) => {
                 if let OpenError::NotAReader { from, .. } = error {
                     self.inaccessible += 1;

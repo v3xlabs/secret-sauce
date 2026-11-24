@@ -212,17 +212,6 @@ pub fn read(text: &str, name: &Name, opener: Opener<'_>) -> Result<(Value, Facts
     Ok((Value::from(value.to_vec()), facts))
 }
 
-/// Opens a file with one private key and gives its facts only.
-///
-/// The value is never decrypted, so a file whose `value` does not open still gives its facts.
-/// `name` is the name of the secret that the caller expects in this file.
-pub fn read_facts(text: &str, name: &Name, opener: Opener<'_>) -> Result<Facts, ReadError> {
-    let (file, keys) = unlock(text, name, opener)?;
-    let facts =
-        seal::open(&keys.facts, &associated_data(&file), &file.facts).ok_or(ReadError::Decrypt)?;
-    parse_facts(seal::unpad(&facts).ok_or(ReadError::Padding)?)
-}
-
 /// Parses a file, checks its name, and finds the keys that the private key unwraps.
 fn unlock(text: &str, name: &Name, opener: Opener<'_>) -> Result<(File, Keys), ReadError> {
     let file = File::parse(text)?;

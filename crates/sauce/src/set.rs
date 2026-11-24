@@ -11,6 +11,7 @@ use crate::{
     identity::{Admin, IdentityError, OpenError},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError},
+    publish::{self, PublishError, Update},
     readers::{self, ReaderChange},
     spinner::Step,
 };
@@ -51,12 +52,8 @@ pub enum SetError {
     Empty,
     #[error(transparent)]
     Encrypt(#[from] format::WriteError),
-    #[error("cannot write {}: {source}", path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Publish(#[from] PublishError),
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -94,16 +91,20 @@ pub fn set(
         Err(source) => return Err(SetError::Recipe { name, source }),
     };
     let path = secret.path(&name, root)?;
-    let old = match format::load(&path) {
-        Ok(text) => {
-            let _step = Step::show(format!("Opening {name}…"));
-            let opened = Admin::find(identity)?.open(&text, &name)?;
-            // `open` authenticates the readers of the file, so an admin wrote this list.
-            let (_, readers) = format::look(&text).expect("`open` parsed the same text");
-            Some((opened, readers))
-        }
+    let read = match format::load(&path) {
+        Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(source) => return Err(SetError::Read { path, source }),
+    };
+    let old = match &read {
+        Some(text) => {
+            let _step = Step::show(format!("Opening {name}…"));
+            let opened = Admin::find(identity)?.open(text, &name)?;
+            // `open` authenticates the readers of the file, so an admin wrote this list.
+            let (_, readers) = format::look(text).expect("`open` parsed the same text");
+            Some((opened, readers))
+        }
+        None => None,
     };
     let reader_change = old
         .as_ref()
@@ -153,10 +154,13 @@ pub fn set(
     };
     let step = Step::show(format!("Encrypting {name}…"));
     let text = format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?;
-    generate::save(&path, &text).map_err(|source| SetError::Write {
-        path: path.clone(),
-        source,
-    })?;
+    let update = Update {
+        path: &path,
+        read: read.as_deref(),
+        text,
+        public: None,
+    };
+    publish::publish(root, &[update])?;
     drop(step);
     println!("set {name}, version {}", facts.version);
     if revoke {

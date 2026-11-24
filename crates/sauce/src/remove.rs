@@ -5,10 +5,12 @@ use std::{
 };
 
 use sauce::format::{self, Name, NameError};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     files::{declared_files, sauce_files},
     manifest::{FolderError, Machines, RuleError, checked_path},
+    publish::{self, PublishError},
     rotate::{confirm, matches},
 };
 
@@ -51,12 +53,16 @@ pub enum RemoveError {
         #[source]
         source: io::Error,
     },
+    #[error(transparent)]
+    Lock(#[from] PublishError),
 }
 
 struct Leftover {
     name: Name,
     path: PathBuf,
     shown: String,
+    /// The SHA-256 of the text of the file when `sauce remove` listed it.
+    digest: [u8; 32],
 }
 
 impl Leftover {
@@ -68,15 +74,14 @@ impl Leftover {
         format!("{} ({})", self.name, self.shown)
     }
 
-    /// Checks the folders and the file, then the folders again, and deletes the file right after.
+    /// Under the lock of [`publish::lock`], checks the folders, then that the file still holds the text that was listed, then the folders again, and deletes the file right after.
     /// A folder swapped after the last check is the limit that `checked_path` names.
     fn delete(&self, root: &Path) -> Result<(), RemoveError> {
+        let _lock = publish::lock(root)?;
         checked_path(&self.name, self.file(root), root)?;
         let same = fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_file())
             && format::load(&self.path)
-                .ok()
-                .and_then(|text| format::look(&text).ok())
-                .is_some_and(|(name, _)| name == self.name);
+                .is_ok_and(|text| <[u8; 32]>::from(Sha256::digest(text)) == self.digest);
         if !same {
             return Err(RemoveError::Changed(self.name.clone()));
         }
@@ -127,7 +132,10 @@ pub fn remove(
     }
     let mut leftovers = Vec::new();
     for path in files.into_iter().filter(|path| !declared.contains(path)) {
-        let Ok(Ok((name, _))) = format::load(&path).map(|text| format::look(&text)) else {
+        let Ok(text) = format::load(&path) else {
+            continue;
+        };
+        let Ok((name, _)) = format::look(&text) else {
             continue;
         };
         if !matches(pattern, name.as_str()) || secrets.contains_key(&name) {
@@ -138,6 +146,7 @@ pub fn remove(
             path: checked_path(&name, file, root)?,
             shown: file.display().to_string(),
             name,
+            digest: Sha256::digest(&text).into(),
         });
     }
     if leftovers.is_empty() {

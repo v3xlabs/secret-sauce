@@ -1,10 +1,8 @@
 use std::{
-    fs::{self, OpenOptions},
     io::{self, BufRead as _, IsTerminal as _, Write as _},
     path::{Path, PathBuf},
 };
 
-use rand::{RngCore as _, rngs::OsRng};
 use sauce::format::{self, Date, Facts, Name, Reader};
 
 use crate::{
@@ -13,6 +11,7 @@ use crate::{
     identity::{Admin, IdentityError, OpenError},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
+    publish::{self, PublishError, Update, public_path},
     readers::{self, ReaderChange},
     spinner,
 };
@@ -53,12 +52,8 @@ pub enum GenerateError {
         #[source]
         source: Box<format::WriteError>,
     },
-    #[error("cannot write {}: {source}", path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Publish(#[from] PublishError),
     #[error("cannot ask on the terminal: {0}")]
     Prompt(#[source] io::Error),
     #[error("reader changes not approved; no files changed")]
@@ -157,52 +152,49 @@ pub fn generate(
     {
         return Err(GenerateError::NotConfirmed);
     }
-    apply(creations, changes, &unset, root, identity, palette)
+    apply(&creations, &changes, &unset, root, identity, palette)
 }
 
 fn apply(
-    creations: Vec<Creation<'_>>,
-    changes: Vec<Change<'_>>,
+    creations: &[Creation<'_>],
+    changes: &[Change<'_>],
     unset: &[&Name],
     root: &Path,
     identity: Option<&Path>,
     palette: Palette,
 ) -> Result<(), GenerateError> {
     let step = spinner::Step::secrets("Encrypting", creations.len() + changes.len());
-    let created_count = creations.len();
-    let mut created = Vec::with_capacity(created_count);
-    for Creation {
-        name,
-        secret,
-        path,
-        recipe,
-    } in creations
-    {
-        let made = recipe.make();
+    let mut updates = Vec::with_capacity(creations.len() + changes.len());
+    for creation in creations {
+        let made = creation.recipe.make();
         let facts = Facts {
             version: 1,
             set: Date::today(),
             issued: None,
             expires: None,
-            generator: secret.definition.digest(),
+            generator: creation.secret.definition.digest(),
             formerly: Vec::new(),
             revoke: false,
         };
         let text = format::write(
-            name,
+            creation.name,
             &made.value,
             &facts,
-            secret.definition.bound(Some(&recipe)),
-            &secret.readers,
+            creation.secret.definition.bound(Some(&creation.recipe)),
+            &creation.secret.readers,
             gpg::wrap,
         )
         .map_err(|source| GenerateError::Encrypt {
-            name: name.clone(),
+            name: creation.name.clone(),
             source: Box::new(source),
         })?;
-        created.push((name, path, text, made.public));
+        updates.push(Update {
+            path: &creation.path,
+            read: None,
+            text,
+            public: made.public.map(|public| public + "\n"),
+        });
     }
-    let mut reencrypted = Vec::with_capacity(changes.len());
     if !changes.is_empty() {
         let admin = Admin::find(identity)?;
         for change in changes {
@@ -226,45 +218,27 @@ fn apply(
                 name: change.name.clone(),
                 source: Box::new(source),
             })?;
-            reencrypted.push((change.name, change.path, text));
+            updates.push(Update {
+                path: &change.path,
+                read: Some(&change.text),
+                text,
+                public: None,
+            });
         }
     }
 
     drop(step);
-    for (name, path, text, public) in created {
-        // The public half goes first, so that a failed write leaves no private key without it.
-        let sidecar = if let Some(public) = public {
-            let sidecar = public_path(&path);
-            save(&sidecar, &format!("{public}\n")).map_err(|source| GenerateError::Write {
-                path: sidecar.clone(),
-                source,
-            })?;
-            Some(sidecar)
-        } else {
-            None
-        };
-        save(&path, &text).map_err(|source| GenerateError::Write {
-            path: path.clone(),
-            source,
-        })?;
-        print_created(name, sidecar.as_deref(), root, palette);
+    publish::publish(root, &updates)?;
+    for creation in creations {
+        let public =
+            matches!(creation.recipe, Recipe::Ed25519).then(|| public_path(&creation.path));
+        print_created(creation.name, public.as_deref(), root, palette);
     }
-    let reencrypted_count = reencrypted.len();
-    for (name, path, text) in reencrypted {
-        save(&path, &text).map_err(|source| GenerateError::Write {
-            path: path.clone(),
-            source,
-        })?;
-        print_reencrypted(name, palette);
+    for change in changes {
+        print_reencrypted(change.name, palette);
     }
-    summarize(created_count, reencrypted_count, unset, palette);
+    summarize(creations.len(), changes.len(), unset, palette);
     Ok(())
-}
-
-pub fn public_path(path: &Path) -> PathBuf {
-    let mut path = path.with_extension("");
-    path.set_extension("pub");
-    path
 }
 
 fn print_created(name: &Name, public: Option<&Path>, root: &Path, palette: Palette) {
@@ -345,37 +319,6 @@ pub fn ask(question: &str) -> io::Result<bool> {
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer)?;
     Ok(answer.trim() == "y")
-}
-
-/// Writes a file through a temporary file next to it, so that a failed write leaves the old file whole.
-pub fn save(path: &Path, text: &str) -> io::Result<()> {
-    fs::rename(stage(path, text)?, path)
-}
-
-/// Writes the text for `path` to a new file with a random name next to it, which a rename or a hard link then puts in place.
-///
-/// The file is created exclusively, so a file or symbolic link that is already at that name, maybe the staged file of another writer, stays as it is.
-pub fn stage(path: &Path, text: &str) -> io::Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut suffix = [0; 8];
-    OsRng
-        .try_fill_bytes(&mut suffix)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{:016x}.new", u64::from_ne_bytes(suffix)));
-    let temporary = PathBuf::from(temporary);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    if let Err(error) = file.write_all(text.as_bytes()) {
-        // The file has only part of the text, and nothing links to it yet.
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(temporary)
 }
 
 fn step<'a>(

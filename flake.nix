@@ -78,6 +78,27 @@
               installPhase = "touch $out";
             };
 
+          # Runs a command as root of a user namespace, in a new root where `/` is a tmpfs of its own and `/run` is a fresh ramfs of mode 0700.
+          # sauce edit accepts XDG_RUNTIME_DIR=/run there, because no other user owns or can write `/` or `/run`, which the `/` of the build sandbox does not give.
+          # RUN_FS=tmpfs gives `/run` a tmpfs that can swap.
+          # The command starts in the same folder, and `/nix`, the build folder, `/proc` and `/dev` are the ones of the build.
+          inRuntime = pkgs.writeShellScript "in-runtime" ''
+            exec ${pkgs.util-linux}/bin/unshare -rm ${pkgs.bash}/bin/bash -c '
+              set -e
+              root=$(mktemp -d)
+              mount -t tmpfs -o mode=755 tmpfs "$root"
+              mkdir "$root/nix" "$root/proc" "$root/dev" "$root/run"
+              mount --rbind /nix "$root/nix"
+              mount --rbind /proc "$root/proc"
+              mount --rbind /dev "$root/dev"
+              mount -t "''${RUN_FS:-ramfs}" -o mode=700 run "$root/run"
+              # The build folder comes after `/run`, so a build folder under `/run` stays visible.
+              mkdir -p "$root$NIX_BUILD_TOP"
+              mount --bind "$NIX_BUILD_TOP" "$root$NIX_BUILD_TOP"
+              exec ${pkgs.coreutils}/bin/chroot "$root" ${pkgs.bash}/bin/bash -c "cd \"\$1\" && shift && exec \"\$@\"" bash "$PWD" env XDG_RUNTIME_DIR=/run "$@"
+            ' bash "$@"
+          '';
+
           inherit (nixpkgs) lib;
 
           exampleFlake = (import ./example/flake.nix).outputs {
@@ -543,7 +564,12 @@
               '';
           generate =
             pkgs.runCommand "sauce-generate"
-              { nativeBuildInputs = [ self.packages.${pkgs.stdenv.hostPlatform.system}.sauce ]; }
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.util-linux
+                ];
+              }
               ''
                 mkdir checkout
                 cp -r ${self}/example checkout/
@@ -691,17 +717,16 @@
                 expect ""
 
                 # An edit that saves a certificate takes its date, a certificate that never ends clears it, and other text keeps it.
-                mkdir -m 700 /dev/shm/run
-                export XDG_RUNTIME_DIR=/dev/shm/run
+                on_ramfs() { ${inRuntime} "$@"; }
                 printf 'cat %s > "$1"\n' $certs/second.pem > certificate-editor
-                EDITOR="sh $PWD/certificate-editor" sauce edit ddclient/api-token $longFlags
+                on_ramfs env EDITOR="sh $PWD/certificate-editor" sauce edit ddclient/api-token $longFlags
                 expect 'expires: 2033-05-06'
                 echo 'printf changed > "$1"' > text-editor
-                EDITOR="sh $PWD/text-editor" sauce edit ddclient/api-token $longFlags
+                on_ramfs env EDITOR="sh $PWD/text-editor" sauce edit ddclient/api-token $longFlags
                 [[ $(sauce get ddclient/api-token --print $longFlags) == changed ]]
                 expect 'expires: 2033-05-06'
                 printf 'cat %s > "$1"\n' $certs/never.pem > never-editor
-                EDITOR="sh $PWD/never-editor" sauce edit ddclient/api-token $longFlags
+                on_ramfs env EDITOR="sh $PWD/never-editor" sauce edit ddclient/api-token $longFlags
                 expect ""
                 touch $out
               '';
@@ -827,20 +852,17 @@
                 grep -F hedgedoc/db-password error
                 diff before <(files)
 
-                mkdir -m 700 /dev/shm/run
-                export XDG_RUNTIME_DIR=/dev/shm/run
                 echo 'printf edited-token > "$1"' > editor
-                EDITOR="sh $PWD/editor" sauce edit ddclient/api-token $flags
+                ${inRuntime} bash -c 'EDITOR="sh $PWD/editor" sauce edit ddclient/api-token '"$flags"' && test -z "$(find /run -maxdepth 1 -name "sauce-edit-*")"'
                 [[ $(sauce get ddclient/api-token --print $flags) == edited-token ]]
                 sauce get ddclient/api-token $flags | grep -x 'note: API token for the DNS zone example.com, made in the dashboard of the DNS provider.'
-                [[ -z $(ls /dev/shm/run) ]]
 
                 # An inline key in the environment of sauce stays out of the editor that it starts.
                 cat > editor-env <<'EOF'
                 printf %s "''${SOPS_AGE_KEY-unset}" > seen
                 printf edited-token > "$1"
                 EOF
-                SOPS_AGE_KEY=not-a-key EDITOR="sh $PWD/editor-env" sauce edit ddclient/api-token $flags
+                SOPS_AGE_KEY=not-a-key ${inRuntime} env EDITOR="sh $PWD/editor-env" sauce edit ddclient/api-token $flags
                 [[ $(cat seen) == unset ]]
 
                 files > before
@@ -924,6 +946,147 @@
                   exit 1
                 fi
                 [[ $(sha256sum < "$TMPDIR/outside/session-secret.sauce.yaml") == "$sum" ]]
+                touch $out
+              '';
+          damaged =
+            pkgs.runCommand "sauce-damaged"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.python3
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                flags="--manifest ${manifests}"
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                sauce generate $flags
+                printf token | sauce set ddclient/api-token $flags
+                sauce status $flags | grep -x 'Nothing needs attention.'
+
+                # The first character of `value` changes and the file keeps its size, so only the tag of `value` tells.
+                file=example/secrets/hedgedoc/db-password.sauce.yaml
+                size=$(stat -c %s $file)
+                python -c 'import sys; from pathlib import Path; p = Path(sys.argv[1]); s = p.read_text(); i = s.index("\nvalue: ") + len("\nvalue: "); p.write_text(s[:i] + ("B" if s[i] == "A" else "A") + s[i + 1:])' $file
+                test "$(stat -c %s $file)" -eq "$size"
+
+                sauce status $flags > out || true
+                cat out
+                grep -E '^hedgedoc/db-password +cannot be opened: .*does not decrypt' out
+                sauce list $flags > out || true
+                cat out
+                grep -E '^hedgedoc/db-password .*⚠$' out
+                if sauce get hedgedoc/db-password $flags 2> out; then exit 1; fi
+                grep -F 'does not decrypt' out
+                touch $out
+              '';
+          writers =
+            pkgs.runCommand "sauce-writers"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.util-linux
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                flags="--manifest ${manifests}"
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                value() { sauce get ddclient/api-token --print $flags; }
+                sauce generate $flags
+                printf one | sauce set ddclient/api-token $flags
+
+                # A generate that writes nothing takes no lock, so a folder that cannot get the lock file stays as it is.
+                rm .sauce.lock
+                chmod a-w .
+                sauce generate $flags | grep -x 'No files changed.'
+                test ! -e .sauce.lock
+                chmod u+w .
+
+                # A writer waits while another one holds the lock file in the folder of the flake.
+                exec 9>> .sauce.lock
+                flock 9
+                printf two | sauce set ddclient/api-token $flags &
+                writer=$!
+                # The writer waits in the kernel for the lock once its wait channel is the lock wait of an inode.
+                for _ in $(seq 300); do grep -q locks_lock_inode_wait /proc/$writer/wchan && break; sleep 0.1; done
+                grep -x locks_lock_inode_wait /proc/$writer/wchan
+                [[ $(value) == one ]]
+                flock -u 9
+                wait $writer
+                [[ $(value) == two ]]
+
+                # A writer that read the file before another writer changed it writes nothing.
+                mkfifo answer
+                script -qec "sauce set ddclient/api-token $flags" /dev/null < answer > stale 2>&1 &
+                stale=$!
+                exec 8> answer
+                for _ in $(seq 100); do grep -q 'Value of' stale && break; sleep 0.1; done
+                grep -q 'Value of' stale
+                printf three | sauce set ddclient/api-token $flags
+                echo four >&8
+                exec 8>&-
+                if wait $stale; then exit 1; fi
+                grep -F 'example/secrets/ddclient/api-token.sauce.yaml changed after sauce read it, and nothing was written' stale
+                [[ $(value) == three ]]
+                test -z "$(find example/secrets -name '*.new' -o -name '*.old')"
+                touch $out
+              '';
+          buffer =
+            pkgs.runCommand "sauce-buffer"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.util-linux
+                  pkgs.vim
+                ];
+              }
+              ''
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                flags="--manifest ${manifests}"
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                sauce generate $flags
+                printf token | sauce set ddclient/api-token $flags
+
+                # A vimrc that keeps swap, backup, undo and viminfo files in the home folder, on disk, also for a buffer in a temporary folder.
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME/backup" "$HOME/swap" "$HOME/undo"
+                printf '%s\n' \
+                  'set backup writebackup undofile backupskip= patchmode=.orig' \
+                  'set backupdir=~/backup// directory=~/swap// undodir=~/undo//' \
+                  "set viminfo='100,<50,n~/viminfo" > "$HOME/.vimrc"
+
+                # A runtime folder under a folder that another user can write is refused before the editor starts.
+                shared=$(mktemp -d -p /dev/shm)
+                trap 'rm -rf "$shared"' EXIT
+                sum=$(sha256sum < example/secrets/ddclient/api-token.sauce.yaml)
+                if XDG_RUNTIME_DIR=$shared EDITOR="touch $PWD/started" sauce edit ddclient/api-token $flags 2> out; then exit 1; fi
+                grep -F 'another user can change /dev/shm' out
+                test ! -e started
+
+                # A tmpfs that can swap never gets the value, and the editor never starts.
+                if RUN_FS=tmpfs ${inRuntime} env EDITOR="touch $PWD/started" sauce edit ddclient/api-token $flags 2> out; then exit 1; fi
+                grep -F '/run can go to disk' out
+                test ! -e started
+                [[ $(sha256sum < example/secrets/ddclient/api-token.sauce.yaml) == "$sum" ]]
+
+                # After the save and before vim exits, vim lists the swap, backup and undo folders, where a swap file still exists.
+                printf 'ccvim-token\033:w\r:!find ~/swap ~/backup ~/undo -type f > ~/during\r\r:q\r' \
+                  | ${inRuntime} env EDITOR=vim script -qec "sauce edit ddclient/api-token $flags" /dev/null
+                [[ $(sauce get ddclient/api-token --print $flags) == vim-token ]]
+                test -e "$HOME/during"
+                test ! -s "$HOME/during"
+                find "$HOME" -type f ! -name .vimrc ! -name during | tee kept
+                test ! -s kept
                 touch $out
               '';
           import =
@@ -1072,7 +1235,7 @@
                 printf 'error: sops decrypt failed with exit status: 128, and sauce does not show its message, which can quote a value\n' | cmp -s - out
                 sums | diff before -
 
-                # A failed write to stdout after a link names the secrets in place on stderr, and leaves no staged file.
+                # The links come first and the lines after the lock, so a failed write to stdout names every secret in place on stderr, and leaves no staged file.
                 printf '{ "unused": "sso/miniflux", "hedgedoc_db": "kanidm/idm-admin-password" }\n' > full.json
                 if sauce import secrets.sops.yaml full.json $flags > /dev/full 2> out; then
                   exit 1
@@ -1080,7 +1243,8 @@
                 leaks out
                 cat out
                 grep -x 'imported "unused" as sso/miniflux' out
-                [[ -f example/secrets/sso/miniflux.sauce.yaml && ! -e example/secrets/kanidm/idm-admin-password.sauce.yaml ]]
+                grep -x 'imported "hedgedoc_db" as kanidm/idm-admin-password' out
+                [[ -f example/secrets/sso/miniflux.sauce.yaml && -f example/secrets/kanidm/idm-admin-password.sauce.yaml ]]
                 [[ -z $(find example -name '*.new' ! -name api-token.sauce.yaml.new) ]]
 
                 # With maxLength = 64, a generated secret takes 64 bytes from sauce import and sauce set, refuses 65, and sauce rotate still makes 40 to 48 characters.
@@ -1174,6 +1338,7 @@
                   self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
                   pkgs.age
                   pkgs.sops
+                  pkgs.util-linux
                 ];
               }
               ''
@@ -1221,9 +1386,8 @@
                 fi
                 refused 'error: ' sso/miniflux
 
-                export XDG_RUNTIME_DIR=$(mktemp -d -p /dev/shm)
                 echo 'printf edited-value > "$1"' > editor
-                if EDITOR="sh $PWD/editor" sauce edit sso/miniflux $flags > out 2>&1; then
+                if ${inRuntime} env EDITOR="sh $PWD/editor" sauce edit sso/miniflux $flags > out 2>&1; then
                   exit 1
                 fi
                 refused 'error: ' sso/miniflux

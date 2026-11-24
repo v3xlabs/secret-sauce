@@ -4,7 +4,7 @@ use age::{secrecy::ExposeSecret as _, x25519::Identity};
 use age_core::format::FileKey;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as BASE64};
 use sauce::format::{
-    Facts, Key, Name, Opener, ReadError, Reader, Value, WriteError, look, read, read_facts, write,
+    Facts, Key, Name, Opener, ReadError, Reader, Value, WriteError, look, read, write,
 };
 
 const NAME: &str = "kanidm/oauth2/freshrss";
@@ -180,60 +180,6 @@ fn a_sealed_field_opens_at_each_step_and_fails_at_its_line_off_a_step() {
         let changed = text.replace(&line(&text, key)[key.len()..], &off_step);
         assert_eq!(look(&changed).err().map(|error| error.line), Some(number));
     }
-}
-
-#[test]
-fn facts_open_when_the_value_does_not() {
-    let admin = Identity::generate();
-    let facts = facts(Some("2027-02-10"));
-    let text = write_for(b"correct horse", 252, &facts, &[reader("admin", &admin)]);
-    let sealed_facts = &line(&text, "facts: ")["facts: ".len()..];
-    let sealed_value = &line(&text, "value: ")["value: ".len()..];
-    let damaged = text.replace(sealed_value, sealed_facts);
-
-    assert!(matches!(
-        read(&damaged, &name(NAME), Opener::Age(&admin)),
-        Err(ReadError::Decrypt)
-    ));
-    assert_eq!(
-        read_facts(&damaged, &name(NAME), Opener::Age(&admin)).unwrap(),
-        facts
-    );
-}
-
-#[test]
-fn facts_stay_as_checked_as_the_whole_file() {
-    let (admin, web) = (Identity::generate(), Identity::generate());
-    let readers = [reader("admin", &admin), reader("web", &web)];
-    let text = write_for(b"correct horse", 252, &facts(None), &readers);
-    let open = |text: &str, expected: &str| read_facts(text, &name(expected), Opener::Age(&admin));
-
-    assert!(matches!(
-        read_facts(&text, &name(NAME), Opener::Age(&Identity::generate())),
-        Err(ReadError::NotAReader)
-    ));
-    assert!(matches!(open(&text, "kanidm/other"), Err(ReadError::Name)));
-
-    let sealed_facts = &line(&text, "facts: ")["facts: ".len()..];
-    let sealed_value = &line(&text, "value: ")["value: ".len()..];
-    let swapped = text
-        .replace(sealed_facts, "\0")
-        .replace(sealed_value, sealed_facts)
-        .replace('\0', sealed_value);
-    assert!(matches!(open(&swapped, NAME), Err(ReadError::Decrypt)));
-
-    let renamed = text.replace(&format!("name: {NAME}\n"), "name: kanidm/other\n");
-    assert!(matches!(
-        open(&renamed, "kanidm/other"),
-        Err(ReadError::Decrypt)
-    ));
-
-    let other = write_for(b"correct horse", 252, &facts(None), &readers);
-    let recommitted = text.replace(line(&text, "commitment: "), line(&other, "commitment: "));
-    assert!(matches!(
-        open(&recommitted, NAME),
-        Err(ReadError::Commitment)
-    ));
 }
 
 #[test]

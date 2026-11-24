@@ -131,9 +131,7 @@ Without `commitment`, a writer could make one file that gives two readers two di
 A reader derives the commitment from the file key it unwrapped and compares it with `commitment` in constant time, before it decrypts anything.
 So every reader that opens one file gets the same value and the same facts.
 A reader gives you nothing until the message it opens decrypts and its padding is correct.
-A read of the value opens both messages, so a damaged `facts` or `value` stops it.
-A read of the facts opens `facts` only and never decrypts `value`, so it skips the authentication and the padding check of `value`, and it works on a file whose `value` is damaged but still parses.
-It checks the name, the readers, `commitment` and `facts` as a read of the value does.
+A read opens both messages and checks both paddings, so a damaged `facts` or `value` stops it, also when `sauce` shows the facts only.
 
 These parts are different from age.
 

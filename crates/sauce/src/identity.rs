@@ -126,11 +126,6 @@ impl Admin {
         self.first_reader(text, name, |opener| format::read(text, name, opener))
     }
 
-    /// Like [`Admin::open`], and gives the facts only, so the value is never decrypted.
-    pub fn open_facts(&self, text: &str, name: &Name) -> Result<Facts, OpenError> {
-        self.first_reader(text, name, |opener| format::read_facts(text, name, opener))
-    }
-
     fn first_reader<T>(
         &self,
         text: &str,

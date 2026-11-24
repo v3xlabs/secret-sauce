@@ -306,6 +306,11 @@ When one fails, the secrets that `sauce` listed as imported keep their file, and
 
 `sauce generate`, `rotate`, `set`, `edit` and `import` refuse a secret when a folder between the root of the flake and its `.sauce.yaml` file is a symbolic link, because the write would land where the link points.
 
+`sauce generate`, `rotate`, `set`, `edit`, `expire`, `import` and `remove` take a lock on the file `.sauce.lock` in the folder of the flake before they put files in place or delete one, so one `sauce` writes at a time.
+`sauce` makes that file when it is missing and never removes it, so add `.sauce.lock` to the `.gitignore` of your repository.
+With the lock held, each checks that every file still holds the text that it read, and writes nothing when another writer changed one.
+A key pair and its `.pub` file change together, and when one rename fails, `sauce` puts back every file that it already replaced.
+
 ## Looking without leaking
 
 `sauce search` is a fuzzy picker over the names of your secrets.
@@ -675,6 +680,12 @@ gpg refuses to encrypt to an expired key, so every write of a secret with that G
 A service that owns a secret can make its file larger until the 16 MiB are full, and then the next activation fails and the current secrets stay.
 
 Linux refuses a tmpfs that never goes to swap in an unprivileged user namespace, so secret-sauce does not support containers.
+
+`sauce edit` keeps a value from other users of the machine and from the disk, through swap or the files of the editor.
+It does not keep a value from your own user, because a program of yours can read the buffer or the memory of `sauce`, as it can with sops.
+So the buffer is a plain file in a new folder of mode 0700 under `$XDG_RUNTIME_DIR`, which must be a ramfs or a tmpfs mounted with `noswap`, and the editor gets its plain path.
+`$XDG_RUNTIME_DIR` must be a canonical absolute folder of the user with mode 0700, and each folder above it must belong to root or the user and be writable by nobody else, so no other user can move the buffer to another place.
+`sauce` removes the buffer and then the folder, and a file that the editor itself leaves in the folder stays there, in memory, until you remove it or the machine restarts.
 
 `sauce import` moves each mapped value into memory that it wipes, but the buffers that `serde_json` fills while it parses the output of sops, and the values of the keys that the mapping does not name, are not wiped.
 

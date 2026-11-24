@@ -144,7 +144,7 @@ pub fn get(
 
     let opened = {
         let _step = Step::show(format!("Opening {name}…"));
-        Admin::find(identity)?.open_facts(&text, &name)
+        Admin::find(identity)?.open(&text, &name)
     };
     let facts = match opened {
         Err(OpenError::NoKey { .. }) => {
@@ -153,7 +153,7 @@ pub fn get(
                 "\nFacts are locked. Run `sauce get {name} --identity <admin-key-file>`."
             )?);
         }
-        facts => facts?,
+        opened => opened?.1,
     };
     Ok(write_facts(&mut out, &name, secret, &facts)?)
 }

@@ -1,5 +1,5 @@
 use std::{
-    fmt, fs,
+    fmt,
     io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
 };
@@ -7,10 +7,11 @@ use std::{
 use sauce::format::{self, Date, Facts, Name, NameError};
 
 use crate::{
-    generate, gpg,
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
+    publish::{self, PublishError, Update},
     spinner::Step,
 };
 
@@ -44,8 +45,6 @@ pub enum RotateError {
         #[source]
         source: io::Error,
     },
-    #[error("{0} changed while sauce rotate ran, and nothing was written")]
-    Changed(Name),
     #[error("{0} is at the last version that a file can count")]
     Version(Name),
     #[error("cannot ask: {0}")]
@@ -58,12 +57,8 @@ pub enum RotateError {
         #[source]
         source: Box<format::WriteError>,
     },
-    #[error("cannot write {}: {source}", path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Publish(#[from] PublishError),
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -132,13 +127,10 @@ pub fn rotate(
     }
 
     let step = Step::secrets("Rotating", rotations.len());
-    let mut outputs = Vec::new();
-    let mut versions = Vec::new();
+    let mut updates = Vec::with_capacity(rotations.len());
+    let mut versions = Vec::with_capacity(rotations.len());
     for rotation in &rotations {
-        if format::load(&rotation.path).ok().as_deref() != Some(rotation.text.as_str()) {
-            return Err(RotateError::Changed(rotation.name.clone()));
-        }
-        let old = admin.open_facts(&rotation.text, rotation.name)?;
+        let (_, old) = admin.open(&rotation.text, rotation.name)?;
         let made = rotation.recipe.make();
         let facts = Facts {
             version: old
@@ -162,44 +154,19 @@ pub fn rotate(
             name: rotation.name.clone(),
             source: Box::new(source),
         })?;
-        if let Some(public) = made.public {
-            outputs.push((generate::public_path(&rotation.path), format!("{public}\n")));
-        }
-        outputs.push((rotation.path.clone(), text));
+        updates.push(Update {
+            path: &rotation.path,
+            read: Some(&rotation.text),
+            text,
+            public: made.public.map(|public| public + "\n"),
+        });
         versions.push((rotation.name, facts.version));
     }
 
-    install(&outputs)?;
+    publish::publish(root, &updates)?;
     drop(step);
     for (name, version) in versions {
         println!("rotated {name}, version {version}");
-    }
-    Ok(())
-}
-
-fn install(outputs: &[(PathBuf, String)]) -> Result<(), RotateError> {
-    // Every file is written before the first rename, so a failed write leaves all secrets and key pairs as they were.
-    let mut staged = Vec::new();
-    for (path, text) in outputs {
-        match generate::stage(path, text) {
-            Ok(temporary) => staged.push((temporary, path)),
-            Err(source) => {
-                for (temporary, _) in &staged {
-                    // The original files are untouched, and a leftover `.new` file is only clutter.
-                    let _ = fs::remove_file(temporary);
-                }
-                return Err(RotateError::Write {
-                    path: path.clone(),
-                    source,
-                });
-            }
-        }
-    }
-    for (temporary, path) in staged {
-        fs::rename(&temporary, path).map_err(|source| RotateError::Write {
-            path: path.clone(),
-            source,
-        })?;
     }
     Ok(())
 }

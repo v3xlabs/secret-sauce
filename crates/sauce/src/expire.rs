@@ -6,10 +6,11 @@ use std::{
 use sauce::format::{self, Date, Facts, Name, NameError};
 
 use crate::{
-    generate, gpg,
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError},
+    publish::{self, PublishError, Update},
     spinner::Step,
 };
 
@@ -49,16 +50,10 @@ pub enum ExpireError {
         "the value of {0} has another padding step than its declaration; run `sauce generate` first"
     )]
     Padding(Name),
-    #[error("{0} changed while sauce expire ran, and nothing was written")]
-    Changed(Name),
     #[error(transparent)]
     Encrypt(#[from] format::WriteError),
-    #[error("cannot write {}: {source}", path.display())]
-    Write {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Publish(#[from] PublishError),
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -121,14 +116,13 @@ pub fn expire(
     }
     let facts = Facts { expires, ..old };
     let step = Step::show(format!("Encrypting {name}…"));
-    let new = format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?;
-    if format::load(&path).ok().as_deref() != Some(text.as_str()) {
-        return Err(ExpireError::Changed(name));
-    }
-    generate::save(&path, &new).map_err(|source| ExpireError::Write {
-        path: path.clone(),
-        source,
-    })?;
+    let update = Update {
+        path: &path,
+        read: Some(&text),
+        text: format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?,
+        public: None,
+    };
+    publish::publish(root, &[update])?;
     drop(step);
     match expires {
         Some(date) => println!("{name} expires on {date}"),

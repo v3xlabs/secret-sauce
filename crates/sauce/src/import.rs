@@ -17,10 +17,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     certificate::{self, Certificate},
-    generate, gpg,
+    gpg,
     make::Recipe,
     manifest::{Machines, RuleError, Secret},
-    spinner,
+    publish, spinner,
 };
 
 /// The most bytes of a mapping file that sauce reads.
@@ -73,6 +73,8 @@ pub enum ImportError {
         #[source]
         source: io::Error,
     },
+    #[error(transparent)]
+    Lock(#[from] publish::PublishError),
     #[error(
         "cannot put {} in place: {source}, and only the secrets that sauce listed as imported got a .sauce.yaml file",
         path.display()
@@ -208,14 +210,25 @@ pub fn import(
         }
         return Err(ImportError::Refused(refused.len()));
     }
-    publish(steps, dry_run)
+    publish(steps, root, dry_run)
 }
 
-/// Prints a line for each step, and without `dry_run` puts the file of each import in place.
-fn publish(steps: Vec<Step<'_>>, dry_run: bool) -> Result<(), ImportError> {
+/// Without `dry_run`, puts the file of each import in place under the lock of [`publish::lock`], and then prints a line for each step.
+///
+/// The lines wait until the lock is released, so a reader of stdout that waits for another `sauce` cannot hold up both.
+fn publish(steps: Vec<Step<'_>>, root: &Path, dry_run: bool) -> Result<(), ImportError> {
+    // A run that imports nothing writes nothing, so it takes no lock.
+    let writes = !dry_run && steps.iter().any(|step| matches!(step, Step::Import { .. }));
+    let lock = if writes {
+        Some(publish::lock(root)?)
+    } else {
+        None
+    };
     let mut staged = if dry_run { Vec::new() } else { stage(&steps)? }.into_iter();
+    let mut lines = Vec::new();
+    let mut warnings = Vec::new();
     let mut installed = Vec::new();
-    let mut stdout = io::stdout().lock();
+    let mut failure = None;
     for step in steps {
         let line = match step {
             Step::Skip { key, name } => format!(
@@ -229,10 +242,10 @@ fn publish(steps: Vec<Step<'_>>, dry_run: bool) -> Result<(), ImportError> {
                 // A hard link never replaces a file, where a rename would.
                 let linked = fs::hard_link(&temporary, &path);
                 if let Err(error) = fs::remove_file(&temporary) {
-                    eprintln!(
+                    warnings.push(format!(
                         "warning: cannot remove the staged file {}: {error}",
                         temporary.display()
-                    );
+                    ));
                 }
                 match linked {
                     Ok(()) => {
@@ -250,25 +263,38 @@ fn publish(steps: Vec<Step<'_>>, dry_run: bool) -> Result<(), ImportError> {
                         )
                     }
                     Err(source) => {
-                        for temporary in staged {
+                        for temporary in staged.by_ref() {
                             let _ = fs::remove_file(temporary);
                         }
-                        return Err(ImportError::Link { path, source });
+                        failure = Some(ImportError::Link { path, source });
+                        break;
                     }
                 }
             }
             Step::Refuse(_) => continue,
         };
+        lines.push(line);
+    }
+    drop(lock);
+
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    let mut stdout = io::stdout().lock();
+    for line in &lines {
         if let Err(source) = writeln!(stdout, "{line}") {
-            for temporary in staged {
-                let _ = fs::remove_file(temporary);
-            }
-            // Without stdout, stderr is the only place left to say which secrets are in place.
+            // Without stdout, stderr is the only place left to say which secrets are in place, and which one failed.
             for (key, name) in installed {
                 eprintln!("imported {key:?} as {name}");
             }
+            if let Some(failure) = failure {
+                eprintln!("error: {failure}");
+            }
             return Err(ImportError::Stdout(source));
         }
+    }
+    if let Some(failure) = failure {
+        return Err(failure);
     }
     if dry_run {
         writeln!(stdout, "This was a dry run, and sauce wrote nothing.")
@@ -284,7 +310,7 @@ fn stage(steps: &[Step<'_>]) -> Result<Vec<PathBuf>, ImportError> {
         let Step::Import { path, text, .. } = step else {
             continue;
         };
-        match generate::stage(path, text) {
+        match publish::stage(path, text.as_bytes()) {
             Ok(temporary) => staged.push(temporary),
             Err(source) => {
                 for temporary in &staged {
