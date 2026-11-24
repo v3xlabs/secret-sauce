@@ -129,6 +129,22 @@
                 }).config.sauce.manifest
               else manifest name) exampleFlake.nixosConfigurations)
             );
+          # `notes` also defines secrets with a prefix, for a token, a salt and a value that the prefix moves to a larger padding step.
+          prefixManifests = pkgs.writeText "prefix-manifests.json" (
+            builtins.toJSON (lib.mapAttrs (name: machine: if name == "notes" then
+              (machine.extendModules {
+                modules = [
+                  {
+                    sauce.secrets = {
+                      "ntfy/token".generator = { encoding = "alphanum"; min = 32; max = 34; prefix = "tk_"; };
+                      "ntfy/salt".once = { encoding = "hex"; bytes = 8; prefix = "salt_"; };
+                      "ntfy/wide".generator = { encoding = "alphanum"; min = 253; max = 253; prefix = "tk_"; };
+                    };
+                  }
+                ];
+              }).config.sauce.manifest
+            else manifest name) exampleFlake.nixosConfigurations)
+          );
           # Self-signed certificates that end in 2031, 2033 and 2099, and one that never ends, made here with fixed inputs so that the bytes repeat.
           # The key of each is made from its name, the serial number is fixed, and Ed25519 signs without a random number.
           # Python writes a year from 2050 on as a GeneralizedTime and the other years as a UTCTime.
@@ -250,6 +266,37 @@
                   };
                 };
               message = "maxLength next to a generator holds its longest value, max, the encoded length of bytes or the 387 bytes of an ssh-ed25519 key pair, or the evaluation fails.";
+            }
+            {
+              ok =
+                let
+                  evaluates =
+                    secrets:
+                    (builtins.tryEval (
+                      builtins.deepSeq
+                        (exampleFlake.nixosConfigurations.notes.extendModules {
+                          modules = [ { sauce.secrets = secrets; } ];
+                        }).config.sauce.manifest
+                        true
+                    )).success;
+                  characters = { encoding = "alphanum"; min = 32; max = 32; prefix = "tk_"; };
+                  crowded = { encoding = "alphanum"; min = 3; max = 5; prefix = "tk_"; };
+                  roomy = { encoding = "alphanum"; min = 4; max = 5; prefix = "tk_"; };
+                  bytes = { encoding = "hex"; bytes = 8; prefix = "tk_"; };
+                  utf8 = { encoding = "base64"; bytes = 1; prefix = "é_"; };
+                in
+                evaluates { "ntfy/token" = { generator = characters; maxLength = 32; }; }
+                && !evaluates { "ntfy/token" = { generator = characters; maxLength = 31; }; }
+                && evaluates { "ntfy/token" = { once = characters; maxLength = 32; }; }
+                && !evaluates { "ntfy/token" = { once = characters; maxLength = 31; }; }
+                && evaluates { "ntfy/token" = { generator = bytes; maxLength = 19; }; }
+                && !evaluates { "ntfy/token" = { generator = bytes; maxLength = 18; }; }
+                && evaluates { "ntfy/token" = { generator = utf8; maxLength = 7; }; }
+                && !evaluates { "ntfy/token" = { generator = utf8; maxLength = 6; }; }
+                && !evaluates { "ntfy/token" = { generator = crowded; }; }
+                && !evaluates { "ntfy/token" = { once = crowded; }; }
+                && evaluates { "ntfy/token" = { generator = roomy; }; };
+              message = "The prefix of a generator or a once counts toward its longest value, so maxLength holds the prefix and the random part, min and max count the prefix, and the evaluation fails when maxLength is too short or the prefix leaves no random characters.";
             }
             {
               ok =
@@ -728,6 +775,106 @@
                 printf '{ echo "ddclient/api-token: |"; sed "s/^/  /" %s; } > "$1"\n' $certs/never.pem > never-editor
                 on_ramfs env EDITOR="sh $PWD/never-editor" sauce edit ddclient/api-token $longFlags
                 expect ""
+                touch $out
+              '';
+          prefix =
+            pkgs.runCommand "sauce-prefix"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  pkgs.age
+                  pkgs.jq
+                  pkgs.sops
+                  pkgs.util-linux
+                ];
+              }
+              ''
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                flags="--manifest ${prefixManifests}"
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                value() { sauce get "$1" --print $flags; }
+                stored() { grep '^value: ' example/secrets/ntfy/$1.sauce.yaml | cut -d' ' -f2 | base64 -d | wc -c; }
+
+                sauce generate $flags
+                [[ $(value ntfy/token) =~ ^tk_[A-Za-z0-9]{29,31}$ ]]
+                [[ $(value ntfy/salt) =~ ^salt_[0-9a-f]{16}$ ]]
+                [[ $(value ntfy/wide) =~ ^tk_[A-Za-z0-9]{250}$ ]]
+                [[ $(stored token) -eq 272 ]]
+                [[ $(stored wide) -eq 1040 ]]
+                lengths=
+                for _ in $(seq 60); do
+                  sauce rotate ntfy/token $flags
+                  token=$(value ntfy/token)
+                  [[ $token =~ ^tk_[A-Za-z0-9]{29,31}$ ]]
+                  lengths+=" $(( ''${#token} - 3 ))"
+                done
+                [[ $(printf '%s\n' $lengths | sort -un | tr '\n' ' ') == '29 30 31 ' ]]
+
+                jq '.notes.secrets."ntfy/token".maxLength = 33' ${prefixManifests} > short.json
+                if sauce generate --dry-run --manifest short.json < /dev/null > out 2>&1; then
+                  exit 1
+                fi
+                cat out
+                grep -F 'makes values of up to 34 bytes, more than its maxLength of 33' out
+
+                jq '.notes.secrets."ntfy/token".generator.min = 3 | .notes.secrets."ntfy/token".generator.max = 3' ${prefixManifests} > crowded.json
+                if sauce generate --dry-run --manifest crowded.json < /dev/null > out 2>&1; then
+                  exit 1
+                fi
+                cat out
+                grep -F 'has no random characters or bytes' out
+
+                printf tk_manual | sauce set ntfy/token $flags
+                [[ $(value ntfy/token) == tk_manual ]]
+                if printf manual | sauce set ntfy/token $flags > out 2>&1; then
+                  exit 1
+                fi
+                cat out
+                grep -x 'error: the value of ntfy/token must start with "tk_", the prefix of its declaration' out
+                [[ $(value ntfy/token) == tk_manual ]]
+
+                on_ramfs() { ${inRuntime} "$@"; }
+                echo 'sed -i "s|^ntfy/token: .*|ntfy/token: tk_edited|" "$1"' > good-editor
+                on_ramfs env EDITOR="sh $PWD/good-editor" sauce edit ntfy/token $flags
+                [[ $(value ntfy/token) == tk_edited ]]
+                cat > bad-editor <<EOF
+                if grep -qF '# sauce: fix the errors above' "\$1"; then
+                  cp "\$1" $PWD/seen
+                else
+                  sed -i 's|^ntfy/token: .*|ntfy/token: edited|' "\$1"
+                fi
+                EOF
+                if on_ramfs env EDITOR="sh $PWD/bad-editor" sauce edit ntfy/token $flags > out 2>&1; then
+                  exit 1
+                fi
+                cat out
+                head -n 2 seen | grep -Ex '# error: line [0-9]+: ntfy/token must start with tk_|# sauce: fix the errors above, or quit to cancel' | wc -l | grep -x 2
+                grep -F 'the buffer still has errors, and nothing was written' out
+                [[ $(value ntfy/token) == tk_edited ]]
+
+                age-keygen -o "$TMPDIR/sops.key" 2> /dev/null
+                export SOPS_AGE_KEY_FILE="$TMPDIR/sops.key"
+                printf 'good: tk_imported\nbad: imported\n' > plain.yaml
+                sops encrypt --age "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" --input-type yaml --output-type yaml plain.yaml > plain.sops.yaml
+                rm plain.yaml example/secrets/ntfy/token.sauce.yaml
+                printf '{ "bad": "ntfy/token" }\n' > bad.json
+                if sauce import plain.sops.yaml bad.json $flags > out 2>&1; then
+                  exit 1
+                fi
+                cat out
+                grep -x 'refuse "bad": the value of ntfy/token must start with "tk_", the prefix of its declaration' out
+                test ! -e example/secrets/ntfy/token.sauce.yaml
+                printf '{ "good": "ntfy/token" }\n' > good.json
+                sauce import plain.sops.yaml good.json $flags
+                [[ $(value ntfy/token) == tk_imported ]]
+
+                jq '.notes.secrets."ntfy/wide".generator.prefix = "ak_"' ${prefixManifests} > changed.json
+                sauce status --manifest changed.json | grep -F 'was made by a declaration other than `generator encoding=alphanum min=253 max=253 prefix="ak_"`'
                 touch $out
               '';
           readers =

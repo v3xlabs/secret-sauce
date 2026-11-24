@@ -72,6 +72,21 @@ sauce.secrets."app/cookie-key".generator = { encoding = "base64url"; bytes = 32;
 
 The first value is 44 characters, the second 43.
 
+`generator` and `once` also take an optional `prefix`, a fixed text that `sauce` writes before the random part, for a service whose tokens have a known shape.
+
+```nix
+sauce.secrets."ntfy/token".generator = { encoding = "alphanum"; min = 32; max = 32; prefix = "tk_"; };
+```
+
+`min` and `max` count the whole value, prefix included, as a service states the limit of a token, so this value is `tk_` and 29 random characters, 32 in all.
+`bytes` counts random bytes, which are entropy and not length, so the prefix comes before them and is not one of them.
+The evaluation and `sauce` refuse a prefix that is as long as `min` or longer, and `sauce` refuses `bytes = 0`, because no random part is left.
+Without `maxLength`, the bound of `min` and `max` is `max`, and the bound of `bytes` is the length of the prefix in bytes of UTF-8 plus the encoded length in bytes of the random part, so the padding step follows it.
+`maxLength` covers the prefix and the random part together, and the evaluation refuses one that is too short for them.
+A key pair has no prefix.
+The prefix is a part of the declaration, so a changed prefix is a changed generator, and `sauce list` and `sauce status` report it as they report any other change.
+A value that you bring yourself for such a secret, with `sauce set`, `sauce edit` or `sauce import`, must start with the prefix, and `sauce` refuses one that does not.
+
 A secret with neither is one you bring yourself, such as an API token from a provider.
 You paste it in with `sauce set`.
 

@@ -642,6 +642,14 @@ fn check<'a>(
             ));
             continue;
         }
+        let prefix = opened.secret.definition.prefix();
+        if !value.starts_with(prefix) {
+            problems.push(Problem::at(
+                line,
+                format!("{name} must start with {prefix}"),
+            ));
+            continue;
+        }
         changed.push((opened, value));
     }
     if problems.is_empty() {

@@ -370,6 +370,12 @@ fn step<'a>(
             "{key:?}: the value is longer than the bound of {name}, {bound} bytes"
         ));
     }
+    let prefix = secret.definition.prefix();
+    if !value.expose().starts_with(prefix.as_bytes()) {
+        return Step::Refuse(format!(
+            "{key:?}: the value of {name} must start with {prefix:?}, the prefix of its declaration"
+        ));
+    }
     let path = match secret.path(name, root) {
         Ok(path) => path,
         Err(error) => return Step::Refuse(format!("{key:?}: {error}")),

@@ -51,14 +51,16 @@ pub struct Encoding {
 
 /// How `sauce` makes the value of a secret.
 pub enum Recipe {
-    /// Random characters of an encoding, with a length drawn between `min` and `max`.
+    /// Text of an encoding that starts with `prefix`, with a length drawn between `min` and `max`, the prefix included.
     Text {
+        prefix: String,
         encoding: &'static Encoding,
         min: usize,
         max: usize,
     },
-    /// Random bytes, written in an encoding.
+    /// Random bytes, written in an encoding after `prefix`.
     Bytes {
+        prefix: String,
         encoding: &'static Encoding,
         count: usize,
     },
@@ -83,6 +85,10 @@ pub enum RecipeError {
         longest: usize,
         max_length: usize,
     },
+    #[error(
+        "`{0}` has no random characters or bytes, because `min` and `max` count the prefix and `min` must be longer than it, and `bytes` must be above zero"
+    )]
+    NoRandomPart(String),
     #[error("`generator` and `once` are both set, and a secret can have one of them or neither")]
     GeneratorAndOnce,
 }
@@ -105,6 +111,14 @@ impl Recipe {
         };
         let declaration = || definition.declaration().unwrap_or_default();
         let recipe = recipe.ok_or_else(|| RecipeError::Unsupported(declaration()))?;
+        let random = match &recipe {
+            Self::Text { prefix, min, .. } => *min > prefix.len(),
+            Self::Bytes { count, .. } => *count > 0,
+            Self::Ed25519 => true,
+        };
+        if !random {
+            return Err(RecipeError::NoRandomPart(declaration()));
+        }
         if recipe.bound() > LARGEST {
             return Err(RecipeError::TooLong(declaration()));
         }
@@ -120,32 +134,49 @@ impl Recipe {
         Ok(Some(recipe))
     }
 
-    /// The longest value that this recipe makes, in bytes.
+    /// The longest value that this recipe makes, in bytes, with its prefix.
     pub fn bound(&self) -> usize {
         match self {
             Self::Text { max, .. } => *max,
-            Self::Bytes { encoding, count } => encoding.length(*count),
+            Self::Bytes {
+                prefix,
+                encoding,
+                count,
+            } => prefix.len().saturating_add(encoding.length(*count)),
             Self::Ed25519 => ED25519_BYTES,
         }
     }
 
     pub fn make(&self) -> Made {
         match self {
-            Self::Text { encoding, min, max } => {
+            Self::Text {
+                prefix,
+                encoding,
+                min,
+                max,
+            } => {
                 let length = OsRng.gen_range(*min..=*max);
-                let text: Vec<u8> = (0..length)
-                    .map(|_| encoding.alphabet[OsRng.gen_range(0..encoding.alphabet.len())])
-                    .collect();
+                let mut text = Vec::with_capacity(length);
+                text.extend_from_slice(prefix.as_bytes());
+                text.extend(
+                    (prefix.len()..length)
+                        .map(|_| encoding.alphabet[OsRng.gen_range(0..encoding.alphabet.len())]),
+                );
                 Made {
                     value: Value::from(text),
                     public: None,
                 }
             }
-            Self::Bytes { encoding, count } => {
+            Self::Bytes {
+                prefix,
+                encoding,
+                count,
+            } => {
                 let mut bytes = Zeroizing::new(vec![0; *count]);
                 OsRng.fill_bytes(&mut bytes);
+                let text = encoding.encode(prefix.as_bytes(), &bytes);
                 Made {
-                    value: Value::from(encoding.encode(&bytes)),
+                    value: Value::from(text),
                     public: None,
                 }
             }
@@ -174,6 +205,7 @@ impl Recipe {
                 min: None,
                 max: None,
                 bytes: None,
+                prefix: None,
                 keypair: Some(keypair),
             } if keypair == "ssh-ed25519" => Some(Self::Ed25519),
             Generator {
@@ -181,8 +213,9 @@ impl Recipe {
                 min,
                 max,
                 bytes,
+                prefix,
                 keypair: None,
-            } => Self::encoded(encoding, *min, *max, *bytes),
+            } => Self::encoded(encoding, *min, *max, *bytes, prefix.as_deref()),
             _ => None,
         }
     }
@@ -193,11 +226,12 @@ impl Recipe {
             min,
             max,
             bytes,
+            prefix,
         } = once
         else {
             return None;
         };
-        Self::encoded(encoding, *min, *max, *bytes)
+        Self::encoded(encoding, *min, *max, *bytes, prefix.as_deref())
     }
 
     /// `min` and `max` together make `Text`, and `bytes` alone makes `Bytes`.
@@ -206,15 +240,19 @@ impl Recipe {
         min: Option<u32>,
         max: Option<u32>,
         bytes: Option<u32>,
+        prefix: Option<&str>,
     ) -> Option<Self> {
         let encoding = Encoding::find(encoding)?;
+        let prefix = prefix.unwrap_or_default().to_owned();
         match (min, max, bytes) {
             (Some(min), Some(max), None) if min <= max => Some(Self::Text {
+                prefix,
                 encoding,
                 min: usize::try_from(min).ok()?,
                 max: usize::try_from(max).ok()?,
             }),
             (None, None, Some(bytes)) if encoding.decodes() => Some(Self::Bytes {
+                prefix,
                 encoding,
                 count: usize::try_from(bytes).ok()?,
             }),
@@ -247,10 +285,12 @@ impl Encoding {
         }
     }
 
-    fn encode(&self, bytes: &[u8]) -> Vec<u8> {
+    /// `prefix` and then `bytes` in this encoding, in one allocation.
+    fn encode(&self, prefix: &[u8], bytes: &[u8]) -> Vec<u8> {
         let bits = self.bits();
         let mask = self.alphabet.len() - 1;
-        let mut text = Vec::with_capacity(self.length(bytes.len()));
+        let mut text = Vec::with_capacity(prefix.len() + self.length(bytes.len()));
+        text.extend_from_slice(prefix);
         let mut buffer = 0_usize;
         let mut held = 0;
         for byte in bytes {
@@ -264,7 +304,7 @@ impl Encoding {
         if held > 0 {
             text.push(self.alphabet[(buffer << (bits - held)) & mask]);
         }
-        text.resize(self.length(bytes.len()), b'=');
+        text.resize(prefix.len() + self.length(bytes.len()), b'=');
         text
     }
 }
@@ -276,7 +316,7 @@ mod tests {
         engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     };
 
-    use super::{ENCODINGS, Encoding, Recipe};
+    use super::{ENCODINGS, Encoding, Recipe, RecipeError};
     use crate::manifest::Definition;
 
     fn recipe(declaration: &str) -> Option<Recipe> {
@@ -358,7 +398,7 @@ mod tests {
                     .map(|byte| byte.wrapping_mul(37).wrapping_add(200))
                     .collect();
                 assert_eq!(
-                    decode(name, &encoding.encode(&input)),
+                    decode(name, &encoding.encode(b"", &input)),
                     input,
                     "{name} with {count} bytes"
                 );
@@ -372,6 +412,42 @@ mod tests {
         assert!(recipe(r#"{ "encoding": "digits", "bytes": 8 }"#).is_none());
         assert!(recipe(r#"{ "encoding": "base64url", "min": 8, "max": 8, "bytes": 8 }"#).is_none());
         assert!(recipe(r#"{ "encoding": "base64url", "min": 9, "max": 8 }"#).is_none());
+    }
+
+    #[test]
+    fn recipe_with_no_random_part_stops() {
+        for (kind, declaration) in [
+            (
+                "generator",
+                r#"{ "encoding": "alphanum", "min": 3, "max": 5, "prefix": "tk_" }"#,
+            ),
+            (
+                "generator",
+                r#"{ "encoding": "alphanum", "min": 0, "max": 5 }"#,
+            ),
+            (
+                "generator",
+                r#"{ "encoding": "hex", "bytes": 0, "prefix": "tk_" }"#,
+            ),
+            ("once", r#"{ "encoding": "hex", "bytes": 0 }"#),
+            (
+                "once",
+                r#"{ "encoding": "base64", "min": 3, "max": 3, "prefix": "tk_" }"#,
+            ),
+        ] {
+            let definition: Definition = serde_json::from_str(&format!(
+                r#"{{ "file": "a.sauce.yaml", "{kind}": {declaration} }}"#
+            ))
+            .unwrap();
+
+            assert!(
+                matches!(Recipe::new(&definition), Err(RecipeError::NoRandomPart(_))),
+                "{kind} {declaration}"
+            );
+        }
+        assert!(
+            recipe(r#"{ "encoding": "alphanum", "min": 4, "max": 5, "prefix": "tk_" }"#).is_some()
+        );
     }
 
     #[test]

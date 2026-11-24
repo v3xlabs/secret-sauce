@@ -50,6 +50,8 @@ pub enum SetError {
     NotConfirmed,
     #[error("the value is empty")]
     Empty,
+    #[error("the value of {name} must start with {prefix:?}, the prefix of its declaration")]
+    Prefix { name: Name, prefix: String },
     #[error(transparent)]
     Encrypt(#[from] format::WriteError),
     #[error(transparent)]
@@ -134,6 +136,13 @@ pub fn set(
     .map_err(SetError::Value)?;
     if value.expose().is_empty() {
         return Err(SetError::Empty);
+    }
+    let prefix = secret.definition.prefix();
+    if !value.expose().starts_with(prefix.as_bytes()) {
+        return Err(SetError::Prefix {
+            name,
+            prefix: prefix.to_owned(),
+        });
     }
 
     // A former reader knows the old value, so a reader that goes marks it revoke, and only a new value clears `revoke`.

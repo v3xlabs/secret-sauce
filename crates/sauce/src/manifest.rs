@@ -138,6 +138,7 @@ pub struct Generator {
     pub min: Option<u32>,
     pub max: Option<u32>,
     pub bytes: Option<u32>,
+    pub prefix: Option<String>,
     pub keypair: Option<String>,
 }
 
@@ -182,6 +183,7 @@ pub struct Once {
     pub min: Option<u32>,
     pub max: Option<u32>,
     pub bytes: Option<u32>,
+    pub prefix: Option<String>,
 }
 
 /// One secret over all machines.
@@ -238,6 +240,16 @@ impl Definition {
         }
     }
 
+    /// The text that every value of the secret starts with, or the empty text for a declaration with no prefix.
+    pub fn prefix(&self) -> &str {
+        match (&self.generator, &self.once) {
+            (Some(Generator { prefix, .. }), _) | (None, Some(Once { prefix, .. })) => {
+                prefix.as_deref().unwrap_or_default()
+            }
+            (None, None) => "",
+        }
+    }
+
     /// The short form of [`Definition::declaration`] for `sauce list`, or `set` for a value that `sauce set` gives.
     /// A declaration with other fields keeps its long form, so that `sauce list` does not hide it.
     pub fn made_by(&self) -> String {
@@ -249,6 +261,7 @@ impl Definition {
                     min: None,
                     max: None,
                     bytes: None,
+                    prefix: None,
                     keypair: Some(keypair),
                 }),
                 None,
@@ -259,6 +272,7 @@ impl Definition {
                     min: Some(min),
                     max: Some(max),
                     bytes: None,
+                    prefix: None,
                     keypair: None,
                 }),
                 None,
@@ -270,6 +284,7 @@ impl Definition {
                     min: Some(min),
                     max: Some(max),
                     bytes: None,
+                    prefix: None,
                 }),
             ) => {
                 if min == max {
@@ -283,6 +298,7 @@ impl Definition {
                     encoding: Some(encoding),
                     min: None,
                     max: None,
+                    prefix: None,
                     bytes: Some(bytes),
                     keypair: None,
                 }),
@@ -294,6 +310,7 @@ impl Definition {
                     encoding: Some(encoding),
                     min: None,
                     max: None,
+                    prefix: None,
                     bytes: Some(bytes),
                 }),
             ) => format!("{prefix}{encoding}, {bytes} B"),
@@ -346,6 +363,9 @@ impl fmt::Display for Generator {
         }
         if let Some(bytes) = self.bytes {
             write!(f, " bytes={bytes}")?;
+        }
+        if let Some(prefix) = &self.prefix {
+            write!(f, " prefix={prefix:?}")?;
         }
         if let Some(keypair) = &self.keypair {
             write!(f, " keypair={keypair}")?;
@@ -555,6 +575,9 @@ impl fmt::Display for Once {
         }
         if let Some(bytes) = self.bytes {
             write!(f, " bytes={bytes}")?;
+        }
+        if let Some(prefix) = &self.prefix {
+            write!(f, " prefix={prefix:?}")?;
         }
         Ok(())
     }

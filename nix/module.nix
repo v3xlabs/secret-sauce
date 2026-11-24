@@ -24,9 +24,10 @@ let
 
   textRecipeOptions = {
     encoding = optional types.str "The encoding of the value: `alphanum`, `hex`, `base64`, `base64url` or `digits`.";
-    min = optional types.ints.positive "The least number of random characters.";
-    max = optional types.ints.positive "The largest number of random characters.";
-    bytes = optional types.ints.positive "The fixed number of random bytes before `hex`, `base64` or `base64url` encoding, instead of `min` and `max`.";
+    min = optional types.ints.positive "The least length of the value in characters, with its `prefix`.";
+    max = optional types.ints.positive "The largest length of the value in characters, with its `prefix`.";
+    bytes = optional types.ints.positive "The fixed number of random bytes before `hex`, `base64` or `base64url` encoding, instead of `min` and `max`. The `prefix` comes before them and is not one of them.";
+    prefix = optional types.str "A fixed text that starts the value, for a service whose tokens have a known shape, such as `tk_` for ntfy. `min` and `max` count it, so it must be shorter than `min`. It counts toward `maxLength` and the padding step.";
   };
 
   generator = types.submodule {
@@ -140,7 +141,10 @@ let
 
   present = lib.filterAttrs (_: value: value != null);
 
-  # The longest value of a `generator` or `once` in bytes, as `sauce` makes it, or null for a shape that `sauce` refuses.
+  # In bytes, as `sauce` counts it.
+  prefixLength = recipe: if recipe.prefix == null then 0 else lib.stringLength recipe.prefix;
+
+  # The longest value of a `generator` or `once` in bytes, as `sauce` makes it, prefix included, or null for a shape that `sauce` refuses.
   longestOf =
     recipe:
     let
@@ -162,6 +166,7 @@ let
           }
           .${recipe.encoding} or null;
       characters = (recipe.bytes * 8 + bits - 1) / bits;
+      prefix = prefixLength recipe;
     in
     if (recipe.keypair or null) != null then
       # `ED25519_BYTES` in `crates/sauce/src/make.rs`.
@@ -170,6 +175,7 @@ let
         && recipe.encoding == null
         && recipe.min == null
         && recipe.max == null
+        && recipe.prefix == null
         && recipe.bytes == null
       then
         387
@@ -184,7 +190,7 @@ let
     then
       recipe.max
     else if recipe.min == null && recipe.max == null && recipe.bytes != null && bits != null then
-      if recipe.encoding == "base64" then (characters + 3) / 4 * 4 else characters
+      prefix + (if recipe.encoding == "base64" then (characters + 3) / 4 * 4 else characters)
     else
       null;
 
@@ -207,6 +213,8 @@ let
     in
     if secret.generator != null && secret.once != null then
       throw "sauce.secrets.\"${name}\" sets both generator and once, and a secret can have one of them or neither."
+    else if recipe != null && recipe.min != null && prefixLength recipe >= recipe.min then
+      throw "sauce.secrets.\"${name}\" has a prefix of ${toString (prefixLength recipe)} bytes and a min of ${toString recipe.min}, and min and max count the prefix, so no random characters are left."
     else if secret.maxLength != null && longest != null && longest > secret.maxLength then
       throw "sauce.secrets.\"${name}\" makes values of up to ${toString longest} bytes, more than its maxLength of ${toString secret.maxLength}."
     else
