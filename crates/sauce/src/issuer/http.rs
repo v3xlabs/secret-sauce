@@ -69,6 +69,47 @@ pub enum RequestError {
     /// The provider has no permission of the name that the declaration asks for.
     #[error("{host} has no permission named {name:?}")]
     Permission { host: String, name: String },
+    /// A request that reads failed before the request that changes a token, such as the lookup of the user that owns it.
+    #[error("{0}; sauce sent nothing that changes the token")]
+    Unsent(Box<RequestError>),
+}
+
+impl RequestError {
+    /// `self`, which a request that reads failed with before the request that changes a token, so the provider changed nothing.
+    pub fn unsent(self) -> Self {
+        Self::Unsent(Box::new(self))
+    }
+
+    /// The error of the request that failed, under any [`RequestError::Unsent`].
+    pub fn cause(&self) -> &Self {
+        match self {
+            Self::Unsent(cause) => cause.cause(),
+            error => error,
+        }
+    }
+
+    /// Whether the provider changed nothing: sauce sent no request, or reached no server, or the provider answered with a 4xx status.
+    ///
+    /// A 5xx status or a lost reply can come after the provider took a request that changes a token, so the outcome is unknown.
+    pub fn changed_nothing(&self) -> bool {
+        match self {
+            Self::Reach { source, .. } => {
+                matches!(
+                    source,
+                    ureq::Error::HostNotFound | ureq::Error::ConnectionFailed
+                ) || matches!(source, ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::ConnectionRefused)
+            }
+            Self::Refused { status, .. } | Self::Status { status, .. } => {
+                (400..500).contains(status)
+            }
+            Self::Reference { .. }
+            | Self::NotBot { .. }
+            | Self::Days { .. }
+            | Self::Permission { .. }
+            | Self::Unsent(_) => true,
+            Self::Reply { .. } | Self::Expiry { .. } => false,
+        }
+    }
 }
 
 /// What is wrong with the body of a reply, without any value of it.
@@ -82,6 +123,9 @@ pub enum Fault {
     Missing(String),
     #[error("has a field of another type, at line {line} column {column}")]
     Type { line: usize, column: usize },
+    /// A field that is of the right type, and not of the form that the provider gives, such as an ID of another length.
+    #[error("gives `{0}` in a form that sauce does not read")]
+    Form(&'static str),
 }
 
 impl From<&serde_json::Error> for Fault {

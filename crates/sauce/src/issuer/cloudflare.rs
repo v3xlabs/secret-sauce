@@ -76,6 +76,10 @@ impl Plugin for CloudflareToken {
         Some(HOST.to_owned())
     }
 
+    fn checks(&self) -> bool {
+        true
+    }
+
     /// Cloudflare answers 401 for a token that it does not know, and gives the status and the expiry of one that it does.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
         check_at(&agent(), BASE, value)
@@ -183,8 +187,10 @@ fn make_at(
     declaration: &Declaration,
 ) -> Result<Made, RequestError> {
     let api = Api::new(agent, base);
-    let mut body =
-        Settings::checked(declaration).body(name, &api.permission_groups(credential)?)?;
+    let groups = api
+        .permission_groups(credential)
+        .map_err(RequestError::unsent)?;
+    let mut body = Settings::checked(declaration).body(name, &groups)?;
     if let Some(days) = declaration.days {
         body.insert("expires_on".to_owned(), json!(later(HOST, days)?));
     }
@@ -212,9 +218,11 @@ fn update_at(
 ) -> Result<Option<Date>, RequestError> {
     let id = TokenId::try_from(reference)?;
     let api = Api::new(agent, base);
-    let details = api.details(credential, &id)?;
-    let mut body =
-        Settings::checked(declaration).body(name, &api.permission_groups(credential)?)?;
+    let details = api.details(credential, &id).map_err(RequestError::unsent)?;
+    let groups = api
+        .permission_groups(credential)
+        .map_err(RequestError::unsent)?;
+    let mut body = Settings::checked(declaration).body(name, &groups)?;
     body.insert("status".to_owned(), json!(details.status));
     let expires_on = if renew {
         declaration.days.map(|days| later(HOST, days)).transpose()?

@@ -4,13 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Name, NameError};
+use sauce::format::{self, Date, Facts, Name, NameError, Value};
 
 use crate::{
     color::Color,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
-        self, Check, Inputs, Plugin, RequestError, Role,
+        self, Check, Inputs, Plugin, RequestError,
         input::{self, Moved, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError, Secret},
@@ -70,15 +70,14 @@ struct Target<'a> {
 
 /// What `sauce check` knows about a token before it sends it.
 enum State {
+    /// A token of the shape that its plugin knows, at the address that it was set for or one that the user confirmed.
     Ready {
-        text: String,
+        value: Value,
+        facts: Box<Facts>,
         opened: Opened,
     },
     /// A token that is not sent, with why, and whether `sauce set` fixes it.
-    Failed {
-        reason: String,
-        set_fixes: bool,
-    },
+    Failed { reason: String, set_fixes: bool },
 }
 
 /// How one check ended.
@@ -114,7 +113,7 @@ pub fn check(
     if glob {
         for (name, secret) in &secrets {
             if let Some(plugin) = plugin(secret).filter(|_| rotate::matches(pattern, name.as_str()))
-                && checks(plugin)
+                && plugin.checks()
             {
                 found.push((name, secret, plugin));
             }
@@ -122,16 +121,13 @@ pub fn check(
         if found.is_empty() {
             return Err(CheckError::NoMatch(pattern.to_owned()));
         }
-        if !yes && !say::terminal() {
-            return Err(CheckError::NoTerminal);
-        }
     } else {
         let name = pattern.parse::<Name>()?;
         let (name, secret) = secrets
             .get_key_value(&name)
             .ok_or(CheckError::NotDeclared(name))?;
         let plugin = plugin(secret).ok_or_else(|| CheckError::NoIssuer(name.clone()))?;
-        if !checks(plugin) {
+        if !plugin.checks() {
             return Err(CheckError::NoCheck {
                 name: name.clone(),
                 r#type: plugin.r#type(),
@@ -145,10 +141,21 @@ pub fn check(
     for &(name, secret, plugin) in &found {
         targets.push(target(&secrets, root, &admin, name, secret, plugin)?);
     }
-    targets.retain(|target| target.host.is_some() || matches!(target.state, State::Failed { .. }));
-    if glob && !yes && !confirm(&say.err, &targets).map_err(CheckError::Prompt)? {
-        println!("{} Nothing was sent.", say.out.mark(Mark::Skipped));
-        return Ok(());
+    for target in &mut targets {
+        confirm_address(&say.err, target, glob)?;
+    }
+    // The question counts only the tokens that can be sent, and with none there is nothing to ask.
+    let sendable = targets
+        .iter()
+        .any(|target| matches!(target.state, State::Ready { .. }));
+    if glob && !yes && sendable {
+        if !say::terminal() {
+            return Err(CheckError::NoTerminal);
+        }
+        if !confirm(&say.err, &targets).map_err(CheckError::Prompt)? {
+            println!("{} Nothing was sent.", say.out.mark(Mark::Skipped));
+            return Ok(());
+        }
     }
 
     let widths = (
@@ -167,7 +174,7 @@ pub fn check(
     let mut fixes = Vec::new();
     let mut failed = 0;
     for target in &targets {
-        let outcome = send(&say, &admin, target, glob)?;
+        let outcome = send(&say, target, glob);
         let passed = matches!(outcome, Outcome::Works { .. });
         if !passed {
             failed += 1;
@@ -204,19 +211,17 @@ fn target<'a>(
     plugin: &'static dyn Plugin,
 ) -> Result<Target<'a>, CheckError> {
     let fixed_host = plugin.host(&Inputs::default());
+    let failed = |host, reason, set_fixes| Target {
+        name,
+        plugin,
+        host,
+        state: State::Failed { reason, set_fixes },
+    };
     let path = secret.path(name, root)?;
     let text = match format::load(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Target {
-                name,
-                plugin,
-                host: fixed_host,
-                state: State::Failed {
-                    reason: String::from("no value"),
-                    set_fixes: true,
-                },
-            });
+            return Ok(failed(fixed_host, String::from("no value"), true));
         }
         Err(source) => return Err(CheckError::Read { path, source }),
     };
@@ -227,25 +232,57 @@ fn target<'a>(
         .expect("a secret with a plugin has an issuer");
     let opened = match input::open_urls(secrets, root, admin, name, declaration) {
         Ok(opened) => opened,
-        Err(error) => {
-            return Ok(Target {
-                name,
-                plugin,
-                host: fixed_host,
-                state: State::Failed {
-                    reason: error.to_string(),
-                    set_fixes: false,
-                },
-            });
-        }
+        Err(error) => return Ok(failed(fixed_host, error.to_string(), false)),
     };
-    let host = plugin.host(&opened.inputs());
+    let Some(host) = plugin.host(&opened.inputs()) else {
+        return Ok(failed(
+            None,
+            String::from("not sent, no provider address"),
+            false,
+        ));
+    };
+    let (value, facts) = {
+        let _step = Step::show(format!("Opening {name}…"));
+        admin.open(&text, name)?
+    };
+    if let Err(problem) = plugin.inspect(&value) {
+        return Ok(failed(
+            Some(host),
+            format!("not sent, the value {problem}"),
+            true,
+        ));
+    }
     Ok(Target {
         name,
         plugin,
-        host,
-        state: State::Ready { text, opened },
+        host: Some(host),
+        state: State::Ready {
+            value,
+            facts: Box::new(facts),
+            opened,
+        },
     })
+}
+
+/// Fails a ready `target` whose address changed since its token was set, unless the user confirms it on the terminal for a name.
+fn confirm_address(err: &Paint, target: &mut Target<'_>, glob: bool) -> Result<(), CheckError> {
+    let State::Ready { facts, opened, .. } = &target.state else {
+        return Ok(());
+    };
+    let Some(moved) = opened.moved(facts.issuer.as_ref()) else {
+        return Ok(());
+    };
+    let host = target.host.as_deref().expect("a ready target has a host");
+    let confirmed = !glob
+        && confirm_moved(err, target.name, &moved, target.plugin, host, "check")
+            .map_err(CheckError::Prompt)?;
+    if !confirmed {
+        target.state = State::Failed {
+            reason: format!("not sent, {moved}"),
+            set_fixes: true,
+        };
+    }
+    Ok(())
 }
 
 /// Lists the hosts that the tokens of `targets` go to, and asks once whether to send them, no by default, because a pattern can match tokens that the user did not mean.
@@ -280,46 +317,29 @@ fn confirm(err: &Paint, targets: &[Target<'_>]) -> io::Result<bool> {
     say::ask(err, "Send them to check them?", false)
 }
 
-/// Opens the value of `target`, checks its shape and its address, and sends it to its provider: with a request line for a name, and with a spinner for a pattern.
-fn send(say: &Say, admin: &Admin, target: &Target<'_>, glob: bool) -> Result<Outcome, CheckError> {
-    let (text, opened) = match &target.state {
-        State::Ready { text, opened } => (text, opened),
+/// Sends the value of `target` to its provider: with a request line for a name, and with a spinner for a pattern.
+fn send(say: &Say, target: &Target<'_>, glob: bool) -> Outcome {
+    let (value, facts, opened) = match &target.state {
+        State::Ready {
+            value,
+            facts,
+            opened,
+        } => (value, facts, opened),
         State::Failed { reason, set_fixes } => {
-            return Ok(Outcome::Failed {
+            return Outcome::Failed {
                 reason: reason.clone(),
                 set_fixes: *set_fixes,
-            });
+            };
         }
     };
     let name = target.name;
     let plugin = target.plugin;
     let host = target.host.as_deref().expect("a ready target has a host");
-    let (value, facts) = {
-        let _step = Step::show(format!("Opening {name}…"));
-        admin.open(text, name)?
-    };
-    if let Err(problem) = plugin.inspect(&value) {
-        return Ok(Outcome::Failed {
-            reason: format!("not sent, the value {problem}"),
-            set_fixes: true,
-        });
-    }
-    if let Some(moved) = opened.moved(facts.issuer.as_ref()) {
-        let confirmed = !glob
-            && confirm_moved(&say.err, name, &moved, plugin, host, "check")
-                .map_err(CheckError::Prompt)?;
-        if !confirmed {
-            return Ok(Outcome::Failed {
-                reason: format!("not sent, {moved}"),
-                set_fixes: true,
-            });
-        }
-    }
     let inputs = opened.inputs();
     let err = &say.err;
     let reply = if glob {
         let _step = Step::show(format!("Checking {name} at {host}…"));
-        plugin.check(&value, &inputs)
+        plugin.check(value, &inputs)
     } else {
         let request = Request::start(
             err,
@@ -329,7 +349,7 @@ fn send(say: &Say, admin: &Admin, target: &Target<'_>, glob: bool) -> Result<Out
                 err.host(plugin, host)
             ),
         );
-        let reply = plugin.check(&value, &inputs);
+        let reply = plugin.check(value, &inputs);
         match &reply {
             Ok(Check::Works { .. }) => request.done(),
             Ok(Check::Refused) => request.rejected(),
@@ -337,7 +357,7 @@ fn send(say: &Say, admin: &Admin, target: &Target<'_>, glob: bool) -> Result<Out
         }
         reply
     };
-    Ok(match reply {
+    match reply {
         Ok(Check::Works { expires, .. }) => Outcome::Works {
             expires,
             file: expires
@@ -353,7 +373,7 @@ fn send(say: &Say, admin: &Admin, target: &Target<'_>, glob: bool) -> Result<Out
             reason: failure(&error),
             set_fixes: false,
         },
-    })
+    }
 }
 
 /// The reason of a failed request on one row.
@@ -435,12 +455,6 @@ fn hint(fixes: &[Name]) -> String {
         .map(|name| format!("sauce set {name}"))
         .collect();
     format!("\nhint: run {}", commands.join(" and "))
-}
-
-/// Whether `plugin` has a check: a fixed host, or one from its `url` input.
-fn checks(plugin: &dyn Plugin) -> bool {
-    plugin.host(&Inputs::default()).is_some()
-        || plugin.reads().iter().any(|read| read.role == Role::Url)
 }
 
 /// Warns that the address of `name` changed since its token was set, and asks on the terminal whether to `verb` it at `host` anyway; no by default, and `false` with no terminal.

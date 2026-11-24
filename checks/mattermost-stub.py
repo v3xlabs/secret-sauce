@@ -4,9 +4,11 @@ Its replies copy those of Mattermost 11.10.1: the create and rotate handlers in 
 
 It writes its port to the file of the first argument, takes the admin token of the second argument as the personal access token of the System Admin admin, and gives the version of the third argument in X-Version-Id.
 It keeps no state on disk and knows the bot notes only.
+While a file named `lose` is in its folder, it makes, rotates or revokes a token as asked, and closes the connection halfway through the reply, as a reply lost on the way.
 """
 
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -24,13 +26,16 @@ def new_secret():
 
 
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, body):
+    def reply(self, status, body, lost=False):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("X-Version-Id", VERSION)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
+        if lost and os.path.exists("lose"):
+            data = data[: len(data) // 2]
+            self.close_connection = True
         self.wfile.write(data)
 
     def token(self):
@@ -65,15 +70,15 @@ class Handler(BaseHTTPRequestHandler):
                 "is_active": True,
                 "expires_at": body.get("expires_at", 0),
             }
-            return self.reply(200, {"id": token_id, "user_id": BOT_ID, **tokens[token_id]})
+            return self.reply(200, {"id": token_id, "user_id": BOT_ID, **tokens[token_id]}, lost=True)
         if self.path == "/api/v4/users/tokens/rotate" and body.get("token_id") in tokens:
             entry = tokens[body["token_id"]]
             entry["token"] = new_secret()
             entry["expires_at"] = body.get("expires_at", entry["expires_at"])
-            return self.reply(200, {"id": body["token_id"], "user_id": BOT_ID, **entry})
+            return self.reply(200, {"id": body["token_id"], "user_id": BOT_ID, **entry}, lost=True)
         if self.path == "/api/v4/users/tokens/revoke" and body.get("token_id") in tokens:
             del tokens[body["token_id"]]
-            return self.reply(200, {"status": "OK"})
+            return self.reply(200, {"status": "OK"}, lost=True)
         return self.reply(400, {"id": "api.context.invalid_param.app_error"})
 
     def log_message(self, format, *args):

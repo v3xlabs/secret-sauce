@@ -50,10 +50,21 @@ pub enum RotateError {
         host: String,
         change: String,
     },
-    #[error("{source}\nThe current token of {name} may already be invalid; check it at {host}.")]
-    Roll {
+    /// A request that rolls a token failed after the provider may have taken it, which ends the old value.
+    #[error("{source}\nThe current token of {name} may already be invalid; check it at {page}.")]
+    Rolled {
         name: Name,
-        host: String,
+        page: String,
+        #[source]
+        source: Box<RequestError>,
+    },
+    /// A request that makes a token failed after the provider may have taken it, which leaves a token that no file records.
+    #[error(
+        "{source}\nThe provider may have made a new token for {name} that no file records; check it at {page}."
+    )]
+    Created {
+        name: Name,
+        page: String,
         #[source]
         source: Box<RequestError>,
     },
@@ -126,6 +137,30 @@ pub enum RotateError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
+}
+
+impl RotateError {
+    /// The error for a failed request of `name` that rolls a token, or with no `roll` makes one, at `host`, which says that nothing changed only when `source` shows it.
+    ///
+    /// Any other failure may come after the provider took the request, when only its reply was lost.
+    fn request(
+        name: &Name,
+        plugin: &dyn Plugin,
+        host: &str,
+        roll: bool,
+        source: RequestError,
+    ) -> Self {
+        let (name, source) = (name.clone(), Box::new(source));
+        if source.changed_nothing() {
+            return Self::Make { name, source };
+        }
+        let page = plugin.keys_page().unwrap_or(host).to_owned();
+        if roll {
+            Self::Rolled { name, page, source }
+        } else {
+            Self::Created { name, page, source }
+        }
+    }
 }
 
 /// One secret that gets a new value.
@@ -363,14 +398,12 @@ impl Rotation<'_> {
                         ),
                     )
                 };
+                let failed =
+                    |roll, source| RotateError::request(self.name, *plugin, &host, roll, source);
                 let rolled = match roll {
                     Some(reference) => line("Rotating")
                         .end(plugin.roll(credential, reference, declaration, inputs))
-                        .map_err(|source| RotateError::Roll {
-                            name: self.name.clone(),
-                            host: host.clone(),
-                            source: Box::new(source),
-                        })?,
+                        .map_err(|source| failed(true, source))?,
                     None => None,
                 };
                 let is_rolled = rolled.is_some();
@@ -378,10 +411,7 @@ impl Rotation<'_> {
                     Some(made) => made,
                     None => line("Creating")
                         .end(plugin.make(credential, self.name, declaration, inputs))
-                        .map_err(|source| RotateError::Make {
-                            name: self.name.clone(),
-                            source: Box::new(source),
-                        })?,
+                        .map_err(|source| failed(false, source))?,
                 };
                 *token = Some((made.reference.clone(), is_rolled));
                 let issuer = declaration
@@ -535,18 +565,21 @@ fn one_by_one(
                 rotated(&say.out, rotation, &renewal);
                 saved.push(rotation.name);
             }
-            // A failed roll may have ended the old value already, so it never says that nothing changed.
+            // A request that the provider may have taken can have ended the old value or made a token already, so it never says that nothing changed.
             Err(source)
                 if saved.is_empty()
                     && token.is_none()
-                    && !matches!(source, RotateError::Roll { .. }) =>
+                    && !matches!(
+                        source,
+                        RotateError::Rolled { .. } | RotateError::Created { .. }
+                    ) =>
             {
                 return Err(RotateError::Unchanged(Box::new(source)));
             }
             Err(source) => {
-                // A rolled token lost its old value, and so may one whose roll failed, so only the rotations after it keep theirs.
+                // A rolled token lost its old value, and so may one whose roll the provider may have taken, so only the rotations after it keep theirs.
                 let rolled = token.as_ref().is_some_and(|(_, rolled)| *rolled)
-                    || matches!(source, RotateError::Roll { .. });
+                    || matches!(source, RotateError::Rolled { .. });
                 let rest = if rolled { index + 1 } else { index };
                 let unsaved = rotations[rest..].iter().map(|rotation| rotation.name);
                 return Err(RotateError::Stopped {

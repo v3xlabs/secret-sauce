@@ -231,6 +231,10 @@ impl Plugin for GithubPat {
         Some(HOST.to_owned())
     }
 
+    fn checks(&self) -> bool {
+        true
+    }
+
     /// GitHub answers 401 for a token that does not work, and gives the expiry of one that works in a header.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
         check_at(

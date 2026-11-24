@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
@@ -124,15 +125,6 @@ pub enum SetError {
         #[source]
         source: Box<SetError>,
     },
-    /// An error that `sauce set` raises before it writes anything.
-    #[error("{0}\nNothing changed.")]
-    Unchanged(Box<SetError>),
-    /// An error after a chain of secrets wrote some of its files.
-    #[error("{source}\nSaved {} before it stopped.", .written.join(" and "))]
-    Stopped {
-        source: Box<SetError>,
-        written: Vec<String>,
-    },
     #[error(transparent)]
     Encrypt(#[from] format::WriteError),
     #[error(transparent)]
@@ -142,6 +134,53 @@ pub enum SetError {
     #[error(transparent)]
     Open(#[from] OpenError),
 }
+
+/// A `sauce set` that failed, and the files of its chain that it saved before the failure.
+#[derive(Debug)]
+pub struct Stopped {
+    pub error: Box<SetError>,
+    /// The files that the run saved, as the manifests name them.
+    pub saved: Vec<String>,
+}
+
+impl SetError {
+    /// Whether the user refused a choice, or gave a value that sauce or the provider refused, which skips the secret in the walk of `sauce generate`.
+    pub fn refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing { .. }
+                | Self::Input { .. }
+                | Self::Shape { .. }
+                | Self::Empty
+                | Self::Refused { .. }
+                | Self::NotConfirmed
+        )
+    }
+
+    /// Whether the error comes before `sauce set` writes the file of its secret: a refusal, or a request that failed before sauce had a value.
+    fn unwritten(&self) -> bool {
+        self.refused()
+            || matches!(
+                self,
+                Self::Check { .. } | Self::Make { .. } | Self::Redeem { .. }
+            )
+    }
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)?;
+        if !self.saved.is_empty() {
+            write!(f, "\nSaved {} before it stopped.", self.saved.join(" and "))
+        } else if self.error.unwritten() {
+            f.write_str("\nNothing changed.")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// What the caller of `sauce set` decided before it runs.
 #[derive(Clone, Copy)]
@@ -275,8 +314,8 @@ struct Run<'a> {
     admin: Option<Admin>,
     /// The value and the version of each secret that this run wrote or opened, so that a secret that needs it later in the run does not open it again.
     known: BTreeMap<Name, (Value, u32)>,
-    /// The files that this run wrote, as the manifests name them.
-    written: Vec<String>,
+    /// The files that this run saved, as the manifests name them.
+    written: &'a mut Vec<String>,
 }
 
 impl Run<'_> {
@@ -436,27 +475,6 @@ impl Run<'_> {
             .iter()
             .map(|reference| (reference.key.key, &self.known[reference.secret].0))
             .collect()
-    }
-
-    /// `error` with the files of the chain that this run wrote before it, or with the assurance that it wrote none, for an error about a value or a choice of the user.
-    fn stopped(&self, error: SetError) -> SetError {
-        if !self.written.is_empty() {
-            return SetError::Stopped {
-                source: Box::new(error),
-                written: self.written.clone(),
-            };
-        }
-        match error {
-            SetError::Missing { .. }
-            | SetError::Input { .. }
-            | SetError::Shape { .. }
-            | SetError::Refused { .. }
-            | SetError::Check { .. }
-            | SetError::Make { .. }
-            | SetError::Redeem { .. }
-            | SetError::NotConfirmed => SetError::Unchanged(Box::new(error)),
-            error => error,
-        }
     }
 
     /// Asks whether the value of `name` may be encrypted for its declared readers, unless `--yes` approves it.
@@ -904,6 +922,8 @@ impl Run<'_> {
 /// A secret with an issuer shows how to make the token on a terminal, and takes only a value of the shape its plugin knows.
 /// On a terminal with `network`, its provider makes the token or checks the value, and the expiry that the provider gives comes after `dates` only.
 /// On a terminal, the secrets that its issuer refers to and that have no value come first, each after the secrets that it refers to.
+///
+/// It gives the files that it saved, also when it fails after some of them.
 pub fn set(
     machines: &Machines,
     root: &Path,
@@ -911,6 +931,26 @@ pub fn set(
     dates: Dates,
     identity: Option<&Path>,
     choices: Choices,
+) -> Result<Vec<String>, Stopped> {
+    let mut saved = Vec::new();
+    match chain(machines, root, name, dates, identity, choices, &mut saved) {
+        Ok(()) => Ok(saved),
+        Err(error) => Err(Stopped {
+            error: Box::new(error),
+            saved,
+        }),
+    }
+}
+
+/// [`set`], which adds each file that it saves to `saved`.
+fn chain(
+    machines: &Machines,
+    root: &Path,
+    name: &str,
+    dates: Dates,
+    identity: Option<&Path>,
+    choices: Choices,
+    saved: &mut Vec<String>,
 ) -> Result<(), SetError> {
     let name = name.parse::<Name>()?;
     let secrets = machines.secrets()?;
@@ -931,10 +971,10 @@ pub fn set(
     if let Some(dependency) = missing.first()
         && !terminal
     {
-        return Err(SetError::Unchanged(Box::new(SetError::Missing {
+        return Err(SetError::Missing {
             name,
             dependency: (*dependency).clone(),
-        })));
+        });
     }
 
     let mut run = Run {
@@ -947,7 +987,7 @@ pub fn set(
         say: Say::new(&secrets),
         admin: None,
         known: BTreeMap::new(),
-        written: Vec::new(),
+        written: saved,
     };
     let no_dates = Dates {
         issued: None,
@@ -960,16 +1000,14 @@ pub fn set(
             .copied()
             .chain([&name])
             .find(|needer| refers_to(&secrets, needer, dependency));
-        run.write(dependency, no_dates, required_by, true)
-            .map_err(|error| run.stopped(error))?;
+        run.write(dependency, no_dates, required_by, true)?;
     }
     run.write(&name, dates, None, !choices.walked)
-        .map_err(|error| run.stopped(error))
 }
 
 /// The hint of a failed make: a refused credential that the user pasted must be the one that the plugin names, and else the hand path is left.
 fn make_hint(name: &Name, credential: Option<&Credential>, source: &RequestError) -> String {
-    match (credential, source) {
+    match (credential, source.cause()) {
         (Some(credential), RequestError::Refused { .. } | RequestError::Status { .. }) => format!(
             "the {} must be {}; run sauce set {name} again",
             credential.label, credential.kind

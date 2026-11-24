@@ -4,7 +4,6 @@
 //! A token is the 26 characters of a Mattermost ID, and so is the ID of the token, which the facts keep as the `ref`.
 
 use crate::color::Brand;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sauce::format::{Date, Name, Value};
 use serde::Deserialize;
@@ -12,7 +11,9 @@ use serde_json::json;
 
 use super::{
     Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made, Plugin,
-    RequestError, Role, SecretSetting, UrlCheck, http,
+    RequestError, Role, SecretSetting, UrlCheck,
+    http::{self, Fault},
+    timestamp,
 };
 
 /// The credential in the words of "Personal access tokens" of the Mattermost docs, where a System Admin makes tokens for bots and other users.
@@ -61,6 +62,8 @@ enum SettingsError {
         "it has the bot {0:?}; a Mattermost username is 3 to 22 characters of `a-z`, `0-9`, `.`, `-` and `_` that start with `a-z`"
     )]
     Bot(String),
+    #[error("days = {0} is out of range; sauce cannot store a date after the year 9999")]
+    Days(u16),
 }
 
 /// The settings of the plugin in the declaration.
@@ -140,6 +143,10 @@ impl Plugin for MattermostToken {
     /// The address of the server with its path, because two servers can share a host under two paths.
     fn base(&self, inputs: &Inputs<'_>) -> Option<String> {
         inputs.get("url").map(|_| url(inputs))
+    }
+
+    fn checks(&self) -> bool {
+        true
     }
 
     /// `GET /api/v4/users/me` answers 401 for a token that does not work, and names the user of one that works.
@@ -236,6 +243,11 @@ fn describe(
     inputs: &Inputs<'_>,
 ) -> Result<Description, SettingsError> {
     let settings = settings(declaration)?;
+    if let Some(days) = declaration.days
+        && Date::today().after(days.get()).is_none()
+    {
+        return Err(SettingsError::Days(days.get()));
+    }
     let address = inputs
         .get("url")
         .map(|url| base(&String::from_utf8_lossy(url.expose())).to_owned());
@@ -359,40 +371,12 @@ fn make_at(
     name: &Name,
     declaration: &Declaration,
 ) -> Result<Made, RequestError> {
-    let version = version_at(agent, url)?;
+    let version = version_at(agent, url).map_err(RequestError::unsent)?;
     let settings = settings(declaration)
         .expect("`describe` passed the declaration before sauce asked to make a token");
-    let (user, user_request) = match &settings.bot {
-        Some(bot) => (
-            format!("{url}/api/v4/users/username/{bot}"),
-            "GET /api/v4/users/username/{username}",
-        ),
-        None => (format!("{url}/api/v4/users/me"), "GET /api/v4/users/me"),
-    };
-    let (status, body) = send(
-        url,
-        agent
-            .get(user)
-            .header("Authorization", bearer(credential))
-            .call(),
-    )?;
-    expect(url, status, &[200])?;
-    let user = parse::<User>(url, user_request, status, &body)?;
-    if let Some(bot) = settings.bot.filter(|_| !user.is_bot) {
-        return Err(RequestError::NotBot {
-            host: host(url).to_owned(),
-            // The declaration names the bot, and the reply of the server is never quoted.
-            username: bot,
-        });
-    }
-    if !is_id(user.id.as_bytes()) {
-        return Err(RequestError::Reference {
-            host: host(url).to_owned(),
-            reference: String::from("a user ID that is not a Mattermost ID"),
-        });
-    }
+    let user = owner_at(agent, url, credential, settings.bot).map_err(RequestError::unsent)?;
     let mut request = json!({ "description": label(name) });
-    if let Some(expires_at) = expires_at(version, EXPIRY_VERSION, declaration) {
+    if let Some(expires_at) = expires_at(url, version, EXPIRY_VERSION, declaration)? {
         request["expires_at"] = expires_at.into();
     }
     let (status, body) = send(
@@ -408,6 +392,42 @@ fn make_at(
     made(url, CREATE_REQUEST, status, &body)
 }
 
+/// The bot `bot`, or the user of `credential` with no bot, which owns the token that `make_at` makes.
+fn owner_at(
+    agent: &ureq::Agent,
+    url: &str,
+    credential: &Value,
+    bot: Option<String>,
+) -> Result<User, RequestError> {
+    let (user, user_request) = match &bot {
+        Some(bot) => (
+            format!("{url}/api/v4/users/username/{bot}"),
+            "GET /api/v4/users/username/{username}",
+        ),
+        None => (format!("{url}/api/v4/users/me"), "GET /api/v4/users/me"),
+    };
+    let (status, body) = send(
+        url,
+        agent
+            .get(user)
+            .header("Authorization", bearer(credential))
+            .call(),
+    )?;
+    expect(url, status, &[200])?;
+    let user = parse::<User>(url, user_request, status, &body)?;
+    if let Some(bot) = bot.filter(|_| !user.is_bot) {
+        return Err(RequestError::NotBot {
+            host: host(url).to_owned(),
+            // The declaration names the bot, and the reply of the server is never quoted.
+            username: bot,
+        });
+    }
+    if !is_id(user.id.as_bytes()) {
+        return Err(malformed(url, user_request, status, "id"));
+    }
+    Ok(user)
+}
+
 /// Gives the token `reference` a new value with `POST /api/v4/users/tokens/rotate` from server 11.10 on, and `None` before.
 fn roll_at(
     agent: &ureq::Agent,
@@ -417,12 +437,12 @@ fn roll_at(
     declaration: &Declaration,
 ) -> Result<Option<Made>, RequestError> {
     let reference = token_id(url, reference)?;
-    let version = version_at(agent, url)?;
+    let version = version_at(agent, url).map_err(RequestError::unsent)?;
     if version.is_none_or(|(major, minor, _)| (major, minor) < ROTATE_VERSION) {
         return Ok(None);
     }
     let mut request = json!({ "token_id": reference });
-    if let Some(expires_at) = expires_at(version, ROTATE_VERSION, declaration) {
+    if let Some(expires_at) = expires_at(url, version, ROTATE_VERSION, declaration)? {
         request["expires_at"] = expires_at.into();
     }
     let (status, body) = send(
@@ -458,29 +478,27 @@ fn revoke_at(
 
 /// The expiry in Unix milliseconds `days` from now, for a server of at least version `from`.
 fn expires_at(
+    url: &str,
     version: Option<(u32, u32, u32)>,
     from: (u32, u32),
     declaration: &Declaration,
-) -> Option<u64> {
-    let (major, minor, _) = version?;
+) -> Result<Option<u64>, RequestError> {
+    let (Some((major, minor, _)), Some(days)) = (version, declaration.days) else {
+        return Ok(None);
+    };
     if (major, minor) < from {
-        return None;
+        return Ok(None);
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .as_millis();
-    let days = u128::from(declaration.days?.get());
-    u64::try_from(now + days * 86_400_000).ok()
+    Ok(Some(timestamp::end(host(url), days)? * 1000))
 }
 
 fn made(url: &str, request: &'static str, status: u16, body: &str) -> Result<Made, RequestError> {
     let token = parse::<AccessToken>(url, request, status, body)?;
-    if !is_id(token.token.as_bytes()) || !is_id(token.id.as_bytes()) {
-        return Err(RequestError::Reference {
-            host: host(url).to_owned(),
-            reference: String::from("a token or an ID that is not a Mattermost ID"),
-        });
+    if !is_id(token.token.as_bytes()) {
+        return Err(malformed(url, request, status, "token"));
+    }
+    if !is_id(token.id.as_bytes()) {
+        return Err(malformed(url, request, status, "id"));
     }
     Ok(Made {
         value: Value::from(token.token.into_bytes()),
@@ -500,6 +518,16 @@ fn token_id<'a>(url: &str, reference: &'a str) -> Result<&'a str, RequestError> 
             host: host(url).to_owned(),
             reference: reference.to_owned(),
         })
+    }
+}
+
+/// The error for the reply to `request` with `status` whose `field` is not a Mattermost ID.
+fn malformed(url: &str, request: &'static str, status: u16, field: &'static str) -> RequestError {
+    RequestError::Reply {
+        host: host(url).to_owned(),
+        request,
+        status,
+        fault: Fault::Form(field),
     }
 }
 
@@ -748,7 +776,7 @@ mod tests {
         server.finish();
         assert!(
             matches!(
-                &wrong_type,
+                wrong_type.cause(),
                 RequestError::Reply {
                     request: "GET /api/v4/users/username/{username}",
                     status: 200,
@@ -759,21 +787,31 @@ mod tests {
             "{wrong_type:?}"
         );
         assert!(
-            matches!(&bad_id, RequestError::Reference { .. }),
+            matches!(
+                bad_id.cause(),
+                RequestError::Reply {
+                    request: "GET /api/v4/users/username/{username}",
+                    status: 200,
+                    fault: Fault::Form("id"),
+                    ..
+                }
+            ),
             "{bad_id:?}"
         );
         assert!(
-            matches!(&person, RequestError::NotBot { username, .. } if username == "teapot"),
+            matches!(person.cause(), RequestError::NotBot { username, .. } if username == "teapot"),
             "{person:?}"
         );
         assert!(
             matches!(
-                &missing,
+                missing.cause(),
                 RequestError::Reply { fault: Fault::Missing(field), .. } if field == "username"
             ),
             "{missing:?}"
         );
         for error in [wrong_type, bad_id, person, missing] {
+            // Each one fails before the request that makes the token.
+            assert!(error.changed_nothing(), "{error:?}");
             assert!(!error.to_string().contains(TOKEN), "{error:?}");
         }
     }

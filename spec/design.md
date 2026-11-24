@@ -510,6 +510,7 @@ Every request shows on stderr as one line that stays on the screen, `→ Checkin
 `sauce set --no-network` sends nothing, and with no terminal `sauce set` sends nothing either, because the value comes from stdin.
 A request follows no redirect and stops after 30 seconds.
 An error about a reply names the request, the status and what is wrong with the reply, such as a missing field, and never text or a value from the reply, because that text can quote the token or the credential.
+A reply with a 4xx status is a refusal that changed nothing, and a 5xx status or a lost reply to a request that makes, changes or ends a token leaves the outcome unknown, so `sauce` never says `Nothing changed.` after one.
 `list`, `status` and `get` never use the network, `sauce generate` uses it only in the `sauce set` that it offers on a terminal, and `sauce-install` never runs a plugin.
 
 `sauce check` asks the provider of each secret with an issuer whether it takes the value, and writes no file.

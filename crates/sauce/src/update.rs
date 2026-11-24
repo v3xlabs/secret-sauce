@@ -85,6 +85,16 @@ pub enum UpdateError {
         #[source]
         source: RequestError,
     },
+    /// The update request failed after the provider may have taken it, which changes the settings of the token and keeps its value.
+    #[error(
+        "cannot update {name}: {source}\nThe settings of the token of {name} may have changed; check it at {page}."
+    )]
+    Sent {
+        name: Name,
+        page: String,
+        #[source]
+        source: Box<RequestError>,
+    },
     #[error(
         "the record of {name} has the token ID {reference:?}, which sauce cannot use: {source}"
     )]
@@ -136,6 +146,21 @@ impl UpdateError {
                 page,
             },
             _ => Self::NoReference(name.clone()),
+        }
+    }
+
+    /// The error for a failed update request of `name` at `host`, which says that nothing changed only when `source` shows it.
+    fn request(name: &Name, plugin: &dyn Plugin, host: &str, source: RequestError) -> Self {
+        if source.changed_nothing() {
+            return Self::Request {
+                name: name.clone(),
+                source,
+            };
+        }
+        Self::Sent {
+            name: name.clone(),
+            page: plugin.keys_page().unwrap_or(host).to_owned(),
+            source: Box::new(source),
         }
     }
 }
@@ -269,10 +294,7 @@ impl Opened<'_> {
         );
         let expires = request
             .end(plugin.update(credential, reference, name, declaration, renew, &inputs))
-            .map_err(|source| UpdateError::Request {
-                name: name.clone(),
-                source,
-            })?;
+            .map_err(|source| UpdateError::request(name, plugin, &host, source))?;
         let facts = Facts {
             issued: if renew {
                 Some(Date::today())

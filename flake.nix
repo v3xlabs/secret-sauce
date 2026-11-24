@@ -1696,10 +1696,40 @@
                 [[ $(rotated) -eq 1 && $(created) -eq 3 ]]
                 sauce get notes_mattermost_token $mm | grep -x 'version: 4'
 
+                # A revoke that cannot write the record with no token ID sends nothing, and the token keeps working.
+                files > before
+                chmod 555 example/secrets
+                if sauce revoke notes_mattermost_token $mm < /dev/null; then exit 1; fi
+                chmod 755 example/secrets
+                [[ $(grep -c '^POST /api/v4/users/tokens/revoke$' mm.log) -eq 1 ]]
+                diff before <(files)
+                sauce check notes_mattermost_token $mm < /dev/null
+
+                # A revoke whose reply is lost keeps the file as it was, and removes the record that it staged before the request.
+                touch lose
+                if sauce revoke notes_mattermost_token $mm < /dev/null; then exit 1; fi
+                rm lose
+                [[ $(grep -c '^POST /api/v4/users/tokens/revoke$' mm.log) -eq 2 ]]
+                diff before <(files)
+
+                # A create whose reply is lost may have made a token, so sauce rotate says so and never says that nothing changed.
+                files > before
+                touch lose
+                if sauce rotate notes_mattermost_token --manifest days.json 2> error; then exit 1; fi
+                rm lose
+                [[ $(created) -eq 4 ]]
+                grep -F 'may have made a new token for notes_mattermost_token that no file records' error
+                if grep -Fx 'Nothing changed.' error; then exit 1; fi
+                diff before <(files)
+
                 # A new version of the address keeps the token away from the server until it is confirmed on a terminal, which --yes does not do.
                 printf %s "$url/" | sauce set mattermost/url --no-network $mm
                 requests=$(wc -l < mm.log)
                 if sauce check notes_mattermost_token --yes $mm; then exit 1; fi
+                [[ $(wc -l < mm.log) -eq $requests ]]
+                # A pattern asks nothing when no token can be sent, and fails.
+                if python ${./checks/pty-answers.py} n sauce check 'notes_*' $mm > batch; then cat batch; exit 1; fi
+                [[ $(grep -c '^? ' batch) -eq 0 ]]
                 [[ $(wc -l < mm.log) -eq $requests ]]
 
                 # On a terminal, sauce generate offers sauce set for each secret with an issuer and no value, in the order of the references.
@@ -1718,6 +1748,14 @@
                 sauce generate $mm < /dev/null > listed
                 if grep -F 'Set up' listed; then exit 1; fi
                 grep -F 'sauce set notes_mattermost_token' listed
+                # A failure that is no refused value or choice stops the walk and the command, and names the file that sauce set saved before it.
+                rm example/secrets/mattermost/admin-token.sauce.yaml
+                chmod 555 example/secrets
+                if python ${./checks/pty-answers.py} $'n\ny\n\n'"$admin" sauce generate $mm > walk; then cat walk; exit 1; fi
+                chmod 755 example/secrets
+                test -e example/secrets/mattermost/admin-token.sauce.yaml
+                test ! -e $bot
+                grep -Fx 'Saved example/secrets/mattermost/admin-token.sauce.yaml before it stopped.' walk
                 kill $stub
 
                 # openrouter-key: sauce set asks for a management key, then offers a link, and the pasted key goes to OpenRouter with no question; the sandbox has no network, so the request fails, and nothing changes.

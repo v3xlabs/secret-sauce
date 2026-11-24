@@ -250,22 +250,19 @@ fn walk<'a>(
                 walked: true,
             },
         ) {
-            Ok(()) => {}
-            Err(error @ (SetError::Unchanged(_) | SetError::Stopped { .. })) => {
-                say::error(&error);
+            Ok(saved) => written.extend(saved),
+            Err(stopped) if stopped.error.refused() => {
+                say::error(&stopped);
                 println!(
                     "{} Skipped {}",
                     say.out.mark(Mark::Skipped),
                     say.out.name(name.as_str())
                 );
+                written.extend(stopped.saved);
             }
-            Err(error) => {
-                for &set in &unset {
-                    if has_file(secrets, set, root)? {
-                        written.push(secrets[set].definition.file.display().to_string());
-                    }
-                }
-                let source = Box::new(error);
+            Err(stopped) => {
+                written.extend(stopped.saved);
+                let source = stopped.error;
                 return Err(if written.is_empty() {
                     GenerateError::Set(source)
                 } else {

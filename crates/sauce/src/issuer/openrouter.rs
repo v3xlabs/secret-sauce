@@ -76,6 +76,10 @@ impl Plugin for OpenRouterKey {
         Some(HOST.to_owned())
     }
 
+    fn checks(&self) -> bool {
+        true
+    }
+
     /// OpenRouter answers 401 for a key that it does not know or that expired, and gives the expiry of one that it does.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
         check_at(&agent(), BASE, value)

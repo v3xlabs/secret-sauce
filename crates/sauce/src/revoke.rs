@@ -1,6 +1,6 @@
 use std::{
     ffi::OsStr,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -17,7 +17,7 @@ use crate::{
         input::{self, InputError, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError},
-    publish::{self, Lock, PublishError, Update},
+    publish::{self, Lock, PublishError},
     say::{self, Mark, Paint, Request, Say},
     spinner::Step,
 };
@@ -82,10 +82,20 @@ pub enum RevokeError {
         "the declaration of {0} has no provider address now\nhint: delete the token on the website of the provider"
     )]
     NoHost(Name),
+    #[error("cannot write the file of {name} with no token ID: {problem}\nNothing was sent.")]
+    Unwritable { name: Name, problem: String },
     #[error(
         "revoked the token of {name}, but its file was not updated: {problem}\nhint: run sauce set {name} to give it a new value"
     )]
     Forget { name: Name, problem: String },
+    /// An error after which the file that sauce staged, which holds the value encrypted, is still next to the file of the secret.
+    #[error("{source}\ncannot remove the staged file {}: {unlink}", path.display())]
+    Leftover {
+        #[source]
+        source: Box<RevokeError>,
+        path: PathBuf,
+        unlink: io::Error,
+    },
     #[error(
         "{name} was not sent to {host}: {change}\nhint: run sauce set {name} to record the new address"
     )]
@@ -125,7 +135,7 @@ impl RevokeError {
 /// Revokes the token of `name` at its provider, or with `previous` the token of the latest earlier value in git that differs from the value now.
 ///
 /// The command names one secret, so it asks no question, unless the address of the token changed since it was set.
-/// Without `previous` it then writes the value with no `ref` in its record.
+/// Without `previous` it stages the value with no `ref` in its record before the request, and puts it in place after the request.
 pub fn revoke(
     machines: &ReadManifests,
     root: &Path,
@@ -199,6 +209,12 @@ pub fn revoke(
         .or_else(|| credential::declared(plugin, &inputs))
         .expect("the declaration names a credential, or the user gave one");
     let lock = lock(root, &path, &text)?;
+    // The record with no `ref` is ready before the request, which cannot be undone.
+    let staged = if previous {
+        None
+    } else {
+        Some(stage(&name, &path, &text, &value, now)?)
+    };
     let request = Request::start(
         err,
         format!(
@@ -207,22 +223,31 @@ pub fn revoke(
             err.host(plugin, &host)
         ),
     );
-    request
-        .end(plugin.revoke(credential, reference, &inputs))
-        .map_err(|source| RevokeError::Request {
-            name: name.clone(),
-            source,
-        })?;
-    let out = &say.out;
+    if let Err(source) = request.end(plugin.revoke(credential, reference, &inputs)) {
+        let error = RevokeError::Request { name, source };
+        return Err(match staged {
+            Some(staged) => discard(&staged, error),
+            None => error,
+        });
+    }
+    if let Some(staged) = staged {
+        install(&lock, &name, &path, &text, &staged)?;
+    }
+    revoked(&say.out, &name, previous);
+    Ok(())
+}
+
+/// Prints that the token of `name` was revoked, and for the current token how it gets a new value.
+fn revoked(out: &Paint, name: &Name, previous: bool) {
     if previous {
         println!(
             "{} Revoked the previous token of {}",
             out.mark(Mark::Done),
             out.name(name.as_str())
         );
-        return Ok(());
+        return;
     }
-    forget(&lock, &name, &path, &text, &value, now)?;
+
     println!(
         "{} Revoked {}",
         out.mark(Mark::Done),
@@ -233,7 +258,6 @@ pub fn revoke(
         out.dim("hint:"),
         out.name(name.as_str())
     );
-    Ok(())
 }
 
 /// The plugin of the issuer that `record` names, which revokes by API.
@@ -314,42 +338,64 @@ fn warn(err: &Paint, machines: &[&str], plugin: &dyn Plugin, host: &str) {
     );
 }
 
-/// Writes the same value and facts of `name` with no `ref` in its record under `lock`, so that no command sends the ID of the revoked token again, unless the file changed since `text`.
+/// Writes the same value and facts of `name` with no `ref` in its record next to its file, so that no command sends the ID of the revoked token again.
 ///
 /// The new file keeps the readers and the padding step of `text`, so that revoking a token never changes who reads it, which needs `sauce generate`.
-fn forget(
-    lock: &Lock,
+fn stage(
     name: &Name,
     path: &Path,
     text: &str,
     value: &Value,
     facts: Facts,
-) -> Result<(), RevokeError> {
+) -> Result<PathBuf, RevokeError> {
     let facts = Facts {
         issuer: facts.issuer.map(Issuer::without_reference),
         ..facts
     };
-    let forget = |problem: String| RevokeError::Forget {
+    let unwritable = |problem: String| RevokeError::Unwritable {
         name: name.clone(),
         problem,
     };
     // `open` authenticated the readers of `text`, so an admin wrote them.
-    let (_, readers) = format::look(text).map_err(|error| forget(error.to_string()))?;
-    let bound = format::value_bound(text).map_err(|error| forget(error.to_string()))?;
-    let new = format::write(name, value, &facts, bound, &readers, gpg::wrap).map_err(|source| {
-        RevokeError::Forget {
-            name: name.clone(),
-            problem: source.to_string(),
-        }
-    })?;
-    let update = Update {
-        path,
-        read: Some(text),
-        text: new,
-        public: None,
+    let (_, readers) = format::look(text).map_err(|error| unwritable(error.to_string()))?;
+    let bound = format::value_bound(text).map_err(|error| unwritable(error.to_string()))?;
+    let new = format::write(name, value, &facts, bound, &readers, gpg::wrap)
+        .map_err(|error| unwritable(error.to_string()))?;
+    publish::stage(path, new.as_bytes()).map_err(|error| unwritable(error.to_string()))
+}
+
+/// Puts the file that [`stage`] wrote at `staged` in place of the file of `name`, under `lock`, unless the file changed since `text`.
+fn install(
+    lock: &Lock,
+    name: &Name,
+    path: &Path,
+    text: &str,
+    staged: &Path,
+) -> Result<(), RevokeError> {
+    let forget = |problem: String| {
+        discard(
+            staged,
+            RevokeError::Forget {
+                name: name.clone(),
+                problem,
+            },
+        )
     };
-    lock.publish(&[update])
-        .map_err(|error| forget(error.to_string()))
+    lock.check(path, Some(text))
+        .map_err(|error| forget(error.to_string()))?;
+    fs::rename(staged, path).map_err(|error| forget(error.to_string()))
+}
+
+/// Removes the file that [`stage`] wrote at `staged`, and gives `error` with that path when the removal fails, because the file holds the value.
+fn discard(staged: &Path, error: RevokeError) -> RevokeError {
+    match fs::remove_file(staged) {
+        Ok(()) => error,
+        Err(unlink) => RevokeError::Leftover {
+            source: Box::new(error),
+            path: staged.to_owned(),
+            unlink,
+        },
+    }
 }
 
 /// Refuses an earlier record that names the token of the value now, which a provider at `host` that rolls a value in place gives.

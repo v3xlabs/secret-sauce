@@ -502,7 +502,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         } => {
             let (machines, root) = source.load(Machines::eval)?;
             let dates = Dates { issued, expires };
-            Ok(set::set(
+            set::set(
                 &machines,
                 &root,
                 &name,
@@ -513,7 +513,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                     network: !no_network,
                     walked: false,
                 },
-            )?)
+            )?;
+            Ok(())
         }
         Command::Expire {
             name,

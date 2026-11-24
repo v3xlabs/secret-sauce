@@ -125,6 +125,11 @@ pub trait Plugin: Sync {
         self.host(inputs)
     }
 
+    /// Whether the plugin has a [`Plugin::check`], which then has a [`Plugin::host`] for the inputs of a declaration, so that `sauce check` skips the others before it opens a value.
+    fn checks(&self) -> bool {
+        false
+    }
+
     /// Asks the provider whether it takes `value`, which [`Plugin::inspect`] passed.
     ///
     /// `inputs` has the values at the keys of [`Plugin::reads`], such as the address of the provider.
