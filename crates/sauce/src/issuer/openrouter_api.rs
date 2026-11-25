@@ -1,9 +1,3 @@
-//! The requests of the OpenRouter plugin to the OpenRouter API, and how OpenRouter answers them.
-//!
-//! A reply that works is the JSON of the endpoint, and one that does not is `{"error": {"code": .., "message": ..}}`.
-//! The endpoints are in "API Keys" and "OAuth" of <https://openrouter.ai/docs/api/api-reference/api-keys/create-a-new-api-key>.
-//! The management key that makes, changes and ends keys is on <https://openrouter.ai/docs/guides/overview/auth/management-api-keys>.
-
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore as _, rngs::OsRng};
 use sauce::format::{Date, Value};
@@ -14,121 +8,103 @@ use sha2::{Digest as _, Sha256};
 use super::{
     RequestError,
     http::{self, bearer},
-    timestamp,
+    timestamp::Timestamp,
 };
 
-/// The host of the OpenRouter API, the only host that gets a key, a management key or a code.
+/// Only this host receives a key, a management key or a code.
 pub const HOST: &str = "openrouter.ai";
 
-/// The address that every request goes to, and which only a test changes.
 pub const BASE: &str = "https://openrouter.ai/api/v1";
 
-/// The start of a key, which a management key has too.
 pub const KEY_PREFIX: &[u8] = b"sk-or-v1-";
 
-/// The hex characters after the prefix of a key, in lowercase.
 pub const KEY_HEX: usize = 64;
 
-/// The bytes of the longest key that `inspect` takes and a declared bound must hold.
-///
-/// "Authentication" of the OpenRouter docs gives `sk-or-v1-` and 64 hex characters, 73 in total, for a key and a management key alike.
+/// OpenRouter keys are `sk-or-v1-` plus 64 hex characters.
 pub const LONGEST_KEY: usize = KEY_PREFIX.len() + KEY_HEX;
 
-/// The characters of a key hash, which the examples of the API docs show as 64 lowercase hex characters, the SHA-256 digest of something.
 const HASH_LENGTH: usize = 64;
 
-/// The method of the code challenge, S256 of RFC 7636, which the link and the exchange both name.
 pub const CHALLENGE_METHOD: &str = "S256";
 
-/// The random bytes of a verifier.
-/// Base64url writes 32 bytes as 43 characters, which is the shortest verifier that RFC 7636 allows, and 256 bits are the entropy that the RFC recommends.
+/// RFC 7636 minimum: a verifier is at least 43 characters.
 const VERIFIER_BYTES: usize = 32;
 
-/// The requests to one address of the OpenRouter API, with the agent that sends them.
 pub struct Api<'a> {
     agent: &'a ureq::Agent,
     base: &'a str,
 }
 
-/// The request that a reply answers, its status and its body.
 struct Answer {
     request: &'static str,
     status: u16,
     body: String,
 }
 
-/// The reply of an error, without its text.
 #[derive(Deserialize)]
 struct Failure {
     error: Problem,
 }
 
-/// An error of a reply, of which only the code reaches a message.
+/// Only the code reaches a message, because the text can echo a secret.
 #[derive(Deserialize)]
 struct Problem {
     code: u64,
 }
 
-/// A reply with the information of a key under `data`.
 #[derive(Deserialize)]
 struct Data<T> {
     data: T,
 }
 
-/// The reply of `POST /keys`, which gives the value of the key once.
 #[derive(Deserialize)]
 pub struct Created {
     pub data: Key,
     pub key: String,
 }
 
-/// What `POST /keys` says about the key that it made.
 #[derive(Deserialize)]
 pub struct Key {
     pub hash: String,
-    pub expires_at: Option<String>,
+    pub expires_at: Option<Timestamp>,
 }
 
-/// What `PATCH /keys/{hash}` says about the key that it changed, of which the caller needs only the expiry, because it has the hash.
 #[derive(Deserialize)]
 struct Updated {
-    expires_at: Option<String>,
+    expires_at: Option<Timestamp>,
 }
 
-/// What `GET /key` says about the key that sends it, as it comes.
 #[derive(Deserialize)]
 struct Reported {
     #[serde(rename = "label")]
     _label: Option<String>,
-    expires_at: Option<String>,
+    expires_at: Option<Timestamp>,
     #[serde(default)]
     is_management_key: bool,
 }
 
-/// What `GET /key` says about the key that sends it, which has no hash.
 pub struct Current {
     pub expires: Option<Date>,
-    /// Whether the key is a management key, which no completion request takes.
     pub is_management_key: bool,
 }
 
-/// The reply of `POST /auth/keys`, which gives the value of the key once.
 #[derive(Deserialize)]
 pub struct Exchanged {
     pub key: String,
 }
 
-/// The hash of a key, which is safe in a URL path.
 pub struct KeyHash<'a>(&'a str);
+
+pub struct Verifier(Value);
 
 impl<'a> Api<'a> {
     pub fn new(agent: &'a ureq::Agent, base: &'a str) -> Self {
         Self { agent, base }
     }
 
-    /// Asks about `key` itself, or gives `None` when OpenRouter answers 401, which it does for a key that it does not know or that expired.
+    /// A 401 means OpenRouter does not know the key or it expired.
     pub fn current(&self, key: &Value) -> Result<Option<Current>, RequestError> {
-        let answer = read(
+        let answer = Answer::read(
             "GET /key",
             self.agent
                 .get(self.url("/key"))
@@ -143,7 +119,7 @@ impl<'a> Api<'a> {
         Ok(Some(Current {
             expires: reported
                 .expires_at
-                .as_deref()
+                .as_ref()
                 .map(|timestamp| answer.date(timestamp))
                 .transpose()?,
             is_management_key: reported.is_management_key,
@@ -155,7 +131,7 @@ impl<'a> Api<'a> {
         credential: &Value,
         body: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Created, RequestError> {
-        read(
+        Answer::read(
             "POST /keys",
             self.agent
                 .post(self.url("/keys"))
@@ -166,13 +142,13 @@ impl<'a> Api<'a> {
         .parse()
     }
 
-    pub fn update(
+    pub fn patch(
         &self,
         credential: &Value,
         hash: &KeyHash<'_>,
         body: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<Option<String>, RequestError> {
-        read(
+    ) -> Result<Option<Timestamp>, RequestError> {
+        Answer::read(
             "PATCH /keys/{hash}",
             self.agent
                 .patch(self.key(hash))
@@ -185,7 +161,7 @@ impl<'a> Api<'a> {
     }
 
     pub fn delete(&self, credential: &Value, hash: &KeyHash<'_>) -> Result<(), RequestError> {
-        read(
+        Answer::read(
             "DELETE /keys/{hash}",
             self.agent
                 .delete(self.key(hash))
@@ -195,14 +171,14 @@ impl<'a> Api<'a> {
         .succeeded()
     }
 
-    /// Turns the code of the page of the link into a key, which takes no `Authorization`, because the verifier is what proves the right to the code.
+    /// No Authorization: the verifier proves the right to the code.
     pub fn exchange(&self, code: &Value, verifier: &Value) -> Result<Exchanged, RequestError> {
         let body = json!({
             "code": String::from_utf8_lossy(code.expose()),
             "code_verifier": String::from_utf8_lossy(verifier.expose()),
             "code_challenge_method": CHALLENGE_METHOD,
         });
-        read(
+        Answer::read(
             "POST /auth/keys",
             self.agent
                 .post(self.url("/auth/keys"))
@@ -222,7 +198,18 @@ impl<'a> Api<'a> {
 }
 
 impl Answer {
-    /// Whether the status is 2xx, or else why not.
+    fn read(
+        request: &'static str,
+        reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Self, RequestError> {
+        let (status, body) = http::read(HOST, reply)?;
+        Ok(Self {
+            request,
+            status,
+            body,
+        })
+    }
+
     fn succeeded(&self) -> Result<(), RequestError> {
         if (200..300).contains(&self.status) {
             return Ok(());
@@ -240,15 +227,13 @@ impl Answer {
         }
     }
 
-    /// The JSON of a reply that succeeded.
     fn parse<T: DeserializeOwned>(&self) -> Result<T, RequestError> {
         self.succeeded()?;
         http::reply(HOST, self.request, self.status, &self.body)
     }
 
-    /// The date of an OpenRouter timestamp such as `2027-12-31T23:59:59Z` in this reply.
-    fn date(&self, timestamp: &str) -> Result<Date, RequestError> {
-        timestamp::date(timestamp).ok_or(RequestError::Expiry {
+    fn date(&self, timestamp: &Timestamp) -> Result<Date, RequestError> {
+        timestamp.date().ok_or(RequestError::Expiry {
             host: HOST.into(),
             request: self.request,
             status: self.status,
@@ -260,7 +245,11 @@ impl<'a> TryFrom<&'a str> for KeyHash<'a> {
     type Error = RequestError;
 
     fn try_from(reference: &'a str) -> Result<Self, RequestError> {
-        if is_hash(reference) {
+        let is_hash = reference.len() == HASH_LENGTH
+            && reference
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if is_hash {
             Ok(Self(reference))
         } else {
             Err(RequestError::Reference {
@@ -271,50 +260,41 @@ impl<'a> TryFrom<&'a str> for KeyHash<'a> {
     }
 }
 
-/// Whether `text` is a key hash of OpenRouter: 64 lowercase hex characters.
-fn is_hash(text: &str) -> bool {
-    text.len() == HASH_LENGTH
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+impl Verifier {
+    /// RFC 7636 4.1: 43 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`.
+    pub fn random() -> Self {
+        let mut bytes = [0; VERIFIER_BYTES];
+        OsRng.fill_bytes(&mut bytes);
+        Self(Value::from(URL_SAFE_NO_PAD.encode(bytes).into_bytes()))
+    }
+
+    /// RFC 7636 4.2: the base64url SHA-256 of the verifier, with no padding.
+    pub fn challenge(&self) -> String {
+        URL_SAFE_NO_PAD.encode(Sha256::digest(self.0.expose()))
+    }
+}
+
+impl From<Value> for Verifier {
+    fn from(value: Value) -> Self {
+        Self(value)
+    }
+}
+
+impl From<Verifier> for Value {
+    fn from(verifier: Verifier) -> Self {
+        verifier.0
+    }
 }
 
 fn json_text(body: &serde_json::Map<String, serde_json::Value>) -> String {
     serde_json::to_string(body).expect("a JSON object with text keys is JSON")
 }
 
-/// A new code verifier of PKCE, as RFC 7636 section 4.1 says: 43 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`, from the random generator of the system.
-///
-/// A person gets a code from the page of OpenRouter, and OpenRouter gives a key for that code only to whoever has the verifier whose challenge the link carried.
-pub fn verifier() -> Value {
-    let mut bytes = [0; VERIFIER_BYTES];
-    OsRng.fill_bytes(&mut bytes);
-    Value::from(URL_SAFE_NO_PAD.encode(bytes).into_bytes())
-}
-
-/// The code challenge of `verifier` by [`CHALLENGE_METHOD`], as RFC 7636 section 4.2 says: the SHA-256 digest of its characters, in base64url with no padding.
-pub fn challenge(verifier: &Value) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose()))
-}
-
-/// The reply to `request`, with the request that it answers.
-fn read(
-    request: &'static str,
-    reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<Answer, RequestError> {
-    let (status, body) = http::read(HOST, reply)?;
-    Ok(Answer {
-        request,
-        status,
-        body,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use sauce::format::Value;
 
-    use super::{Api, KeyHash, RequestError, challenge, verifier};
+    use super::{Api, KeyHash, RequestError, Verifier};
     use crate::issuer::http::{
         Fault,
         testing::{Server, agent, reply},
@@ -326,21 +306,22 @@ mod tests {
         Value::from(b"sk-or-v1-credential".to_vec())
     }
 
-    /// The pair of Appendix B of RFC 7636.
     #[test]
     fn the_challenge_is_the_s256_of_the_verifier_in_base64url() {
-        let verifier = Value::from(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_vec());
+        let verifier = Verifier::from(Value::from(
+            b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_vec(),
+        ));
 
         assert_eq!(
-            challenge(&verifier),
+            verifier.challenge(),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
     }
 
     #[test]
     fn a_verifier_is_43_characters_of_the_unreserved_set_and_a_new_one_each_time() {
-        let first = verifier();
-        let second = verifier();
+        let first = Value::from(Verifier::random());
+        let second = Value::from(Verifier::random());
 
         assert_eq!(first.expose().len(), 43);
         assert!(

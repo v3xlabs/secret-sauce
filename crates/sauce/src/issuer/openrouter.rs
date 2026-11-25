@@ -1,14 +1,3 @@
-//! An OpenRouter API key, which bills the credits of an account and can carry a credit limit and an expiry.
-//!
-//! With a credential, which OpenRouter calls a management API key, the plugin makes, changes and ends the key through the API, as "Management API Keys" and "API Keys" of the OpenRouter docs say.
-//! Without one, it can print the link of the page that authorizes a key and shows a code, and turn the code into the key with a PKCE verifier, as "OAuth PKCE" says under "Headless Apps".
-//! Failing both, it prints the steps of the keys page.
-//!
-//! - Keys and management keys: <https://openrouter.ai/docs/api-reference/authentication>, <https://openrouter.ai/docs/guides/overview/auth/management-api-keys>
-//! - The requests of `make`, `update` and `revoke`: <https://openrouter.ai/docs/api/api-reference/api-keys/create-a-new-api-key>
-//! - The check, `GET /key`: <https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key>
-//! - The link and the code: <https://openrouter.ai/docs/guides/overview/auth/oauth>
-
 use crate::color::Brand;
 use sauce::format::{Date, Name, Value};
 use serde_json::json;
@@ -17,22 +6,20 @@ use super::{
     Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Link, Made,
     NoReference, Plan, Plugin, Redeemed, RequestError, Role,
     http::agent,
-    openrouter_api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash, LONGEST_KEY, verifier},
+    openrouter_api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash, LONGEST_KEY, Verifier},
     openrouter_settings::Settings,
-    timestamp::{self, later},
+    timestamp::Timestamp,
 };
 
-/// The credential in the words of "Management API Keys" of the OpenRouter docs, which make it on the page of that name, where a key of the Read only access level gets 403 for every request that creates, changes or deletes a key.
+/// A read-only key gets 403 for every create, change or delete.
 const CREDENTIAL: Credential = Credential {
     label: "OpenRouter management key",
     kind: "a management key with Read/write access",
     page: Some("https://openrouter.ai/settings/management-keys"),
 };
 
-/// The page where a person deletes a key, which "Authentication" of the OpenRouter docs calls the key settings page.
 const KEYS_PAGE: &str = "https://openrouter.ai/settings/keys";
 
-/// Why a record of a key can have no `ref`; a person changes or deletes such a key on [`KEYS_PAGE`].
 const NO_REFERENCE: &str =
     "OpenRouter gives no key ID for a key made with a link or pasted by hand.";
 
@@ -69,7 +56,17 @@ impl Plugin for OpenRouterKey {
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
+        match value.expose().strip_prefix(KEY_PREFIX) {
+            Some(hex)
+                if hex.len() == KEY_HEX
+                    && hex
+                        .iter()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)) =>
+            {
+                Ok(())
+            }
+            _ => Err("is not an OpenRouter key; it is sk-or-v1- and 64 lowercase hex characters"),
+        }
     }
 
     fn host(&self, _: &Inputs<'_>) -> Option<String> {
@@ -80,9 +77,8 @@ impl Plugin for OpenRouterKey {
         true
     }
 
-    /// OpenRouter answers 401 for a key that it does not know or that expired, and gives the expiry of one that it does.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
-        check_at(&agent(), BASE, value)
+        Api::new(&agent(), BASE).check(value)
     }
 
     fn credential(&self) -> Option<Credential> {
@@ -111,7 +107,7 @@ impl Plugin for OpenRouterKey {
         declaration: &Declaration,
         _: &Inputs<'_>,
     ) -> Result<Made, RequestError> {
-        make_at(&agent(), BASE, credential, name, declaration)
+        Api::new(&agent(), BASE).make(credential, name, declaration)
     }
 
     fn links(&self) -> bool {
@@ -119,7 +115,7 @@ impl Plugin for OpenRouterKey {
     }
 
     fn link(&self, name: &Name, declaration: &Declaration, _: &Inputs<'_>) -> Link {
-        Settings::checked(declaration).link(name, declaration.days, verifier())
+        Settings::checked(declaration).link(name, declaration.days, Verifier::random())
     }
 
     fn redeem(
@@ -128,10 +124,9 @@ impl Plugin for OpenRouterKey {
         verifier: &Value,
         _: &Inputs<'_>,
     ) -> Result<Redeemed, RequestError> {
-        redeem_at(&agent(), BASE, code, verifier)
+        Api::new(&agent(), BASE).redeem(code, verifier)
     }
 
-    /// OpenRouter changes the name, the limit and its reset in place, and takes the expiry only when it makes the key.
     fn plan(&self, renew: bool) -> Plan {
         if renew {
             Plan::New(String::from(
@@ -155,7 +150,7 @@ impl Plugin for OpenRouterKey {
             !renew,
             "the openrouter-key plugin plans a new key, and no change in place, when the expiry renews"
         );
-        update_at(&agent(), BASE, credential, reference, name, declaration)
+        Api::new(&agent(), BASE).update(credential, reference, name, declaration)
     }
 
     fn revoke(
@@ -164,121 +159,80 @@ impl Plugin for OpenRouterKey {
         reference: &str,
         _: &Inputs<'_>,
     ) -> Result<(), RequestError> {
-        revoke_at(&agent(), BASE, credential, reference)
+        Api::new(&agent(), BASE).revoke(credential, reference)
     }
 }
 
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    match value.expose().strip_prefix(KEY_PREFIX) {
-        Some(hex)
-            if hex.len() == KEY_HEX
-                && hex
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)) =>
-        {
-            Ok(())
+impl Api<'_> {
+    fn check(&self, value: &Value) -> Result<Check, RequestError> {
+        // A management key gets 200 here too, but cannot make a completion request.
+        let Some(current) = self
+            .current(value)?
+            .filter(|current| !current.is_management_key)
+        else {
+            return Ok(Check::Refused);
+        };
+        Ok(Check::Works {
+            expires: current.expires,
+            reference: None,
+        })
+    }
+
+    fn make(
+        &self,
+        credential: &Value,
+        name: &Name,
+        declaration: &Declaration,
+    ) -> Result<Made, RequestError> {
+        let mut body = Settings::checked(declaration).body(name);
+        if let Some(days) = declaration.days {
+            body.insert(
+                "expires_at".to_owned(),
+                json!(Timestamp::later(HOST, days)?),
+            );
         }
-        _ => Err("is not an OpenRouter key; it is sk-or-v1- and 64 lowercase hex characters"),
+        let created = self.create(credential, &body)?;
+        Ok(Made {
+            expires: created.data.expires_at.as_ref().and_then(Timestamp::date),
+            value: Value::from(created.key.into_bytes()),
+            reference: created.data.hash,
+        })
     }
-}
 
-/// The check of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
-///
-/// `GET /key` has no hash of the key in its reply, so the check names no reference.
-/// A management key gets a 200 there too, and it cannot make a completion request, so the check refuses it as the token of a secret.
-fn check_at(agent: &ureq::Agent, base: &str, value: &Value) -> Result<Check, RequestError> {
-    let Some(current) = Api::new(agent, base)
-        .current(value)?
-        .filter(|current| !current.is_management_key)
-    else {
-        return Ok(Check::Refused);
-    };
-    Ok(Check::Works {
-        expires: current.expires,
-        reference: None,
-    })
-}
-
-/// The make of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
-fn make_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    name: &Name,
-    declaration: &Declaration,
-) -> Result<Made, RequestError> {
-    let mut body = Settings::checked(declaration).body(name);
-    if let Some(days) = declaration.days {
-        body.insert("expires_at".to_owned(), json!(later(HOST, days)?));
+    fn update(
+        &self,
+        credential: &Value,
+        reference: &str,
+        name: &Name,
+        declaration: &Declaration,
+    ) -> Result<Option<Date>, RequestError> {
+        let hash = KeyHash::try_from(reference)?;
+        let body = Settings::checked(declaration).changes(name);
+        let expires_at = self.patch(credential, &hash, &body)?;
+        Ok(expires_at.as_ref().and_then(Timestamp::date))
     }
-    let created = Api::new(agent, base).create(credential, &body)?;
-    Ok(Made {
-        // The key exists at OpenRouter now, so an expiry that does not parse must not lose its value; the record keeps no expiry then.
-        expires: created.data.expires_at.as_deref().and_then(timestamp::date),
-        value: Value::from(created.key.into_bytes()),
-        reference: created.data.hash,
-    })
-}
 
-/// The update of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
-///
-/// A `PATCH` changes only the fields that its body has, so the body is the name, the limit and the reset of the declaration, with `null` for a limit and a reset that the declaration leaves out.
-/// It has no expiry, which OpenRouter takes only when it makes the key.
-fn update_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    reference: &str,
-    name: &Name,
-    declaration: &Declaration,
-) -> Result<Option<Date>, RequestError> {
-    let hash = KeyHash::try_from(reference)?;
-    let body = Settings::checked(declaration).changes(name);
-    let expires_at = Api::new(agent, base).update(credential, &hash, &body)?;
-    // The key changed at OpenRouter now, so an expiry that does not parse must not hide that; the record keeps no date then.
-    Ok(expires_at.as_deref().and_then(timestamp::date))
-}
+    fn revoke(&self, credential: &Value, reference: &str) -> Result<(), RequestError> {
+        self.delete(credential, &KeyHash::try_from(reference)?)
+    }
 
-/// The end of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
-fn revoke_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    reference: &str,
-) -> Result<(), RequestError> {
-    Api::new(agent, base).delete(credential, &KeyHash::try_from(reference)?)
-}
-
-/// The redeem of [`OpenRouterKey`] with `agent` at the address `base` of the API, which only a test changes.
-///
-/// `POST /auth/keys` gives the key and the user, and no expiry or hash, and `GET /key` gives no hash either, so the key has no reference.
-/// A `GET /key` with the new key reads the expiry that the person chose on the page, and that date is the only one that the record gets.
-fn redeem_at(
-    agent: &ureq::Agent,
-    base: &str,
-    code: &Value,
-    verifier: &Value,
-) -> Result<Redeemed, RequestError> {
-    let value = Value::from(
-        Api::new(agent, base)
-            .exchange(code, verifier)?
-            .key
-            .into_bytes(),
-    );
-    // The key exists at OpenRouter now, so a read of its expiry that fails must not lose it; the error goes with the key.
-    let expires = match Api::new(agent, base).current(&value) {
-        Ok(Some(current)) => Ok(current.expires),
-        Ok(None) => Err(RequestError::Status {
-            host: HOST.into(),
-            status: 401,
-        }),
-        Err(error) => Err(error),
-    };
-    Ok(Redeemed {
-        value,
-        reference: None,
-        expires,
-    })
+    fn redeem(&self, code: &Value, verifier: &Value) -> Result<Redeemed, RequestError> {
+        let value = Value::from(self.exchange(code, verifier)?.key.into_bytes());
+        // POST /auth/keys gives no expiry; GET /key reads the one the person chose.
+        let expires = match self.current(&value) {
+            Ok(Some(current)) => Ok(current.expires),
+            Ok(None) => Err(RequestError::Status {
+                host: HOST.into(),
+                status: 401,
+            }),
+            Err(error) => Err(error),
+        };
+        Ok(Redeemed {
+            value,
+            reference: None,
+            expires,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -286,12 +240,9 @@ mod tests {
     use sauce::format::{Date, Value};
     use serde_json::json;
 
-    use super::{
-        Check, Declaration, Inputs, OpenRouterKey, Plan, Plugin as _, RequestError, check_at,
-        inspect, make_at, redeem_at, revoke_at, update_at,
-    };
+    use super::{Api, Check, Declaration, Inputs, OpenRouterKey, Plan, Plugin as _, RequestError};
     use crate::issuer::http::testing::{Server, agent, reply};
-    use crate::issuer::openrouter_api::{challenge, verifier};
+    use crate::issuer::openrouter_api::Verifier;
 
     const HASH: &str = "f01d52606dc8f0a8303a7b5cc3fa07109c2e346cec7c0a16b40de462992ce943";
     const CREDENTIAL: &str = concat!(
@@ -343,7 +294,9 @@ mod tests {
         let base = format!("{}/api/v1", server.base());
         let declaration = declaration(json!({ "limit": 50, "limit_reset": "monthly", "days": 90 }));
 
-        let made = make_at(&agent(), &base, &key(CREDENTIAL), &name(), &declaration).unwrap();
+        let made = Api::new(&agent(), &base)
+            .make(&key(CREDENTIAL), &name(), &declaration)
+            .unwrap();
 
         let requests = server.finish();
         assert_eq!(requests[0].line, "POST /api/v1/keys HTTP/1.1");
@@ -387,8 +340,12 @@ mod tests {
         let full = declaration(json!({ "limit": 75, "limit_reset": "daily", "days": 30 }));
         let empty = declaration(json!({}));
 
-        let kept = update_at(&agent(), &base, &key(CREDENTIAL), HASH, &name(), &full).unwrap();
-        let cleared = update_at(&agent(), &base, &key(CREDENTIAL), HASH, &name(), &empty).unwrap();
+        let kept = Api::new(&agent(), &base)
+            .update(&key(CREDENTIAL), HASH, &name(), &full)
+            .unwrap();
+        let cleared = Api::new(&agent(), &base)
+            .update(&key(CREDENTIAL), HASH, &name(), &empty)
+            .unwrap();
 
         let requests = server.finish();
         assert_eq!(kept, Some("2027-12-31".parse().unwrap()));
@@ -418,21 +375,14 @@ mod tests {
         let server = Server::start([reply("200 OK", r#"{"deleted":true}"#)]);
         let base = format!("{}/api/v1", server.base());
 
-        let result = revoke_at(&agent(), &base, &key(CREDENTIAL), HASH);
-        let update = update_at(
-            &agent(),
-            "http://127.0.0.1:9/api/v1",
+        let result = Api::new(&agent(), &base).revoke(&key(CREDENTIAL), HASH);
+        let update = Api::new(&agent(), "http://127.0.0.1:9/api/v1").update(
             &key(CREDENTIAL),
             "../keys",
             &name(),
             &declaration(json!({})),
         );
-        let end = revoke_at(
-            &agent(),
-            "http://127.0.0.1:9/api/v1",
-            &key(CREDENTIAL),
-            "..",
-        );
+        let end = Api::new(&agent(), "http://127.0.0.1:9/api/v1").revoke(&key(CREDENTIAL), "..");
 
         let requests = server.finish();
         result.unwrap();
@@ -468,8 +418,8 @@ mod tests {
         ]);
         let base = format!("{}/api/v1", server.base());
 
-        let works = check_at(&agent(), &base, &key(MADE)).unwrap();
-        let unknown = check_at(&agent(), &base, &key(MADE)).unwrap();
+        let works = Api::new(&agent(), &base).check(&key(MADE)).unwrap();
+        let unknown = Api::new(&agent(), &base).check(&key(MADE)).unwrap();
 
         let requests = server.finish();
         assert_eq!(requests[0].line, "GET /api/v1/key HTTP/1.1");
@@ -493,7 +443,7 @@ mod tests {
         )]);
         let base = format!("{}/api/v1", server.base());
 
-        let checked = check_at(&agent(), &base, &key(CREDENTIAL)).unwrap();
+        let checked = Api::new(&agent(), &base).check(&key(CREDENTIAL)).unwrap();
 
         server.finish();
         assert!(matches!(checked, Check::Refused), "{checked:?}");
@@ -512,9 +462,11 @@ mod tests {
             ),
         ]);
         let base = format!("{}/api/v1", server.base());
-        let verifier = verifier();
+        let verifier = Value::from(Verifier::random());
 
-        let redeemed = redeem_at(&agent(), &base, &key("auth_code_abc123"), &verifier).unwrap();
+        let redeemed = Api::new(&agent(), &base)
+            .redeem(&key("auth_code_abc123"), &verifier)
+            .unwrap();
 
         let requests = server.finish();
         assert_eq!(requests[0].line, "POST /api/v1/auth/keys HTTP/1.1");
@@ -555,7 +507,9 @@ mod tests {
         ]);
         let base = format!("{}/api/v1", server.base());
 
-        let redeemed = redeem_at(&agent(), &base, &key("code"), &verifier()).unwrap();
+        let redeemed = Api::new(&agent(), &base)
+            .redeem(&key("code"), &Value::from(Verifier::random()))
+            .unwrap();
 
         server.finish();
         assert_eq!(redeemed.expires.unwrap(), None);
@@ -572,7 +526,9 @@ mod tests {
         ]);
         let base = format!("{}/api/v1", server.base());
 
-        let redeemed = redeem_at(&agent(), &base, &key("code"), &verifier()).unwrap();
+        let redeemed = Api::new(&agent(), &base)
+            .redeem(&key("code"), &Value::from(Verifier::random()))
+            .unwrap();
 
         server.finish();
         assert_eq!(redeemed.value.expose(), MADE.as_bytes());
@@ -592,7 +548,7 @@ mod tests {
 
         let link = OpenRouterKey.link(&name(), &declaration, &Inputs::default());
 
-        let challenge = challenge(&link.verifier);
+        let challenge = Verifier::from(link.verifier).challenge();
         assert_eq!(
             link.url,
             format!(
@@ -623,7 +579,7 @@ mod tests {
             ("sk-or-v1-".to_owned(), false),
             (String::new(), false),
         ] {
-            let result = inspect(&key(&value));
+            let result = OpenRouterKey.inspect(&key(&value));
 
             assert_eq!(result.is_ok(), passes, "{value:?}");
         }

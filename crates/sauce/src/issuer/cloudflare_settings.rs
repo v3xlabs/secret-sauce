@@ -1,8 +1,3 @@
-//! What the Cloudflare plugin reads from a declaration: the zones, the permissions and the IP ranges of the token.
-//!
-//! It also builds the link that makes the token by hand, as "User token URL format" says on
-//! <https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/>, and the body that makes it through the API.
-
 use std::{net::IpAddr, num::NonZeroU16};
 
 use sauce::format::{Date, Name};
@@ -11,20 +6,17 @@ use serde_json::{Map, json};
 
 use super::{
     Declaration, Description, RequestError, SecretSetting,
-    cloudflare_api::{Group, HOST, is_id},
+    cloudflare_api::{Group, HOST, Id},
     http,
 };
 
-/// The page of the dashboard that makes a user token, and fills in what the link says.
 const NEW_TOKEN: &str = "https://dash.cloudflare.com/profile/api-tokens";
 
-/// The longest name of a token that Cloudflare takes, from the `maxLength` of `name` in the API docs.
+/// Cloudflare's maximum token name length.
 const LONGEST_NAME: usize = 120;
 
-/// The scope of a permission group that applies to a zone, and the start of the name of a zone in the resources of a policy.
 const ZONE_SCOPE: &str = "com.cloudflare.api.account.zone";
 
-/// The key of the client IP filter in the `condition` of a token, as "Create tokens via API" writes it.
 const REQUEST_IP: &str = "request.ip";
 
 #[derive(Debug, thiserror::Error)]
@@ -57,19 +49,17 @@ pub enum SettingsError {
 #[error("{0:?} is not a zone ID; a zone ID is 32 lowercase hex characters")]
 struct ZoneError(String);
 
-/// Cloudflare has no zone permission group of the name that the declaration asks for.
 #[derive(Debug, thiserror::Error)]
 #[error("{} has no permission named {:?}", HOST, .name)]
 pub struct NoPermission {
     pub name: String,
 }
 
-/// An IP range in CIDR notation, such as `2001:db8::/48`.
 #[derive(Deserialize)]
 #[serde(try_from = "String")]
 struct Cidr(String);
 
-/// What a permission name gives, as the `type` of the link names it, because the link has `edit` where a name has `Write` or `Edit`.
+/// The link uses `edit` for both `Write` and `Edit`.
 #[derive(Clone, Copy)]
 enum Access {
     Read,
@@ -77,24 +67,20 @@ enum Access {
     Purge,
 }
 
-/// The name of a zone permission group, such as `DNS Write`, with what the link needs of it.
 #[derive(Deserialize)]
 #[serde(try_from = "String")]
 struct Permission {
     name: String,
-    /// The name without its last word, in lowercase with `_` for each space.
     key: String,
     access: Access,
 }
 
-/// The settings of the plugin in the declaration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     zones: Vec<ZoneId>,
     permissions: Vec<Permission>,
     ips: Option<Vec<Cidr>>,
-    /// The secret that holds the credential, which the plugin gets as its `credential` input.
     #[serde(rename = "credential")]
     _credential: Option<SecretSetting>,
 }
@@ -193,7 +179,7 @@ impl TryFrom<String> for ZoneId {
     type Error = ZoneError;
 
     fn try_from(text: String) -> Result<Self, ZoneError> {
-        if is_id(&text) {
+        if Id::new(&text).is_some() {
             Ok(Self(text))
         } else {
             Err(ZoneError(text))
@@ -202,13 +188,11 @@ impl TryFrom<String> for ZoneId {
 }
 
 impl Settings {
-    /// The settings of a declaration that `describe` passed, which `sauce` asks for before it makes, changes or ends a token.
     pub fn checked(declaration: &Declaration) -> Self {
         Self::try_from(declaration)
             .expect("`describe` passed the declaration before sauce asked to make a token")
     }
 
-    /// What the token is and how to make it in the dashboard.
     pub fn describe(
         &self,
         name: &Name,
@@ -217,7 +201,6 @@ impl Settings {
         self.describe_on(Date::today(), name, days)
     }
 
-    /// [`Settings::describe`] on the day `today`, which only a test changes.
     fn describe_on(
         &self,
         today: Date,
@@ -301,7 +284,6 @@ impl Settings {
         })
     }
 
-    /// The body that makes or changes the token of secret `name`, with no expiry, which `groups` gives the IDs of the permissions of.
     pub fn body(
         &self,
         name: &Name,

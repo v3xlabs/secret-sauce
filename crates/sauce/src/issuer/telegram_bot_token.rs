@@ -1,18 +1,14 @@
-//! A Telegram bot token.
-//!
-//! No call of the Bot API makes the token of an ordinary bot, so the plugin explains how `@BotFather` gives one.
-//! The commands are in "Creating a new bot" and "Generating an authentication token" of the Telegram bot features page, where `/token` generates a new token.
+//! No Bot API call makes a bot token.
 
 use crate::color::Brand;
 use sauce::format::{Name, Value};
 
 use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
 
-/// The longest token that the Bot API server takes, from `ClientManager::send` in telegram-bot-api.
-/// It answers 401 to a longer one before it looks for the bot.
+/// `ClientManager::send` in telegram-bot-api answers 401 to a longer token before it looks for the bot.
 const LONGEST_TOKEN: usize = 80;
 
-/// The bot id that the Bot API server takes is below 2^54, from `ClientManager::send` in telegram-bot-api.
+/// The Bot API server takes bot ids below 2^54.
 const ABOVE_LARGEST_ID: u64 = 1 << 54;
 
 pub struct TelegramBotToken;
@@ -43,60 +39,52 @@ impl Plugin for TelegramBotToken {
         declaration: &Declaration,
         _inputs: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(declaration).map_err(DeclarationError::new)
+        if let Some(key) = declaration.settings.keys().next() {
+            return Err(DeclarationError::new(SettingsError::Key(key.clone())));
+        }
+        if declaration.days.is_some() {
+            return Err(DeclarationError::new(SettingsError::Days));
+        }
+
+        Ok(Description {
+            summary: String::from("Telegram bot token, no expiry"),
+            steps: vec![
+                String::from("Open a chat with @BotFather at https://t.me/BotFather."),
+                String::from(
+                    "To use the token that the bot has now, send /mybots, pick the bot, and choose API Token.",
+                ),
+                String::from(
+                    "To make a new bot, send /newbot and answer with its name and its username.",
+                ),
+                String::from(
+                    "Replacing the token of an existing bot ends the old token. A running bot fails until the next deploy.",
+                ),
+                String::from("To replace it, send /token and pick the bot."),
+                String::from("Copy the token that BotFather shows."),
+            ],
+        })
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
-    }
-}
-
-fn describe(declaration: &Declaration) -> Result<Description, SettingsError> {
-    if let Some(key) = declaration.settings.keys().next() {
-        return Err(SettingsError::Key(key.clone()));
-    }
-    if declaration.days.is_some() {
-        return Err(SettingsError::Days);
-    }
-
-    Ok(Description {
-        summary: String::from("Telegram bot token, no expiry"),
-        steps: vec![
-            String::from("Open a chat with @BotFather at https://t.me/BotFather."),
-            String::from(
-                "To use the token that the bot has now, send /mybots, pick the bot, and choose API Token.",
-            ),
-            String::from(
-                "To make a new bot, send /newbot and answer with its name and its username.",
-            ),
-            String::from(
-                "Replacing the token of an existing bot ends the old token. A running bot fails until the next deploy.",
-            ),
-            String::from("To replace it, send /token and pick the bot."),
-            String::from("Copy the token that BotFather shows."),
-        ],
-    })
-}
-
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    let shaped = std::str::from_utf8(value.expose())
-        .ok()
-        .filter(|text| text.len() <= LONGEST_TOKEN && !text.starts_with('0'))
-        .and_then(|text| text.split_once(':'))
-        .is_some_and(|(id, secret)| {
-            id.bytes().all(|byte| byte.is_ascii_digit())
-                && id.parse::<u64>().is_ok_and(|id| id < ABOVE_LARGEST_ID)
-                && !secret.is_empty()
-                && secret
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-        });
-    if shaped {
-        Ok(())
-    } else {
-        Err(
-            "is not a Telegram bot token; it is the ID of the bot, a colon and a secret, in at most 80 bytes",
-        )
+        let shaped = std::str::from_utf8(value.expose())
+            .ok()
+            .filter(|text| text.len() <= LONGEST_TOKEN && !text.starts_with('0'))
+            .and_then(|text| text.split_once(':'))
+            .is_some_and(|(id, secret)| {
+                id.bytes().all(|byte| byte.is_ascii_digit())
+                    && id.parse::<u64>().is_ok_and(|id| id < ABOVE_LARGEST_ID)
+                    && !secret.is_empty()
+                    && secret
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            });
+        if shaped {
+            Ok(())
+        } else {
+            Err(
+                "is not a Telegram bot token; it is the ID of the bot, a colon and a secret, in at most 80 bytes",
+            )
+        }
     }
 }
 
@@ -104,7 +92,7 @@ fn inspect(value: &Value) -> Result<(), &'static str> {
 mod tests {
     use sauce::format::Value;
 
-    use super::{Declaration, describe, inspect};
+    use super::{Declaration, Inputs, Plugin as _, TelegramBotToken};
 
     fn declaration(json: serde_json::Value) -> Declaration {
         serde_json::from_value(json).unwrap()
@@ -116,7 +104,13 @@ mod tests {
             serde_json::json!({ "type": "telegram-bot-token", "days": 90 }),
             serde_json::json!({ "type": "telegram-bot-token", "username": "teapot_bot" }),
         ] {
-            assert!(describe(&declaration(json.clone())).is_err(), "{json}");
+            let described = TelegramBotToken.describe(
+                &"teapot/token".parse().unwrap(),
+                &declaration(json.clone()),
+                &Inputs::default(),
+            );
+
+            assert!(described.is_err(), "{json}");
         }
     }
 
@@ -135,7 +129,7 @@ mod tests {
             ("18014398509481984:abc", false),
             ("99999999999999999999:abc", false),
         ] {
-            let result = inspect(&Value::from(value.as_bytes().to_vec()));
+            let result = TelegramBotToken.inspect(&Value::from(value.as_bytes().to_vec()));
 
             assert_eq!(result.is_ok(), passes, "{value}");
         }
@@ -147,7 +141,9 @@ mod tests {
             let token = format!("123456789:{}", "A".repeat(secret));
 
             assert_eq!(
-                inspect(&Value::from(token.into_bytes())).is_ok(),
+                TelegramBotToken
+                    .inspect(&Value::from(token.into_bytes()))
+                    .is_ok(),
                 passes,
                 "{secret}"
             );

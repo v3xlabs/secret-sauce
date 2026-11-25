@@ -1,9 +1,3 @@
-//! A Cloudflare user API token, which Cloudflare scopes to zones with the permission groups of a policy.
-//!
-//! Without a credential the plugin prints a link to the dashboard page that makes the token, with every field filled in.
-//! With one, it makes, changes and revokes the token through the API, as "Create tokens via API" of the Cloudflare docs says.
-//! The shapes of a token are on "Token formats" there.
-
 use crate::color::Brand;
 use sauce::format::{Date, Name, Value};
 use serde_json::json;
@@ -14,26 +8,23 @@ use super::{
     cloudflare_api::{Api, BASE, HOST, LONGEST_TOKEN, TokenId, Verified},
     cloudflare_settings::Settings,
     http::agent,
-    timestamp::{self, later},
+    timestamp::Timestamp,
 };
 
-/// The credential in the words of "Create tokens via API" of the Cloudflare docs, where the "Create additional tokens" template is the only place that gives User > API Tokens > Edit.
+/// Only the "Create additional tokens" template grants User > API Tokens > Edit.
 const CREDENTIAL: Credential = Credential {
     label: "Cloudflare API token",
     kind: "an API Tokens Edit token (template: \"Create additional tokens\")",
     page: Some("https://dash.cloudflare.com/profile/api-tokens"),
 };
 
-/// The start of a user API token that Cloudflare makes since 2026, which a checksum ends.
 const USER_PREFIX: &[u8] = b"cfut_";
 
-/// The start of an account API token, which `GET /user/tokens/verify` does not know.
+/// `GET /user/tokens/verify` does not know an account token.
 const ACCOUNT_PREFIX: &[u8] = b"cfat_";
 
-/// The start of a global API key, which is no token.
 const KEY_PREFIX: &[u8] = b"cfk_";
 
-/// The characters of a user API token before the checksum, and all the characters of one that Cloudflare made before 2026.
 const BODY_LENGTH: usize = 40;
 
 pub struct CloudflareToken;
@@ -69,7 +60,30 @@ impl Plugin for CloudflareToken {
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
+        let is_token_text = |text: &[u8]| {
+            text.iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte))
+        };
+        let value = value.expose();
+        match value.strip_prefix(USER_PREFIX) {
+            Some(rest)
+                if rest.len() > BODY_LENGTH
+                    && value.len() <= LONGEST_TOKEN
+                    && is_token_text(rest) =>
+            {
+                Ok(())
+            }
+            _ if value.len() == BODY_LENGTH && is_token_text(value) => Ok(()),
+            _ if value.starts_with(ACCOUNT_PREFIX) => Err(
+                "is an account API token; this declaration needs a user API token, which starts with cfut_",
+            ),
+            _ if value.starts_with(KEY_PREFIX) => Err(
+                "is a global API key; this declaration needs a user API token, which starts with cfut_",
+            ),
+            _ => Err(
+                "is not a Cloudflare user API token; it starts with cfut_, or is 40 letters, digits, `-` and `_`",
+            ),
+        }
     }
 
     fn host(&self, _: &Inputs<'_>) -> Option<String> {
@@ -80,9 +94,8 @@ impl Plugin for CloudflareToken {
         true
     }
 
-    /// Cloudflare answers 401 for a token that it does not know, and gives the status and the expiry of one that it does.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
-        check_at(&agent(), BASE, value)
+        Api::new(&agent(), BASE).check(value)
     }
 
     fn credential(&self) -> Option<Credential> {
@@ -100,7 +113,7 @@ impl Plugin for CloudflareToken {
         declaration: &Declaration,
         _: &Inputs<'_>,
     ) -> Result<Made, RequestError> {
-        make_at(&agent(), BASE, credential, name, declaration)
+        Api::new(&agent(), BASE).make(credential, name, declaration)
     }
 
     fn plan(&self, renew: bool) -> Plan {
@@ -116,15 +129,7 @@ impl Plugin for CloudflareToken {
         renew: bool,
         _: &Inputs<'_>,
     ) -> Result<Option<Date>, RequestError> {
-        update_at(
-            &agent(),
-            BASE,
-            credential,
-            reference,
-            name,
-            declaration,
-            renew,
-        )
+        Api::new(&agent(), BASE).update(credential, reference, name, declaration, renew)
     }
 
     fn revoke(
@@ -133,118 +138,81 @@ impl Plugin for CloudflareToken {
         reference: &str,
         _: &Inputs<'_>,
     ) -> Result<(), RequestError> {
-        revoke_at(&agent(), BASE, credential, reference)
+        Api::new(&agent(), BASE).revoke(credential, reference)
     }
 }
 
-/// The characters of a token, which has no whitespace.
-fn is_token_text(text: &[u8]) -> bool {
-    text.iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte))
-}
+impl Api<'_> {
+    fn check(&self, value: &Value) -> Result<Check, RequestError> {
+        let Some(token) = self.verify(value)?.filter(Verified::active) else {
+            return Ok(Check::Refused);
+        };
+        Ok(Check::Works {
+            expires: token.expires,
+            reference: Some(token.id),
+        })
+    }
 
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    let value = value.expose();
-    match value.strip_prefix(USER_PREFIX) {
-        Some(rest)
-            if rest.len() > BODY_LENGTH && value.len() <= LONGEST_TOKEN && is_token_text(rest) =>
-        {
-            Ok(())
+    fn make(
+        &self,
+        credential: &Value,
+        name: &Name,
+        declaration: &Declaration,
+    ) -> Result<Made, RequestError> {
+        let groups = self
+            .permission_groups(credential)
+            .map_err(RequestError::unsent)?;
+        let mut body = Settings::checked(declaration).body(name, &groups)?;
+        if let Some(days) = declaration.days {
+            body.insert(
+                "expires_on".to_owned(),
+                json!(Timestamp::later(HOST, days)?),
+            );
         }
-        _ if value.len() == BODY_LENGTH && is_token_text(value) => Ok(()),
-        _ if value.starts_with(ACCOUNT_PREFIX) => Err(
-            "is an account API token; this declaration needs a user API token, which starts with cfut_",
-        ),
-        _ if value.starts_with(KEY_PREFIX) => Err(
-            "is a global API key; this declaration needs a user API token, which starts with cfut_",
-        ),
-        _ => Err(
-            "is not a Cloudflare user API token; it starts with cfut_, or is 40 letters, digits, `-` and `_`",
-        ),
+        let created = self.create(credential, &body)?;
+        Ok(Made {
+            expires: created.expires_on.as_ref().and_then(Timestamp::date),
+            value: Value::from(created.value.into_bytes()),
+            reference: created.id,
+        })
     }
-}
 
-/// The check of [`CloudflareToken`] with `agent` at the address `base` of the API, which only a test changes.
-fn check_at(agent: &ureq::Agent, base: &str, value: &Value) -> Result<Check, RequestError> {
-    let Some(token) = Api::new(agent, base)
-        .verify(value)?
-        .filter(Verified::active)
-    else {
-        return Ok(Check::Refused);
-    };
-    Ok(Check::Works {
-        expires: token.expires,
-        reference: Some(token.id),
-    })
-}
-
-/// The make of [`CloudflareToken`] with `agent` at the address `base` of the API, which only a test changes.
-fn make_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    name: &Name,
-    declaration: &Declaration,
-) -> Result<Made, RequestError> {
-    let api = Api::new(agent, base);
-    let groups = api
-        .permission_groups(credential)
-        .map_err(RequestError::unsent)?;
-    let mut body = Settings::checked(declaration).body(name, &groups)?;
-    if let Some(days) = declaration.days {
-        body.insert("expires_on".to_owned(), json!(later(HOST, days)?));
+    /// A Cloudflare `PUT` needs the whole token, and only a non-renewal keeps its exact expiry.
+    fn update(
+        &self,
+        credential: &Value,
+        reference: &str,
+        name: &Name,
+        declaration: &Declaration,
+        renew: bool,
+    ) -> Result<Option<Date>, RequestError> {
+        let id = TokenId::try_from(reference)?;
+        let details = self
+            .details(credential, &id)
+            .map_err(RequestError::unsent)?;
+        let groups = self
+            .permission_groups(credential)
+            .map_err(RequestError::unsent)?;
+        let mut body = Settings::checked(declaration).body(name, &groups)?;
+        body.insert("status".to_owned(), json!(details.status));
+        let expires_on = if renew {
+            declaration
+                .days
+                .map(|days| Timestamp::later(HOST, days))
+                .transpose()?
+        } else {
+            details.expires_on
+        };
+        if let Some(expires_on) = &expires_on {
+            body.insert("expires_on".to_owned(), json!(expires_on));
+        }
+        self.put(credential, &id, &body)?;
+        Ok(expires_on.as_ref().and_then(Timestamp::date))
     }
-    let created = api.create(credential, &body)?;
-    Ok(Made {
-        // The token exists at Cloudflare now, so an expiry that does not parse must not lose its value; the record keeps no expiry then.
-        expires: created.expires_on.as_deref().and_then(timestamp::date),
-        value: Value::from(created.value.into_bytes()),
-        reference: created.id,
-    })
-}
 
-/// The update of [`CloudflareToken`] with `agent` at the address `base` of the API, which only a test changes.
-///
-/// A `PUT` of Cloudflare takes the whole token, so the body is the one that `make` sends, with the status and the exact expiry that the token has.
-/// With `renew` the expiry is the days from now, or none when the declaration has no `days`.
-fn update_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    reference: &str,
-    name: &Name,
-    declaration: &Declaration,
-    renew: bool,
-) -> Result<Option<Date>, RequestError> {
-    let id = TokenId::try_from(reference)?;
-    let api = Api::new(agent, base);
-    let details = api.details(credential, &id).map_err(RequestError::unsent)?;
-    let groups = api
-        .permission_groups(credential)
-        .map_err(RequestError::unsent)?;
-    let mut body = Settings::checked(declaration).body(name, &groups)?;
-    body.insert("status".to_owned(), json!(details.status));
-    let expires_on = if renew {
-        declaration.days.map(|days| later(HOST, days)).transpose()?
-    } else {
-        details.expires_on
-    };
-    if let Some(expires_on) = &expires_on {
-        body.insert("expires_on".to_owned(), json!(expires_on));
+    fn revoke(&self, credential: &Value, reference: &str) -> Result<(), RequestError> {
+        self.delete(credential, &TokenId::try_from(reference)?)
     }
-    api.update(credential, &id, &body)?;
-    // The token changed at Cloudflare now, so an expiry that does not parse must not hide that; the record keeps no date then.
-    Ok(expires_on.as_deref().and_then(timestamp::date))
-}
-
-/// The end of [`CloudflareToken`] with `agent` at the address `base` of the API, which only a test changes.
-fn revoke_at(
-    agent: &ureq::Agent,
-    base: &str,
-    credential: &Value,
-    reference: &str,
-) -> Result<(), RequestError> {
-    Api::new(agent, base).delete(credential, &TokenId::try_from(reference)?)
 }
 
 #[cfg(test)]
@@ -252,9 +220,7 @@ mod tests {
     use sauce::format::{Date, Value};
     use serde_json::json;
 
-    use super::{
-        Check, Declaration, RequestError, check_at, inspect, make_at, revoke_at, update_at,
-    };
+    use super::{Api, Check, CloudflareToken, Declaration, Plugin, RequestError};
     use crate::issuer::{
         cloudflare_settings::NoPermission,
         http::testing::{Server, agent, reply},
@@ -287,7 +253,6 @@ mod tests {
         "cloudflare/dns".parse().unwrap()
     }
 
-    /// The permission groups that Cloudflare lists, with an account group named like a zone group before the zone group.
     fn groups() -> String {
         json!({
             "success": true,
@@ -332,7 +297,9 @@ mod tests {
             "days": 90,
         }));
 
-        let made = make_at(&agent(), &base, &credential(), &name(), &declaration).unwrap();
+        let made = Api::new(&agent(), &base)
+            .make(&credential(), &name(), &declaration)
+            .unwrap();
 
         let requests = server.finish();
         assert_eq!(
@@ -385,7 +352,7 @@ mod tests {
         let base = format!("{}/client/v4", server.base());
         let declaration = declaration(json!({ "permissions": ["Zone Read", "Teapot Write"] }));
 
-        let result = make_at(&agent(), &base, &credential(), &name(), &declaration);
+        let result = Api::new(&agent(), &base).make(&credential(), &name(), &declaration);
 
         assert_eq!(server.finish().len(), 1);
         let Err(RequestError::Rule(rule)) = result else {
@@ -414,15 +381,8 @@ mod tests {
         let base = format!("{}/client/v4", server.base());
         let declaration = declaration(json!({ "days": 30 }));
 
-        let expires = update_at(
-            &agent(),
-            &base,
-            &credential(),
-            ID,
-            &name(),
-            &declaration,
-            false,
-        );
+        let expires =
+            Api::new(&agent(), &base).update(&credential(), ID, &name(), &declaration, false);
 
         let requests = server.finish();
         assert_eq!(expires.unwrap(), Some("2027-02-22".parse().unwrap()));
@@ -462,15 +422,8 @@ mod tests {
         let base = format!("{}/client/v4", server.base());
         let declaration = declaration(json!({}));
 
-        let expires = update_at(
-            &agent(),
-            &base,
-            &credential(),
-            ID,
-            &name(),
-            &declaration,
-            true,
-        );
+        let expires =
+            Api::new(&agent(), &base).update(&credential(), ID, &name(), &declaration, true);
 
         let requests = server.finish();
         assert_eq!(expires.unwrap(), None);
@@ -483,21 +436,15 @@ mod tests {
         let declaration = declaration(json!({}));
         let base = "http://127.0.0.1:9/client/v4";
 
-        let update = update_at(
-            &agent(),
-            base,
+        let update = Api::new(&agent(), base).update(
             &credential(),
             "../zones",
             &name(),
             &declaration,
             false,
         );
-        let end = revoke_at(
-            &agent(),
-            base,
-            &credential(),
-            "ED17574386854BF78A67040BE0A770B0",
-        );
+        let end =
+            Api::new(&agent(), base).revoke(&credential(), "ED17574386854BF78A67040BE0A770B0");
 
         assert!(
             matches!(update, Err(RequestError::Reference { .. })),
@@ -514,7 +461,7 @@ mod tests {
         let server = Server::start([reply("200 OK", &success(&json!({ "id": ID })))]);
         let base = format!("{}/client/v4", server.base());
 
-        let result = revoke_at(&agent(), &base, &credential(), ID);
+        let result = Api::new(&agent(), &base).revoke(&credential(), ID);
 
         let requests = server.finish();
         result.unwrap();
@@ -546,9 +493,9 @@ mod tests {
         ]);
         let base = format!("{}/client/v4", server.base());
 
-        let active = check_at(&agent(), &base, &token(CREDENTIAL)).unwrap();
-        let unknown = check_at(&agent(), &base, &token(CREDENTIAL)).unwrap();
-        let disabled = check_at(&agent(), &base, &token(CREDENTIAL)).unwrap();
+        let active = Api::new(&agent(), &base).check(&token(CREDENTIAL)).unwrap();
+        let unknown = Api::new(&agent(), &base).check(&token(CREDENTIAL)).unwrap();
+        let disabled = Api::new(&agent(), &base).check(&token(CREDENTIAL)).unwrap();
 
         let requests = server.finish();
         assert_eq!(
@@ -595,7 +542,7 @@ mod tests {
             ("", false),
             (" ", false),
         ] {
-            let result = inspect(&token(value));
+            let result = CloudflareToken.inspect(&token(value));
 
             assert_eq!(result.is_ok(), passes, "{value:?}");
         }

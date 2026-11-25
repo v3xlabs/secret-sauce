@@ -1,8 +1,3 @@
-//! The requests of the Cloudflare plugin to the Cloudflare API, and how Cloudflare answers them.
-//!
-//! Every reply is the envelope `{"success": .., "errors": [{"code": .., "message": ..}], "result": ..}`.
-//! The endpoints are in "User > Tokens" of <https://developers.cloudflare.com/api/>.
-
 use std::{fmt, marker::PhantomData};
 
 use sauce::format::{Date, Value};
@@ -14,49 +9,39 @@ use serde::{
 use super::{
     RequestError,
     http::{self, Fault, bearer},
-    timestamp,
+    timestamp::Timestamp,
 };
 
-/// The host of the Cloudflare API, the only host that gets a token.
 pub const HOST: &str = "api.cloudflare.com";
 
-/// The address that every request goes to, and which only a test changes.
 pub const BASE: &str = "https://api.cloudflare.com/client/v4";
 
-/// The bytes of the longest user API token that `inspect` takes and a declared bound must hold: `cfut_`, 40 characters and a checksum.
-///
-/// Cloudflare documents no checksum length, and calls it a CRC32, which fits 19 characters in any common text form.
+/// `cfut_` + 40 characters + a CRC32 checksum of up to 19 characters.
 pub const LONGEST_TOKEN: usize = 64;
 
-/// The length of the identifier of a token or a zone, which the Cloudflare API docs give as both the shortest and the longest.
+/// Cloudflare identifiers are always 32 characters.
 const ID_LENGTH: usize = 32;
 
-/// The status of a token that works, in the replies of `GET /user/tokens/verify`.
 const ACTIVE: &str = "active";
 
-/// The requests to one address of the Cloudflare API, with the agent that sends them.
 pub struct Api<'a> {
     agent: &'a ureq::Agent,
     base: &'a str,
 }
 
-/// The request that a reply answers, its status and its body.
 struct Answer {
     request: &'static str,
     status: u16,
     body: String,
 }
 
-/// The envelope of a reply, with its result as `R`: [`IgnoredAny`] for a request that needs only the verdict, else the JSON that only a reply that succeeded is read for.
-///
-/// A reply that failed may give its result in any form, even twice, so the result never stops the envelope from giving its verdict.
+/// A failed reply may give its result in any form, so it never stops the verdict.
 struct Envelope<R> {
     success: bool,
     errors: Vec<Problem>,
     result: Option<R>,
 }
 
-/// A member of the envelope.
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "lowercase")]
 enum Member {
@@ -67,7 +52,7 @@ enum Member {
     Other,
 }
 
-/// An error of the envelope, of which only the code reaches a message.
+/// Only the code reaches a message, never its text.
 #[derive(Deserialize)]
 struct Problem {
     code: u64,
@@ -114,15 +99,13 @@ impl<'de, R: Deserialize<'de>> Deserialize<'de> for Envelope<R> {
     }
 }
 
-/// The reply of `POST /user/tokens`, which gives the value of the token once.
 #[derive(Deserialize)]
 pub struct Created {
     pub id: String,
     pub value: String,
-    pub expires_on: Option<String>,
+    pub expires_on: Option<Timestamp>,
 }
 
-/// A permission group of `GET /user/tokens/permission_groups`.
 #[derive(Debug, Deserialize)]
 pub struct Group {
     pub id: String,
@@ -131,39 +114,37 @@ pub struct Group {
     pub scopes: Vec<String>,
 }
 
-/// The result of `GET /user/tokens/verify` for a token that Cloudflare knows, as it comes.
 #[derive(Deserialize)]
 struct Known {
     id: String,
     status: String,
-    expires_on: Option<String>,
+    expires_on: Option<Timestamp>,
 }
 
-/// The reply of `GET /user/tokens/verify` for a token that Cloudflare knows.
 pub struct Verified {
     pub id: String,
     pub status: String,
     pub expires: Option<Date>,
 }
 
-/// What `PUT /user/tokens/{id}` keeps of a token, from `GET /user/tokens/{id}`.
 #[derive(Deserialize)]
 pub struct Details {
     pub status: String,
-    pub expires_on: Option<String>,
+    pub expires_on: Option<Timestamp>,
 }
 
-/// The identifier of a token, which is safe in a URL path.
-pub struct TokenId<'a>(&'a str);
+pub struct Id<'a>(&'a str);
+
+pub struct TokenId<'a>(Id<'a>);
 
 impl<'a> Api<'a> {
     pub fn new(agent: &'a ureq::Agent, base: &'a str) -> Self {
         Self { agent, base }
     }
 
-    /// Asks about `token` itself, or gives `None` when Cloudflare answers 401, which it does for a token that it does not know.
+    /// Cloudflare answers 401 for a token that it does not know.
     pub fn verify(&self, token: &Value) -> Result<Option<Verified>, RequestError> {
-        let answer = read(
+        let answer = Answer::read(
             "GET /user/tokens/verify",
             self.agent
                 .get(self.url("/user/tokens/verify"))
@@ -177,7 +158,7 @@ impl<'a> Api<'a> {
         Ok(Some(Verified {
             expires: known
                 .expires_on
-                .as_deref()
+                .as_ref()
                 .map(|timestamp| answer.date(timestamp))
                 .transpose()?,
             id: known.id,
@@ -186,7 +167,7 @@ impl<'a> Api<'a> {
     }
 
     pub fn permission_groups(&self, credential: &Value) -> Result<Vec<Group>, RequestError> {
-        read(
+        Answer::read(
             "GET /user/tokens/permission_groups",
             self.agent
                 .get(self.url("/user/tokens/permission_groups"))
@@ -201,7 +182,7 @@ impl<'a> Api<'a> {
         credential: &Value,
         body: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Created, RequestError> {
-        read(
+        Answer::read(
             "POST /user/tokens",
             self.agent
                 .post(self.url("/user/tokens"))
@@ -212,13 +193,13 @@ impl<'a> Api<'a> {
         .result()
     }
 
-    pub fn update(
+    pub fn put(
         &self,
         credential: &Value,
         id: &TokenId<'_>,
         body: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), RequestError> {
-        read(
+        Answer::read(
             "PUT /user/tokens/{id}",
             self.agent
                 .put(self.token(id))
@@ -230,7 +211,7 @@ impl<'a> Api<'a> {
     }
 
     pub fn delete(&self, credential: &Value, id: &TokenId<'_>) -> Result<(), RequestError> {
-        read(
+        Answer::read(
             "DELETE /user/tokens/{id}",
             self.agent
                 .delete(self.token(id))
@@ -241,7 +222,7 @@ impl<'a> Api<'a> {
     }
 
     pub fn details(&self, credential: &Value, id: &TokenId<'_>) -> Result<Details, RequestError> {
-        read(
+        Answer::read(
             "GET /user/tokens/{id}",
             self.agent
                 .get(self.token(id))
@@ -261,12 +242,22 @@ impl<'a> Api<'a> {
 }
 
 impl Answer {
-    /// Whether the status is 2xx and the envelope says success, or else why not.
+    fn read(
+        request: &'static str,
+        reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Self, RequestError> {
+        let (status, body) = http::read(HOST, reply)?;
+        Ok(Self {
+            request,
+            status,
+            body,
+        })
+    }
+
     fn succeeded(&self) -> Result<(), RequestError> {
         self.envelope::<IgnoredAny>().map(drop)
     }
 
-    /// The result of a reply that succeeded.
     fn result<T: DeserializeOwned>(&self) -> Result<T, RequestError> {
         let result = self
             .envelope::<serde_json::Value>()?
@@ -274,7 +265,6 @@ impl Answer {
         T::deserialize(result).map_err(|error| self.fault(Fault::from(&error)))
     }
 
-    /// The result of the envelope, read once, when the status is 2xx and the envelope says success, or else why not.
     fn envelope<R: DeserializeOwned>(&self) -> Result<Option<R>, RequestError> {
         let envelope = match http::reply::<Envelope<R>>(HOST, self.request, self.status, &self.body)
         {
@@ -300,7 +290,6 @@ impl Answer {
         (200..300).contains(&self.status)
     }
 
-    /// The error for a status that is not 2xx, with an envelope that says nothing about why.
     fn unexpected(&self) -> RequestError {
         RequestError::Status {
             host: HOST.into(),
@@ -308,7 +297,6 @@ impl Answer {
         }
     }
 
-    /// The error of a reply that is not what the plugin reads, with no value of it.
     fn fault(&self, fault: Fault) -> RequestError {
         RequestError::Reply {
             host: HOST.into(),
@@ -318,9 +306,8 @@ impl Answer {
         }
     }
 
-    /// The date of a Cloudflare timestamp such as `2027-02-22T00:00:00Z` in this reply.
-    fn date(&self, timestamp: &str) -> Result<Date, RequestError> {
-        timestamp::date(timestamp).ok_or(RequestError::Expiry {
+    fn date(&self, timestamp: &Timestamp) -> Result<Date, RequestError> {
+        timestamp.date().ok_or(RequestError::Expiry {
             host: HOST.into(),
             request: self.request,
             status: self.status,
@@ -334,44 +321,37 @@ impl Verified {
     }
 }
 
+impl<'a> Id<'a> {
+    pub fn new(text: &'a str) -> Option<Self> {
+        (text.len() == ID_LENGTH
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(Self(text))
+    }
+}
+
+impl fmt::Display for Id<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 impl<'a> TryFrom<&'a str> for TokenId<'a> {
     type Error = RequestError;
 
     fn try_from(reference: &'a str) -> Result<Self, RequestError> {
-        if is_id(reference) {
-            Ok(Self(reference))
-        } else {
-            Err(RequestError::Reference {
+        Id::new(reference)
+            .map(Self)
+            .ok_or_else(|| RequestError::Reference {
                 host: HOST.into(),
                 reference: reference.to_owned(),
             })
-        }
     }
-}
-
-/// Whether `text` is an identifier of Cloudflare: 32 lowercase hex characters.
-pub fn is_id(text: &str) -> bool {
-    text.len() == ID_LENGTH
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn json(body: &serde_json::Map<String, serde_json::Value>) -> String {
     serde_json::to_string(body).expect("a JSON object with text keys is JSON")
-}
-
-/// The reply to `request`, with the request that it answers.
-fn read(
-    request: &'static str,
-    reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<Answer, RequestError> {
-    let (status, body) = http::read(HOST, reply)?;
-    Ok(Answer {
-        request,
-        status,
-        body,
-    })
 }
 
 #[cfg(test)]

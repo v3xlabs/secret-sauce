@@ -1,10 +1,7 @@
-//! A fine-grained GitHub personal access token.
-//!
-//! GitHub has no API that makes one, so the plugin prints a link to the page that makes it, with every field but the repositories filled in.
-//! The parameters of the link are in "Pre-filling fine-grained personal access token details using URL parameters" of the GitHub docs.
+//! No GitHub API makes a token; the plugin prints the pre-filled link.
 
 use crate::color::Brand;
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, fmt::Write as _, num::NonZeroU16};
 
 use sauce::format::{Date, Name, Value};
 use serde::Deserialize;
@@ -13,35 +10,27 @@ use super::{
     Check, Declaration, DeclarationError, Description, Inputs, Plugin, RequestError, http,
 };
 
-/// The host of the GitHub API, the only host that gets the token.
 const HOST: &str = "api.github.com";
 
-/// The address that names the user of the token, which a fine-grained token reads with no permission.
+/// A fine-grained token reads this with no permission.
 const USER: &str = "https://api.github.com/user";
 
-/// The header where GitHub gives the expiry of the token of the request, such as `2027-02-22 10:15:00 UTC`.
 const EXPIRATION: &str = "github-authentication-token-expiration";
 
-/// The version of the REST API whose replies `check` reads.
 const API_VERSION: &str = "2022-11-28";
 
-/// The request of `check`, which the errors about its reply name.
 const REQUEST: &str = "GET /user";
 
 const NEW_TOKEN: &str = "https://github.com/settings/personal-access-tokens/new";
 
-/// The longest name of a token that GitHub takes.
 const LONGEST_NAME: usize = 40;
 
-/// The longest lifetime that GitHub takes in `expires_in`.
 const LONGEST_DAYS: u16 = 366;
 
-/// The longest description that the link takes, in characters.
 const LONGEST_DESCRIPTION: usize = 1024;
 
 const PREFIX: &str = "github_pat_";
 
-/// The longest name of a GitHub user or organization.
 const LONGEST_ACCOUNT: usize = 39;
 
 const READ: &[Access] = &[Access::Read];
@@ -49,9 +38,7 @@ const WRITE: &[Access] = &[Access::Write];
 const READ_WRITE: &[Access] = &[Access::Read, Access::Write];
 const ALL: &[Access] = &[Access::Read, Access::Write, Access::Admin];
 
-/// Each permission that the link takes and its access levels, from the tables of the GitHub docs on 2026-11-24.
-///
-/// A name that is not here is refused, so a permission that GitHub adds later needs a line here.
+/// GitHub's permission tables as of 2026-11-24; a permission that GitHub adds later needs a line here.
 const PERMISSIONS: &[(&str, &[Access])] = &[
     ("actions", READ_WRITE),
     ("actions_variables", READ_WRITE),
@@ -164,20 +151,17 @@ enum SettingsError {
 
 pub struct GithubPat;
 
-/// The settings of the plugin in the declaration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The user or organization that owns the repositories, and the account of the user when it is not set.
     account: Option<String>,
     description: Option<String>,
     #[serde(default)]
     permissions: BTreeMap<String, Access>,
-    /// The repositories to pick on the page, because the link cannot select them.
+    /// The link cannot select repositories; the user picks them.
     repositories: Option<Vec<String>>,
 }
 
-/// The part of the reply of `GET /user` that `check` validates.
 #[derive(Deserialize)]
 struct User {
     #[serde(rename = "login")]
@@ -202,6 +186,65 @@ impl Access {
     }
 }
 
+impl Settings {
+    fn checked(declaration: &Declaration) -> Result<(Self, NonZeroU16), SettingsError> {
+        if let Some(key) = declaration
+            .settings
+            .iter()
+            .find_map(|(key, value)| value.is_null().then_some(key))
+        {
+            return Err(SettingsError::Null(key.clone()));
+        }
+        let settings = Self::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
+        if let Some(length) = settings
+            .description
+            .as_ref()
+            .map(|description| description.chars().count())
+            .filter(|length| *length > LONGEST_DESCRIPTION)
+        {
+            return Err(SettingsError::Description(length));
+        }
+        let days = declaration.days.ok_or(SettingsError::NoDays)?;
+        if days.get() > LONGEST_DAYS {
+            return Err(SettingsError::Days(days.get()));
+        }
+        for (permission, access) in &settings.permissions {
+            let (_, levels) = PERMISSIONS
+                .iter()
+                .find(|(known, _)| known == permission)
+                .ok_or_else(|| SettingsError::Permission(permission.clone()))?;
+            if !levels.contains(access) {
+                return Err(SettingsError::Access {
+                    permission: permission.clone(),
+                    access: access.as_str(),
+                    levels: levels
+                        .iter()
+                        .map(|level| level.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                });
+            }
+        }
+        if let Some(account) = settings.account.as_ref().filter(|account| {
+            !(1..=LONGEST_ACCOUNT).contains(&account.len())
+                || !account
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        }) {
+            return Err(SettingsError::Account(account.clone()));
+        }
+        if let Some(repository) = settings.repositories.iter().flatten().find(|repository| {
+            repository.is_empty()
+                || !repository
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }) {
+            return Err(SettingsError::Repository(repository.clone()));
+        }
+        Ok((settings, days))
+    }
+}
+
 impl Plugin for GithubPat {
     fn r#type(&self) -> &'static str {
         "github-pat"
@@ -220,11 +263,55 @@ impl Plugin for GithubPat {
         declaration: &Declaration,
         _: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(name, declaration).map_err(DeclarationError::new)
+        let (settings, days) = Settings::checked(declaration).map_err(DeclarationError::new)?;
+        let token_name: String = name.as_str().chars().take(LONGEST_NAME).collect();
+        let mut link = format!("{NEW_TOKEN}?name={}", http::encode(&token_name));
+        if let Some(description) = &settings.description {
+            write!(link, "&description={}", http::encode(description))
+                .expect("a String takes any text");
+        }
+        if let Some(account) = &settings.account {
+            write!(link, "&target_name={}", http::encode(account))
+                .expect("a String takes any text");
+        }
+        write!(link, "&expires_in={days}").expect("a String takes any text");
+        for (permission, access) in &settings.permissions {
+            write!(link, "&{permission}={}", access.as_str()).expect("a String takes any text");
+        }
+
+        let mut steps = vec![format!("Open {link}")];
+        if let Some(repositories) = settings.repositories.filter(|list| !list.is_empty()) {
+            steps.push(format!(
+                "Under Repository access, choose Only select repositories, and pick {}.",
+                repositories.join(", ")
+            ));
+        }
+        steps.push(String::from("Generate the token and copy it."));
+        let owner = settings
+            .account
+            .unwrap_or_else(|| String::from("your account"));
+        Ok(Description {
+            summary: format!("fine-grained GitHub token, {owner}, {days} days"),
+            steps,
+        })
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
+        let value = value.expose();
+        match value.strip_prefix(PREFIX.as_bytes()) {
+            Some(rest)
+                if !rest.is_empty()
+                    && rest
+                        .iter()
+                        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') =>
+            {
+                Ok(())
+            }
+            _ if value.starts_with(b"ghp_") => Err(
+                "is a classic GitHub token; this declaration needs a fine-grained token, which starts with github_pat_",
+            ),
+            _ => Err("is not a fine-grained GitHub token; it starts with github_pat_"),
+        }
     }
 
     fn host(&self, _: &Inputs<'_>) -> Option<String> {
@@ -235,163 +322,64 @@ impl Plugin for GithubPat {
         true
     }
 
-    /// GitHub answers 401 for a token that does not work, and gives the expiry of one that works in a header.
     fn check(&self, value: &Value, _: &Inputs<'_>) -> Result<Check, RequestError> {
-        check_at(&http::agent(), USER, value)
+        self.check_at(&http::agent(), USER, value)
     }
 }
 
-fn describe(name: &Name, declaration: &Declaration) -> Result<Description, SettingsError> {
-    if let Some(key) = declaration
-        .settings
-        .iter()
-        .find_map(|(key, value)| value.is_null().then_some(key))
-    {
-        return Err(SettingsError::Null(key.clone()));
-    }
-    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
-    if let Some(length) = settings
-        .description
-        .as_ref()
-        .map(|description| description.chars().count())
-        .filter(|length| *length > LONGEST_DESCRIPTION)
-    {
-        return Err(SettingsError::Description(length));
-    }
-    let days = declaration.days.ok_or(SettingsError::NoDays)?.get();
-    if days > LONGEST_DAYS {
-        return Err(SettingsError::Days(days));
-    }
-    for (permission, access) in &settings.permissions {
-        let (_, levels) = PERMISSIONS
-            .iter()
-            .find(|(known, _)| known == permission)
-            .ok_or_else(|| SettingsError::Permission(permission.clone()))?;
-        if !levels.contains(access) {
-            return Err(SettingsError::Access {
-                permission: permission.clone(),
-                access: access.as_str(),
-                levels: levels
-                    .iter()
-                    .map(|level| level.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" or "),
-            });
+impl GithubPat {
+    #[expect(
+        clippy::unused_self,
+        reason = "the check of the plugin lives on the plugin, and a unit struct has no state"
+    )]
+    fn check_at(
+        &self,
+        agent: &ureq::Agent,
+        user: &str,
+        value: &Value,
+    ) -> Result<Check, RequestError> {
+        let mut reply = agent
+            .get(user)
+            .header("Accept", "application/vnd.github+json")
+            .header("Authorization", http::bearer(value))
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .call()
+            .map_err(|source| RequestError::reach(HOST, source))?;
+        let status = reply.status().as_u16();
+        match status {
+            200 => {}
+            401 => return Ok(Check::Refused),
+            status => {
+                return Err(RequestError::Status {
+                    host: HOST.into(),
+                    status,
+                });
+            }
         }
-    }
-    if let Some(account) = settings.account.as_ref().filter(|account| {
-        !(1..=LONGEST_ACCOUNT).contains(&account.len())
-            || !account
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    }) {
-        return Err(SettingsError::Account(account.clone()));
-    }
-    if let Some(repository) = settings.repositories.iter().flatten().find(|repository| {
-        repository.is_empty()
-            || !repository
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    }) {
-        return Err(SettingsError::Repository(repository.clone()));
-    }
-
-    let token_name: String = name.as_str().chars().take(LONGEST_NAME).collect();
-    let mut link = format!("{NEW_TOKEN}?name={}", http::encode(&token_name));
-    if let Some(description) = &settings.description {
-        write!(link, "&description={}", http::encode(description))
-            .expect("a String takes any text");
-    }
-    if let Some(account) = &settings.account {
-        write!(link, "&target_name={}", http::encode(account)).expect("a String takes any text");
-    }
-    write!(link, "&expires_in={days}").expect("a String takes any text");
-    for (permission, access) in &settings.permissions {
-        write!(link, "&{permission}={}", access.as_str()).expect("a String takes any text");
-    }
-
-    let mut steps = vec![format!("Open {link}")];
-    if let Some(repositories) = settings.repositories.filter(|list| !list.is_empty()) {
-        steps.push(format!(
-            "Under Repository access, choose Only select repositories, and pick {}.",
-            repositories.join(", ")
-        ));
-    }
-    steps.push(String::from("Generate the token and copy it."));
-    let owner = settings
-        .account
-        .unwrap_or_else(|| String::from("your account"));
-    Ok(Description {
-        summary: format!("fine-grained GitHub token, {owner}, {days} days"),
-        steps,
-    })
-}
-
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    let value = value.expose();
-    match value.strip_prefix(PREFIX.as_bytes()) {
-        Some(rest)
-            if !rest.is_empty()
-                && rest
-                    .iter()
-                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') =>
-        {
-            Ok(())
-        }
-        _ if value.starts_with(b"ghp_") => Err(
-            "is a classic GitHub token; this declaration needs a fine-grained token, which starts with github_pat_",
-        ),
-        _ => Err("is not a fine-grained GitHub token; it starts with github_pat_"),
-    }
-}
-
-/// The check of [`GithubPat`] with `agent` at the address of `GET /user`, which only a test changes.
-fn check_at(agent: &ureq::Agent, user: &str, value: &Value) -> Result<Check, RequestError> {
-    let mut reply = agent
-        .get(user)
-        .header("Accept", "application/vnd.github+json")
-        .header("Authorization", http::bearer(value))
-        .header("X-GitHub-Api-Version", API_VERSION)
-        .call()
-        .map_err(|source| http::reach(HOST, source))?;
-    let status = reply.status().as_u16();
-    match status {
-        200 => {}
-        401 => return Ok(Check::Refused),
-        status => {
-            return Err(RequestError::Status {
-                host: HOST.into(),
-                status,
-            });
-        }
-    }
-    let expires = reply
-        .headers()
-        .get(EXPIRATION)
-        .map(|header| {
-            expiry(header.as_bytes()).ok_or(RequestError::Expiry {
-                host: HOST.into(),
-                request: REQUEST,
-                status,
+        let expires = reply
+            .headers()
+            .get(EXPIRATION)
+            .map(|header| {
+                std::str::from_utf8(header.as_bytes())
+                    .ok()
+                    .and_then(|text| text.split(' ').next()?.parse::<Date>().ok())
+                    .ok_or(RequestError::Expiry {
+                        host: HOST.into(),
+                        request: REQUEST,
+                        status,
+                    })
             })
+            .transpose()?;
+        let body = reply
+            .body_mut()
+            .read_to_string()
+            .map_err(|source| RequestError::reach(HOST, source))?;
+        http::reply::<User>(HOST, REQUEST, status, &body)?;
+        Ok(Check::Works {
+            expires,
+            reference: None,
         })
-        .transpose()?;
-    let body = reply
-        .body_mut()
-        .read_to_string()
-        .map_err(|source| http::reach(HOST, source))?;
-    http::reply::<User>(HOST, REQUEST, status, &body)?;
-    Ok(Check::Works {
-        expires,
-        reference: None,
-    })
-}
-
-/// The date of an expiry header, in the zone that the header names.
-fn expiry(header: &[u8]) -> Option<Date> {
-    std::str::from_utf8(header)
-        .ok()
-        .and_then(|text| text.split(' ').next()?.parse().ok())
+    }
 }
 
 #[cfg(test)]
@@ -399,12 +387,11 @@ mod tests {
     use sauce::format::Value;
 
     use super::{
-        Check, Declaration, RequestError, check_at, describe,
+        Check, Declaration, GithubPat, Inputs, Plugin as _, RequestError,
         http::{
             Fault,
             testing::{Server, agent, reply},
         },
-        inspect,
     };
 
     const TOKEN: &str = "github_pat_11ABCDEFG0aBcD_eFgH";
@@ -424,7 +411,7 @@ mod tests {
         ]);
         let user = format!("{}/user", server.base());
 
-        let reply = check_at(&agent(), &user, &token()).unwrap();
+        let reply = GithubPat.check_at(&agent(), &user, &token()).unwrap();
 
         let request = server.finish();
         assert_eq!(request[0].line, "GET /user HTTP/1.1");
@@ -445,7 +432,7 @@ mod tests {
         ]);
         let user = format!("{}/user", server.base());
 
-        let reply = check_at(&agent(), &user, &token()).unwrap();
+        let reply = GithubPat.check_at(&agent(), &user, &token()).unwrap();
 
         server.finish();
         assert!(matches!(reply, Check::Refused));
@@ -458,7 +445,7 @@ mod tests {
         ]);
         let user = format!("{}/user", server.base());
 
-        let reply = check_at(&agent(), &user, &token());
+        let reply = GithubPat.check_at(&agent(), &user, &token());
 
         server.finish();
         assert!(
@@ -475,8 +462,8 @@ mod tests {
         ]);
         let user = format!("{}/user", server.base());
 
-        let wrong = check_at(&agent(), &user, &token());
-        let expiry = check_at(&agent(), &user, &token());
+        let wrong = GithubPat.check_at(&agent(), &user, &token());
+        let expiry = GithubPat.check_at(&agent(), &user, &token());
 
         server.finish();
         let (Err(wrong), Err(expiry)) = (wrong, expiry) else {
@@ -518,7 +505,13 @@ mod tests {
             "days": 90
         }));
 
-        let description = describe(&"github/pat".parse().unwrap(), &declaration).unwrap();
+        let description = GithubPat
+            .describe(
+                &"github/pat".parse().unwrap(),
+                &declaration,
+                &Inputs::default(),
+            )
+            .unwrap();
 
         assert_eq!(
             description.steps[0],
@@ -535,7 +528,11 @@ mod tests {
                 json["days"] = days.into();
             }
 
-            let result = describe(&"github/pat".parse().unwrap(), &declaration(json));
+            let result = GithubPat.describe(
+                &"github/pat".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{days:?}");
         }
@@ -589,7 +586,11 @@ mod tests {
                 .unwrap()
                 .extend(settings.as_object().unwrap().clone());
 
-            let result = describe(&"github/pat".parse().unwrap(), &declaration(json));
+            let result = GithubPat.describe(
+                &"github/pat".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{settings}");
         }
@@ -604,7 +605,7 @@ mod tests {
             ("ghp_abcdef0123456789", false),
             ("https://github.com", false),
         ] {
-            let result = inspect(&Value::from(value.as_bytes().to_vec()));
+            let result = GithubPat.inspect(&Value::from(value.as_bytes().to_vec()));
 
             assert_eq!(result.is_ok(), passes, "{value}");
         }

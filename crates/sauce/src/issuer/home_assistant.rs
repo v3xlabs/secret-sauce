@@ -1,7 +1,4 @@
-//! A long-lived access token of Home Assistant.
-//!
-//! The token is an HS256 JWT, and its `exp` claim is the expiry, which `sauce` reads with no network and no check of the signature.
-//! The profile page of Home Assistant makes a token that lasts 3650 days, and it shows the token one time.
+//! The expiry is the `exp` claim of an HS256 JWT, read without checking the signature.
 
 use crate::color::Brand;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -10,7 +7,7 @@ use serde::Deserialize;
 
 use super::{Declaration, DeclarationError, Description, InputKey, Inputs, Plugin, Role};
 
-/// The lifetime of a token from the profile page, which the frontend of Home Assistant sends as `lifespan`.
+/// Home Assistant's frontend sends this as `lifespan`.
 const DAYS: u16 = 3650;
 
 const READS: [InputKey; 1] = [InputKey {
@@ -18,7 +15,6 @@ const READS: [InputKey; 1] = [InputKey {
     role: Role::Url,
 }];
 
-/// The length of an HMAC-SHA-256 signature.
 const SIGNATURE_BYTES: usize = 32;
 
 pub struct HomeAssistantToken;
@@ -45,6 +41,8 @@ struct Claims {
     exp: u64,
 }
 
+struct Jwt<'a>(&'a [u8]);
+
 impl Plugin for HomeAssistantToken {
     fn r#type(&self) -> &'static str {
         "home-assistant-token"
@@ -67,88 +65,87 @@ impl Plugin for HomeAssistantToken {
         declaration: &Declaration,
         inputs: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(name, declaration, inputs).map_err(DeclarationError::new)
+        if let Some(key) = declaration.settings.keys().find(|key| *key != "url") {
+            return Err(DeclarationError::new(SettingsError::Unknown(key.clone())));
+        }
+        if !declaration
+            .references()
+            .iter()
+            .any(|reference| reference.key == "url")
+        {
+            return Err(DeclarationError::new(SettingsError::NoUrl));
+        }
+        if let Some(days) = declaration.days.map(u16::from).filter(|days| *days != DAYS) {
+            return Err(DeclarationError::new(SettingsError::Days(days)));
+        }
+        let (summary, page) = match inputs.address("url") {
+            Some(address) => (
+                format!("Home Assistant token, {}, {DAYS} days", address.host()),
+                format!(
+                    "Open {}/profile/security, the Security tab of your profile.",
+                    address.base()
+                ),
+            ),
+            None => (
+                format!("Home Assistant token, {DAYS} days"),
+                String::from("Open the Security tab of your profile in Home Assistant."),
+            ),
+        };
+        Ok(Description {
+            summary,
+            steps: vec![
+                page,
+                format!(
+                    "Under Long-lived access tokens, choose Create token, and name it {name} {}. Home Assistant refuses a name that another of your tokens has.",
+                    Date::today()
+                ),
+                String::from("The old token works until you delete it."),
+                String::from("Copy the token. Home Assistant shows it one time only."),
+            ],
+        })
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        expiry(value.expose()).map(|_| ())
+        Jwt::from(value).expiry().map(|_| ())
     }
 
     fn expires(&self, value: &Value) -> Option<Date> {
-        expiry(value.expose()).ok()
+        Jwt::from(value).expiry().ok()
     }
 }
 
-fn describe(
-    name: &Name,
-    declaration: &Declaration,
-    inputs: &Inputs<'_>,
-) -> Result<Description, SettingsError> {
-    if let Some(key) = declaration.settings.keys().find(|key| *key != "url") {
-        return Err(SettingsError::Unknown(key.clone()));
+impl<'a> From<&'a Value> for Jwt<'a> {
+    fn from(value: &'a Value) -> Self {
+        Self(value.expose())
     }
-    if !declaration
-        .references()
-        .iter()
-        .any(|reference| reference.key == "url")
-    {
-        return Err(SettingsError::NoUrl);
-    }
-    if let Some(days) = declaration.days.map(u16::from).filter(|days| *days != DAYS) {
-        return Err(SettingsError::Days(days));
-    }
-    let (summary, page) = match inputs.address("url") {
-        Some(address) => (
-            format!("Home Assistant token, {}, {DAYS} days", address.host()),
-            format!(
-                "Open {}/profile/security, the Security tab of your profile.",
-                address.base()
-            ),
-        ),
-        None => (
-            format!("Home Assistant token, {DAYS} days"),
-            String::from("Open the Security tab of your profile in Home Assistant."),
-        ),
-    };
-    Ok(Description {
-        summary,
-        steps: vec![
-            page,
-            format!(
-                "Under Long-lived access tokens, choose Create token, and name it {name} {}. Home Assistant refuses a name that another of your tokens has.",
-                Date::today()
-            ),
-            String::from("The old token works until you delete it."),
-            String::from("Copy the token. Home Assistant shows it one time only."),
-        ],
-    })
 }
 
-/// The day of the `exp` claim of an HS256 JWT, with no check of its signature.
-fn expiry(value: &[u8]) -> Result<Date, &'static str> {
-    const NOT_A_JWT: &str =
-        "is not a Home Assistant token; it is a JWT of three parts with a dot between them";
-    let mut parts = value.split(|byte| *byte == b'.');
-    let (Some(header), Some(claims), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(NOT_A_JWT);
-    };
-    let decode = |part: &[u8]| URL_SAFE_NO_PAD.decode(part).ok().ok_or(NOT_A_JWT);
-    let header: Header = serde_json::from_slice(&decode(header)?)
-        .ok()
-        .ok_or(NOT_A_JWT)?;
-    if header.alg != "HS256" {
-        return Err("is a JWT that is not signed with HS256; Home Assistant signs with HS256");
+impl Jwt<'_> {
+    fn expiry(&self) -> Result<Date, &'static str> {
+        const NOT_A_JWT: &str =
+            "is not a Home Assistant token; it is a JWT of three parts with a dot between them";
+        let mut parts = self.0.split(|byte| *byte == b'.');
+        let (Some(header), Some(claims), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(NOT_A_JWT);
+        };
+        let decode = |part: &[u8]| URL_SAFE_NO_PAD.decode(part).ok().ok_or(NOT_A_JWT);
+        let header: Header = serde_json::from_slice(&decode(header)?)
+            .ok()
+            .ok_or(NOT_A_JWT)?;
+        if header.alg != "HS256" {
+            return Err("is a JWT that is not signed with HS256; Home Assistant signs with HS256");
+        }
+        if decode(signature)?.len() != SIGNATURE_BYTES {
+            return Err("is a JWT with a signature that is not 32 bytes; HS256 gives 32 bytes");
+        }
+        let claims: Claims = serde_json::from_slice(&decode(claims)?)
+            .ok()
+            .ok_or("is a JWT with no exp; a Home Assistant token has one")?;
+        Date::from_unix(claims.exp)
+            .ok_or("is a JWT with an exp after the year 9999; sauce cannot store that date")
     }
-    if decode(signature)?.len() != SIGNATURE_BYTES {
-        return Err("is a JWT with a signature that is not 32 bytes; HS256 gives 32 bytes");
-    }
-    let claims: Claims = serde_json::from_slice(&decode(claims)?)
-        .ok()
-        .ok_or("is a JWT with no exp; a Home Assistant token has one")?;
-    Date::from_unix(claims.exp)
-        .ok_or("is a JWT with an exp after the year 9999; sauce cannot store that date")
 }
 
 #[cfg(test)]

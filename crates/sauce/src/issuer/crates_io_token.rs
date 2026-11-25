@@ -1,10 +1,7 @@
-//! A crates.io API token.
-//!
-//! No call of the crates.io API makes a token for an API token, so the plugin prints the steps of the token page, with the name, the expiry, the scopes and the crates to choose.
-//! The fields are in `svelte/src/routes/settings/tokens/new/+page.svelte` of the crates.io source.
+//! No crates.io API call makes a token.
 
 use crate::color::Brand;
-use std::num::NonZero;
+use std::{borrow::Borrow, num::NonZero};
 
 use sauce::format::{Name, Value};
 use serde::Deserialize;
@@ -13,11 +10,10 @@ use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
 
 const NEW_TOKEN: &str = "https://crates.io/settings/tokens/new";
 
-/// The lifetimes in the Expiration list of the token page. Any other lifetime needs the Custom date.
+/// The Expiration list offers only these lifetimes.
 const LISTED_DAYS: [u16; 5] = [7, 30, 60, 90, 365];
 
-/// The endpoint scopes that the token page offers, from `ENDPOINT_SCOPES` in `+page.svelte` of the crates.io source.
-/// A scope that crates.io adds later needs a line here.
+/// Scopes the crates.io token page offers.
 const SCOPES: [&str; 6] = [
     "change-owners",
     "crate-owner-invitations",
@@ -29,10 +25,9 @@ const SCOPES: [&str; 6] = [
 
 const PREFIX: &str = "cio";
 
-/// The letters and digits after `cio`.
 const SECRET_LENGTH: usize = 32;
 
-/// The longest crate name that crates.io takes, from `MAX_NAME_LENGTH` in `crates_io_validation`.
+/// crates.io's maximum token name length.
 const LONGEST_CRATE: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,14 +46,64 @@ enum SettingsError {
 
 pub struct CratesIoToken;
 
-/// The settings of the plugin in the declaration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The patterns of the crates that the token reaches, and every crate when there is none.
-    crates: Option<Vec<String>>,
-    /// The endpoint scopes of the token, such as `publish-update` and `yank`.
+    crates: Option<Vec<CratePattern>>,
     scopes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct CratePattern(String);
+
+impl Borrow<str> for CratePattern {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl CratePattern {
+    /// crates.io's name rules, stricter than its token page.
+    fn is_valid(&self) -> bool {
+        let pattern = self.0.as_str();
+        if pattern == "*" {
+            return true;
+        }
+        let name = pattern.strip_suffix('*').unwrap_or(pattern);
+        name.len() <= LONGEST_CRATE
+            && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    }
+}
+
+impl TryFrom<&Declaration> for Settings {
+    type Error = SettingsError;
+
+    fn try_from(declaration: &Declaration) -> Result<Self, SettingsError> {
+        let settings = Self::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
+        if settings.scopes.is_empty() {
+            return Err(SettingsError::NoScopes);
+        }
+        if let Some(scope) = settings
+            .scopes
+            .iter()
+            .find(|scope| !SCOPES.contains(&scope.as_str()))
+        {
+            return Err(SettingsError::Scope(scope.clone()));
+        }
+        if let Some(pattern) = settings
+            .crates
+            .iter()
+            .flatten()
+            .find(|pattern| !pattern.is_valid())
+        {
+            return Err(SettingsError::Crate(pattern.0.clone()));
+        }
+        Ok(settings)
+    }
 }
 
 impl Plugin for CratesIoToken {
@@ -79,87 +124,54 @@ impl Plugin for CratesIoToken {
         declaration: &Declaration,
         _inputs: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(name, declaration).map_err(DeclarationError::new)
+        let settings = Settings::try_from(declaration).map_err(DeclarationError::new)?;
+        let crates = settings.crates.filter(|crates| !crates.is_empty());
+
+        let scopes = settings.scopes.join(", ");
+        let mut steps = vec![format!("Open {NEW_TOKEN}"), format!("Set Name to {name}.")];
+        steps.push(match declaration.days.map(NonZero::get) {
+            None => String::from("Set Expiration to No expiration."),
+            Some(days) if LISTED_DAYS.contains(&days) => format!("Set Expiration to {days} days."),
+            Some(days) => {
+                format!("Set Expiration to Custom, and pick the date {days} days from today.")
+            }
+        });
+        steps.push(format!("Under Scopes, tick {scopes}."));
+        if let Some(crates) = &crates {
+            steps.push(format!(
+                "Under Crates, choose Add pattern for each of {}.",
+                crates.join(", ")
+            ));
+        }
+        steps.push(String::from("Choose Generate Token and copy the token."));
+
+        let reach = crates.map_or_else(|| String::from("every crate"), |crates| crates.join(", "));
+        let life = declaration
+            .days
+            .map_or_else(|| String::from("no expiry"), |days| format!("{days} days"));
+        Ok(Description {
+            summary: format!("crates.io token, {reach}, {scopes}, {life}"),
+            steps,
+        })
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
-    }
-}
-
-fn describe(name: &Name, declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
-    if settings.scopes.is_empty() {
-        return Err(SettingsError::NoScopes);
-    }
-    if let Some(scope) = settings
-        .scopes
-        .iter()
-        .find(|scope| !SCOPES.contains(&scope.as_str()))
-    {
-        return Err(SettingsError::Scope(scope.clone()));
-    }
-    let crates = settings.crates.filter(|crates| !crates.is_empty());
-    if let Some(pattern) = crates.iter().flatten().find(|pattern| !is_pattern(pattern)) {
-        return Err(SettingsError::Crate(pattern.clone()));
-    }
-
-    let scopes = settings.scopes.join(", ");
-    let mut steps = vec![format!("Open {NEW_TOKEN}"), format!("Set Name to {name}.")];
-    steps.push(match declaration.days.map(NonZero::get) {
-        None => String::from("Set Expiration to No expiration."),
-        Some(days) if LISTED_DAYS.contains(&days) => format!("Set Expiration to {days} days."),
-        Some(days) => {
-            format!("Set Expiration to Custom, and pick the date {days} days from today.")
+        match value.expose().strip_prefix(PREFIX.as_bytes()) {
+            Some(rest)
+                if rest.len() == SECRET_LENGTH && rest.iter().all(u8::is_ascii_alphanumeric) =>
+            {
+                Ok(())
+            }
+            _ => Err("is not a crates.io token; it is cio and 32 letters or digits"),
         }
-    });
-    steps.push(format!("Under Scopes, tick {scopes}."));
-    if let Some(crates) = &crates {
-        steps.push(format!(
-            "Under Crates, choose Add pattern for each of {}.",
-            crates.join(", ")
-        ));
     }
-    steps.push(String::from("Choose Generate Token and copy the token."));
-
-    let reach = crates.map_or_else(|| String::from("every crate"), |crates| crates.join(", "));
-    let life = declaration
-        .days
-        .map_or_else(|| String::from("no expiry"), |days| format!("{days} days"));
-    Ok(Description {
-        summary: format!("crates.io token, {reach}, {scopes}, {life}"),
-        steps,
-    })
-}
-
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    match value.expose().strip_prefix(PREFIX.as_bytes()) {
-        Some(rest) if rest.len() == SECRET_LENGTH && rest.iter().all(u8::is_ascii_alphanumeric) => {
-            Ok(())
-        }
-        _ => Err("is not a crates.io token; it is cio and 32 letters or digits"),
-    }
-}
-
-/// Whether the crates.io server takes `pattern` as a crate scope: `*`, or a crate name with at most one `*` at its end.
-/// The rules are `CrateScope::is_valid_pattern` and `validate_crate_name` in the crates.io source, which are stricter than the check of the token page.
-fn is_pattern(pattern: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let name = pattern.strip_suffix('*').unwrap_or(pattern);
-    name.len() <= LONGEST_CRATE
-        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 #[cfg(test)]
 mod tests {
     use sauce::format::Value;
 
-    use super::{Declaration, describe, inspect};
+    use super::{CratesIoToken, Declaration, Inputs, Plugin as _};
 
     fn declaration(json: serde_json::Value) -> Declaration {
         serde_json::from_value(json).unwrap()
@@ -174,7 +186,13 @@ mod tests {
             "days": 90
         }));
 
-        let description = describe(&"crates/publish".parse().unwrap(), &declaration).unwrap();
+        let description = CratesIoToken
+            .describe(
+                &"crates/publish".parse().unwrap(),
+                &declaration,
+                &Inputs::default(),
+            )
+            .unwrap();
 
         let steps = &description.steps;
         assert!(steps[0].contains("https://crates.io/settings/tokens/new"));
@@ -203,8 +221,13 @@ mod tests {
                 json["days"] = days.into();
             }
 
-            let description =
-                describe(&"crates/yank".parse().unwrap(), &declaration(json)).unwrap();
+            let description = CratesIoToken
+                .describe(
+                    &"crates/yank".parse().unwrap(),
+                    &declaration(json),
+                    &Inputs::default(),
+                )
+                .unwrap();
 
             assert_eq!(description.steps[2], step);
         }
@@ -230,7 +253,11 @@ mod tests {
                 "crates": crates
             });
 
-            let result = describe(&"crates/yank".parse().unwrap(), &declaration(json));
+            let result = CratesIoToken.describe(
+                &"crates/yank".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{scopes:?} {crates:?}");
         }
@@ -250,7 +277,11 @@ mod tests {
                 "crates": [format!("{}{wildcard}", "a".repeat(length))]
             });
 
-            let result = describe(&"crates/yank".parse().unwrap(), &declaration(json));
+            let result = CratesIoToken.describe(
+                &"crates/yank".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{length} {wildcard}");
         }
@@ -266,7 +297,7 @@ mod tests {
             (concat!("cio", "AbCdEfGhIjKlMnOpQrStUvWxYz01234_"), false),
             ("ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012345", false),
         ] {
-            let result = inspect(&Value::from(value.as_bytes().to_vec()));
+            let result = CratesIoToken.inspect(&Value::from(value.as_bytes().to_vec()));
 
             assert_eq!(result.is_ok(), passes, "{value}");
         }

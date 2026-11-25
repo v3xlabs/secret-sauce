@@ -1,39 +1,27 @@
-//! A granular npm access token.
-//!
-//! No call of the npm API makes one without a login and a one-time password, so the plugin prints the `npm token create` line for the user to run.
-//! The flags are in the `npm token` page of the npm CLI docs.
+//! No npm API call makes a token without a login and a one-time password.
 
 use crate::color::Brand;
-use std::fmt::Write as _;
+use std::{borrow::Borrow, fmt::Write as _, num::NonZeroU16};
 
 use sauce::format::{Name, Value};
 use serde::Deserialize;
 
 use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
 
-/// The longest lifetime that npm gives a token with write access, since the changes of 2025-09-29 to npm tokens.
+/// npm's cap on write access since its token changes of 2025-09-29.
 const LONGEST_WRITE_DAYS: u16 = 90;
 
-/// The registry that `npm token create` sends the password to.
-///
-/// npm takes the registry from its config, so a `registry` in an `.npmrc` would send the password there unless the line names it.
+/// Named in the line, because a `registry` in an `.npmrc` would get the password.
 const REGISTRY: &str = "https://registry.npmjs.org/";
 
-/// The words that npm reads as null in `--name` and `--packages`.
-/// Quotes cannot prevent it, because the shell removes them before npm reads the word.
+/// npm reads `--name` and `--packages` as null even when quoted.
 const READ_AS_NULL: &[&str] = &["null", "false"];
 
-/// The flags that set each access option of `npm token create` that the declaration leaves out back to its default, so that an `.npmrc` cannot add it to the token.
-///
-/// `scopes` and `orgs` are not here, because no flag clears them: `--scopes=null` and `--scopes=` reach the registry as `[null]` and `[""]`, checked with npm 11.19.1 against a local stub.
+/// No flag resets `scopes` or `orgs`: npm sends `--scopes=null` and `--scopes=` as a literal null or empty entry.
 const DEFAULT_ACCESS: &str =
     "--packages-all=false --orgs-permission=null --cidr=null --bypass-2fa=false";
 
-/// The most packages that a granular token reaches.
-///
-/// npm gives a token up to 50 packages, 50 scopes, or 50 packages and scopes together, as "About granular access tokens" says at <https://docs.npmjs.com/about-access-tokens/#about-granular-access-tokens>.
-/// The line has packages only, and a scoped package counts as one, so the limit is the whole 50.
-/// A longer list sends the user to a prompt that cannot make the token.
+/// npm allows 50 entries in total in a granular token list.
 const MOST_PACKAGES: usize = 50;
 
 const PREFIX: &str = "npm_";
@@ -64,22 +52,23 @@ enum SettingsError {
 
 pub struct NpmToken;
 
-/// The settings of the plugin in the declaration.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The packages that the token reaches, as `--packages` takes them.
-    packages: Vec<String>,
+    packages: Vec<PackageName>,
     permission: Permission,
 }
 
-/// The values of `--packages-and-scopes-permission` that make a token with access.
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum Permission {
     ReadOnly,
     ReadWrite,
 }
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct PackageName(String);
 
 impl Permission {
     fn as_str(self) -> &'static str {
@@ -94,6 +83,65 @@ impl Permission {
             Self::ReadOnly => "read",
             Self::ReadWrite => "read and write",
         }
+    }
+}
+
+impl Borrow<str> for PackageName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PackageName {
+    fn is_valid(&self) -> bool {
+        let word = |word: &str| {
+            word.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && word
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+        };
+        let name = self.0.as_str();
+        match name.strip_prefix('@') {
+            Some(scoped) => scoped
+                .split_once('/')
+                .is_some_and(|(scope, package)| word(scope) && word(package)),
+            None => word(name),
+        }
+    }
+}
+
+impl Settings {
+    fn checked(
+        name: &Name,
+        declaration: &Declaration,
+    ) -> Result<(Self, NonZeroU16), SettingsError> {
+        let settings = Self::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
+        let days = declaration.days.ok_or(SettingsError::NoDays)?;
+        if READ_AS_NULL.contains(&name.as_str()) {
+            return Err(SettingsError::NullName(name.to_string()));
+        }
+        if settings.packages.is_empty() {
+            return Err(SettingsError::NoPackages);
+        }
+        if settings.packages.len() > MOST_PACKAGES {
+            return Err(SettingsError::TooManyPackages(settings.packages.len()));
+        }
+        if let Some(package) = settings
+            .packages
+            .iter()
+            .find(|package| READ_AS_NULL.contains(&package.0.as_str()))
+        {
+            return Err(SettingsError::NullPackage(package.0.clone()));
+        }
+        if let Some(package) = settings.packages.iter().find(|package| !package.is_valid()) {
+            return Err(SettingsError::Package(package.0.clone()));
+        }
+        if settings.permission == Permission::ReadWrite && days.get() > LONGEST_WRITE_DAYS {
+            return Err(SettingsError::WriteDays(days.get()));
+        }
+        Ok((settings, days))
     }
 }
 
@@ -115,98 +163,46 @@ impl Plugin for NpmToken {
         declaration: &Declaration,
         _inputs: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(name, declaration).map_err(DeclarationError::new)
+        let (settings, days) =
+            Settings::checked(name, declaration).map_err(DeclarationError::new)?;
+
+        let mut line = format!("npm token create --registry={REGISTRY} --name {name}");
+        for package in &settings.packages {
+            write!(line, " --packages {}", package.0).expect("a String takes any text");
+        }
+        write!(
+            line,
+            " --packages-and-scopes-permission {} --expires {days} {DEFAULT_ACCESS}",
+            settings.permission.as_str()
+        )
+        .expect("a String takes any text");
+
+        Ok(Description {
+            summary: format!(
+                "granular npm token, {} {}, {days} days",
+                settings.permission.verb(),
+                settings.packages.join(", ")
+            ),
+            steps: vec![
+                format!(
+                    "Log in with npm login --registry={REGISTRY}, if npm is not logged in there yet."
+                ),
+                String::from(
+                    "Open a folder with no .npmrc. Check that your ~/.npmrc sets no scopes or orgs: npm sends them with the packages, and no flag clears them.",
+                ),
+                format!("Run {line}"),
+                String::from(
+                    "Enter your password at the prompt, complete npm's two-factor challenge, then copy the token.",
+                ),
+            ],
+        })
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
-    }
-}
-
-fn describe(name: &Name, declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
-    let days = declaration.days.ok_or(SettingsError::NoDays)?.get();
-    if READ_AS_NULL.contains(&name.as_str()) {
-        return Err(SettingsError::NullName(name.to_string()));
-    }
-    if settings.packages.is_empty() {
-        return Err(SettingsError::NoPackages);
-    }
-    if settings.packages.len() > MOST_PACKAGES {
-        return Err(SettingsError::TooManyPackages(settings.packages.len()));
-    }
-    if let Some(package) = settings
-        .packages
-        .iter()
-        .find(|package| READ_AS_NULL.contains(&package.as_str()))
-    {
-        return Err(SettingsError::NullPackage(package.clone()));
-    }
-    if let Some(package) = settings
-        .packages
-        .iter()
-        .find(|package| !is_package(package))
-    {
-        return Err(SettingsError::Package(package.clone()));
-    }
-    if settings.permission == Permission::ReadWrite && days > LONGEST_WRITE_DAYS {
-        return Err(SettingsError::WriteDays(days));
-    }
-
-    let mut line = format!("npm token create --registry={REGISTRY} --name {name}");
-    for package in &settings.packages {
-        write!(line, " --packages {package}").expect("a String takes any text");
-    }
-    write!(
-        line,
-        " --packages-and-scopes-permission {} --expires {days} {DEFAULT_ACCESS}",
-        settings.permission.as_str()
-    )
-    .expect("a String takes any text");
-
-    Ok(Description {
-        summary: format!(
-            "granular npm token, {} {}, {days} days",
-            settings.permission.verb(),
-            settings.packages.join(", ")
-        ),
-        steps: vec![
-            format!(
-                "Log in with npm login --registry={REGISTRY}, if npm is not logged in there yet."
-            ),
-            String::from(
-                "Open a folder with no .npmrc. Check that your ~/.npmrc sets no scopes or orgs: npm sends them with the packages, and no flag clears them.",
-            ),
-            format!("Run {line}"),
-            String::from(
-                "Enter your password at the prompt, complete npm's two-factor challenge, then copy the token.",
-            ),
-        ],
-    })
-}
-
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    match value.expose().strip_prefix(PREFIX.as_bytes()) {
-        Some(rest) if !rest.is_empty() && rest.iter().all(u8::is_ascii_alphanumeric) => Ok(()),
-        _ => Err("is not a granular npm token; it starts with npm_"),
-    }
-}
-
-/// Whether `name` is a package name, bare or in a scope, that the printed line can carry with no quoting.
-fn is_package(name: &str) -> bool {
-    let word = |word: &str| {
-        word.as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-            && word
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
-    };
-    match name.strip_prefix('@') {
-        Some(scoped) => scoped
-            .split_once('/')
-            .is_some_and(|(scope, package)| word(scope) && word(package)),
-        None => word(name),
+        match value.expose().strip_prefix(PREFIX.as_bytes()) {
+            Some(rest) if !rest.is_empty() && rest.iter().all(u8::is_ascii_alphanumeric) => Ok(()),
+            _ => Err("is not a granular npm token; it starts with npm_"),
+        }
     }
 }
 
@@ -214,7 +210,7 @@ fn is_package(name: &str) -> bool {
 mod tests {
     use sauce::format::Value;
 
-    use super::{Declaration, describe, inspect};
+    use super::{Declaration, Inputs, NpmToken, Plugin as _};
 
     fn declaration(json: serde_json::Value) -> Declaration {
         serde_json::from_value(json).unwrap()
@@ -229,7 +225,13 @@ mod tests {
             "days": 90
         }));
 
-        let description = describe(&"npm/publish".parse().unwrap(), &declaration).unwrap();
+        let description = NpmToken
+            .describe(
+                &"npm/publish".parse().unwrap(),
+                &declaration,
+                &Inputs::default(),
+            )
+            .unwrap();
 
         assert!(description.steps[0].contains("npm login --registry=https://registry.npmjs.org/"));
         assert_eq!(
@@ -252,7 +254,11 @@ mod tests {
                 "days": days
             });
 
-            let result = describe(&"npm/publish".parse().unwrap(), &declaration(json));
+            let result = NpmToken.describe(
+                &"npm/publish".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{permission} {days}");
         }
@@ -275,7 +281,11 @@ mod tests {
                 "days": 30
             });
 
-            let result = describe(&"npm/read".parse().unwrap(), &declaration(json));
+            let result = NpmToken.describe(
+                &"npm/read".parse().unwrap(),
+                &declaration(json),
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{package}");
         }
@@ -298,8 +308,16 @@ mod tests {
                 }))
             };
 
-            let package = describe(&"npm/read".parse().unwrap(), &with(word));
-            let name = describe(&word.parse().unwrap(), &with("left-pad"));
+            let package = NpmToken.describe(
+                &"npm/read".parse().unwrap(),
+                &with(word),
+                &Inputs::default(),
+            );
+            let name = NpmToken.describe(
+                &word.parse().unwrap(),
+                &with("left-pad"),
+                &Inputs::default(),
+            );
 
             assert_eq!(package.is_err(), refused, "package {word}");
             assert_eq!(name.is_err(), refused, "name {word}");
@@ -319,7 +337,11 @@ mod tests {
                 "days": 30
             }));
 
-            let result = describe(&"npm/read".parse().unwrap(), &declaration);
+            let result = NpmToken.describe(
+                &"npm/read".parse().unwrap(),
+                &declaration,
+                &Inputs::default(),
+            );
 
             assert_eq!(result.is_err(), refused, "{count} packages");
         }
@@ -333,7 +355,7 @@ mod tests {
             ("npm_abc def", false),
             ("11111111-2222-3333-4444-555555555555", false),
         ] {
-            let result = inspect(&Value::from(value.as_bytes().to_vec()));
+            let result = NpmToken.inspect(&Value::from(value.as_bytes().to_vec()));
 
             assert_eq!(result.is_ok(), passes, "{value}");
         }

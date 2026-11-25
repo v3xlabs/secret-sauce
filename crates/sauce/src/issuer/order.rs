@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use sauce::format::{Name, NameError};
 
 use super::{DeclarationError, Input, Inputs, printable};
 use crate::manifest::Secret;
 
-/// An issuer declaration, or a reference inside one, that the manifests of all machines refuse.
 #[derive(Debug, thiserror::Error)]
 pub enum IssuerError {
     #[error("secret {name} has the issuer type {found:?}; sauce has no plugin for that type")]
@@ -40,9 +42,8 @@ pub enum IssuerError {
         target: Name,
         plugin: &'static str,
     },
-    /// The names of the loop, with the first name again at the end.
-    #[error("{}; no secret in this loop can be set first", chain(.0))]
-    Cycle(Vec<Name>),
+    #[error("{0}; no secret in this loop can be set first")]
+    Cycle(Loop),
     #[error(
         "secret {name} holds at most {bound} bytes; a {plugin} token that the provider makes can be {longest} bytes; raise its maxLength"
     )]
@@ -54,10 +55,24 @@ pub enum IssuerError {
     },
 }
 
-/// Checks the issuer of every secret, and gives each secret with the references of its declaration to secrets that a machine declares, in an order where each comes after the secrets it refers to.
-///
-/// Secrets with no reference between them keep the order of their names.
-/// With `partial`, a reference to a secret that no machine declares is left out, because a machine that failed may declare it.
+#[derive(Debug)]
+pub struct Loop(Vec<Name>);
+
+impl fmt::Display for Loop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0[0].as_str())?;
+        for (index, name) in self.0.iter().enumerate().skip(1) {
+            f.write_str(if index == 1 {
+                " needs "
+            } else {
+                ", which needs "
+            })?;
+            f.write_str(name.as_str())?;
+        }
+        Ok(())
+    }
+}
+
 pub fn resolve(
     secrets: &BTreeMap<Name, Secret<'_>>,
     partial: bool,
@@ -138,15 +153,13 @@ pub fn resolve(
         .collect())
 }
 
-/// The secrets in the order that [`resolve`] found when the manifests were joined, where each comes after the secrets it refers to.
 pub fn order<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>) -> Vec<&'a Name> {
     let mut names: Vec<&Name> = secrets.keys().collect();
     names.sort_by_key(|name| secrets[*name].rank);
     names
 }
 
-/// Kahn's algorithm over the secrets that each secret needs, which takes the first name among the secrets that are ready, or the names of a loop.
-fn sort<'a>(needs: &BTreeMap<&'a Name, BTreeSet<&'a Name>>) -> Result<Vec<&'a Name>, Vec<Name>> {
+fn sort<'a>(needs: &BTreeMap<&'a Name, BTreeSet<&'a Name>>) -> Result<Vec<&'a Name>, Loop> {
     let mut waiting: BTreeMap<&Name, usize> = needs
         .iter()
         .map(|(name, targets)| (*name, targets.len()))
@@ -178,7 +191,6 @@ fn sort<'a>(needs: &BTreeMap<&'a Name, BTreeSet<&'a Name>>) -> Result<Vec<&'a Na
     if order.len() == needs.len() {
         return Ok(order);
     }
-    // Each secret left waits for another secret left, so following the first one leads into a loop.
     let left = |name: &Name| waiting[name] > 0;
     let mut path = vec![
         *waiting
@@ -193,28 +205,16 @@ fn sort<'a>(needs: &BTreeMap<&'a Name, BTreeSet<&'a Name>>) -> Result<Vec<&'a Na
             .find(|name| left(name))
             .expect("a secret left needs a secret left");
         if let Some(start) = path.iter().position(|name| *name == next) {
-            return Err(path[start..]
-                .iter()
-                .chain([&next])
-                .map(|name| (*name).clone())
-                .collect());
+            return Err(Loop(
+                path[start..]
+                    .iter()
+                    .chain([&next])
+                    .map(|name| (*name).clone())
+                    .collect(),
+            ));
         }
         path.push(next);
     }
-}
-
-/// "a needs b, which needs c" for the names `[a, b, c]`.
-fn chain(names: &[Name]) -> String {
-    let mut text = names[0].to_string();
-    for (index, name) in names.iter().enumerate().skip(1) {
-        text.push_str(if index == 1 {
-            " needs "
-        } else {
-            ", which needs "
-        });
-        text.push_str(name.as_str());
-    }
-    text
 }
 
 #[cfg(test)]
@@ -223,15 +223,14 @@ mod tests {
 
     use sauce::format::Name;
 
-    use super::{IssuerError, sort};
+    use super::{IssuerError, Loop, sort};
     use crate::manifest::{Machines, RuleError};
 
     fn names(text: &[&str]) -> Vec<Name> {
         text.iter().map(|name| name.parse().unwrap()).collect()
     }
 
-    /// Sorts the secrets of `edges`, where each pair is a secret and a secret that it needs.
-    fn sorted(secrets: &[&str], edges: &[(&str, &str)]) -> Result<Vec<String>, Vec<Name>> {
+    fn sorted(secrets: &[&str], edges: &[(&str, &str)]) -> Result<Vec<String>, Loop> {
         let secrets = names(secrets);
         let find = |name: &str| {
             secrets
@@ -280,7 +279,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error, names(&["token", "m/admin", "m/url", "token"]));
+        assert_eq!(error.0, names(&["token", "m/admin", "m/url", "token"]));
     }
 
     fn machines(reference: &str) -> Machines {

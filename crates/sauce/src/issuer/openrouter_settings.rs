@@ -1,35 +1,25 @@
-//! What the OpenRouter plugin reads from a declaration: the credit limit of the key and when the limit resets.
-//!
-//! It also builds the steps that make the key by hand, the link of the page that makes it with a code, and the bodies that make and change it through the API.
-//! The fields of the bodies are in "Create a new API key" and "Update an API key" of <https://openrouter.ai/docs/api/api-reference/api-keys/create-a-new-api-key>.
-//! The parameters of the link are in "Optional Parameters" of <https://openrouter.ai/docs/guides/overview/auth/oauth>.
-
 use std::{fmt, fmt::Write as _, num::NonZeroU16};
 
-use sauce::format::{Date, Name, Value};
+use sauce::format::{Date, Name};
 use serde::Deserialize;
 use serde_json::{Map, json};
 
 use super::{
     Declaration, Description, Link, SecretSetting, http,
-    openrouter_api::{CHALLENGE_METHOD, challenge},
+    openrouter_api::{CHALLENGE_METHOD, Verifier},
 };
 
-/// The page of OpenRouter where a person makes a key by hand.
 const KEYS_PAGE: &str = "https://openrouter.ai/keys";
 
-/// The page of OpenRouter that shows a code to the person who authorizes a key, when the link has no `callback_url`.
+/// The page shows a code when the link has no `callback_url`.
 const AUTH_PAGE: &str = "https://openrouter.ai/auth";
 
-/// The longest name of a key that OpenRouter takes, from the `maxLength` of `name` in the API docs.
 const LONGEST_NAME: usize = 256;
 
-/// The credit limit below which OpenRouter takes a limit, from the `exclusiveMaximum` of `limit` in the API docs and "Optional Parameters" of the OAuth docs.
+/// `limit` is an exclusive maximum in the API.
 const LIMIT_BELOW: f64 = 1_000_000.0;
 
-/// The values of `expiration` that the page of the link takes, with the days that each lasts.
-///
-/// `1-hour` has no day count, and `1-year` is 365 days here, which the docs do not say.
+/// `1-hour` has no day count.
 const EXPIRATIONS: [(u16, &str); 6] = [
     (1, "1-day"),
     (7, "7-days"),
@@ -59,12 +49,10 @@ pub enum SettingsError {
     Days(u16),
 }
 
-/// A credit limit in USD.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(try_from = "f64")]
 struct Limit(f64);
 
-/// How often the credit limit of a key starts again, as the API names it.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum LimitReset {
@@ -73,13 +61,13 @@ enum LimitReset {
     Monthly,
 }
 
-/// The settings of the plugin in the declaration.
+struct Days(u16);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     limit: Option<Limit>,
     limit_reset: Option<LimitReset>,
-    /// The secret that holds the management key, which the plugin gets as its `credential` input.
     #[serde(rename = "credential")]
     _credential: Option<SecretSetting>,
 }
@@ -94,7 +82,6 @@ impl TryFrom<f64> for Limit {
     type Error = LimitError;
 
     fn try_from(limit: f64) -> Result<Self, LimitError> {
-        // `Display` of a float is the shortest text that reads back as the same number, and it never has an exponent.
         let cents = limit
             .to_string()
             .split_once('.')
@@ -113,6 +100,15 @@ impl LimitReset {
             Self::Daily => "daily",
             Self::Weekly => "weekly",
             Self::Monthly => "monthly",
+        }
+    }
+}
+
+impl fmt::Display for Days {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            1 => f.write_str("1 day"),
+            days => write!(f, "{days} days"),
         }
     }
 }
@@ -137,13 +133,11 @@ impl TryFrom<&Declaration> for Settings {
 }
 
 impl Settings {
-    /// The settings of a declaration that `describe` passed, which `sauce` asks for before it makes, links or changes a key.
     pub fn checked(declaration: &Declaration) -> Self {
         Self::try_from(declaration)
             .expect("`describe` passed the declaration before sauce asked to make a key")
     }
 
-    /// What the key is and how to make it on the keys page.
     pub fn describe(
         &self,
         name: &Name,
@@ -152,7 +146,6 @@ impl Settings {
         self.describe_on(Date::today(), name, days)
     }
 
-    /// [`Settings::describe`] on the day `today`, which only a test changes.
     fn describe_on(
         &self,
         today: Date,
@@ -180,7 +173,7 @@ impl Settings {
                 .ok_or(SettingsError::Days(days.get()))?;
             steps.push(format!(
                 "Set the expiry to {}, which ends on {end}.",
-                count(days.get())
+                Days(days.get())
             ));
         }
         steps.push(String::from("Create the key and copy it."));
@@ -191,7 +184,7 @@ impl Settings {
             (Some(limit), Some(reset)) => format!("{limit} USD limit {}", reset.as_str()),
         };
         let lifetime = match days {
-            Some(days) => count(days.get()),
+            Some(days) => Days(days.get()).to_string(),
             None => String::from("no expiry"),
         };
         Ok(Description {
@@ -200,7 +193,6 @@ impl Settings {
         })
     }
 
-    /// The body that makes the key of secret `name`, with no expiry, and with the limit and the reset only when the declaration has them.
     pub fn body(&self, name: &Name) -> Map<String, serde_json::Value> {
         let mut body = Map::new();
         body.insert("name".to_owned(), json!(name.as_str()));
@@ -213,7 +205,6 @@ impl Settings {
         body
     }
 
-    /// The body that brings the key of secret `name` to the declaration, with `null` for the limit and the reset that the declaration leaves out, so that the key drops them.
     pub fn changes(&self, name: &Name) -> Map<String, serde_json::Value> {
         let mut body = Map::new();
         body.insert("name".to_owned(), json!(name.as_str()));
@@ -225,15 +216,10 @@ impl Settings {
         body
     }
 
-    /// The link of the page that makes the key of secret `name` and shows a code, with the name, the limit and the expiry filled in.
-    ///
-    /// The S256 challenge of `verifier` is in the link, and `verifier` stays with the [`Link`] to redeem the code.
-    /// The page has no parameter for the reset, so the reset stays with the person.
-    /// It takes only the expiries of [`EXPIRATIONS`], so the link asks for the longest one that is not longer than `days`, and the note says so when that is shorter.
-    pub fn link(&self, name: &Name, days: Option<NonZeroU16>, verifier: Value) -> Link {
+    pub fn link(&self, name: &Name, days: Option<NonZeroU16>, verifier: Verifier) -> Link {
         let mut url = format!(
             "{AUTH_PAGE}?code_challenge={}&code_challenge_method={CHALLENGE_METHOD}&key_label={}",
-            challenge(&verifier),
+            verifier.challenge(),
             http::encode(name.as_str())
         );
         if let Some(limit) = self.limit {
@@ -248,23 +234,16 @@ impl Settings {
             (*lasts != days.get()).then(|| {
                 format!(
                     "The page has no expiry of {}. The link asks for {} instead.",
-                    count(days.get()),
-                    count(*lasts)
+                    Days(days.get()),
+                    Days(*lasts)
                 )
             })
         });
         Link {
             url,
-            verifier,
+            verifier: verifier.into(),
             note,
         }
-    }
-}
-
-fn count(days: u16) -> String {
-    match days {
-        1 => String::from("1 day"),
-        days => format!("{days} days"),
     }
 }
 
@@ -275,7 +254,7 @@ mod tests {
     use sauce::format::{Date, Value};
     use serde_json::json;
 
-    use super::{Declaration, Settings, SettingsError};
+    use super::{Declaration, Settings, SettingsError, Verifier};
 
     fn declaration(extra: serde_json::Value) -> Declaration {
         let mut json = json!({ "type": "openrouter-key" });
@@ -396,7 +375,11 @@ mod tests {
         ))
         .unwrap();
         let bare = Settings::try_from(&declaration(json!({}))).unwrap();
-        let verifier = || Value::from(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_vec());
+        let verifier = || {
+            Verifier::from(Value::from(
+                b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_vec(),
+            ))
+        };
         let page = "https://openrouter.ai/auth?code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&key_label=openrouter%2Facme";
 
         let exact = settings.link(&name, NonZeroU16::new(90), verifier());
@@ -427,7 +410,7 @@ mod tests {
             (format!("{page}&expiration=1-day"), None)
         );
         assert_eq!((none.url, none.note), (page.to_owned(), None));
-        assert_eq!(exact.verifier.expose(), verifier().expose());
+        assert_eq!(exact.verifier.expose(), Value::from(verifier()).expose());
     }
 
     #[test]

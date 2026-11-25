@@ -1,7 +1,4 @@
-//! A Discord bot token.
-//!
-//! No call of the Discord API makes the token of a bot, so the plugin explains how the Developer Portal gives one, and prints the install URL when the declaration has the permissions.
-//! The steps are in "Building your first Discord Bot" and the URL is in "Bot authorization flow" of the Discord docs.
+//! No Discord API call makes a bot token.
 
 use crate::color::Brand;
 
@@ -29,7 +26,7 @@ pub struct DiscordBotToken;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// A string, because the ids are larger than what every JSON reader keeps.
+    /// A string: Discord ids exceed what JSON readers keep as numbers.
     application: String,
     permissions: Option<u64>,
 }
@@ -52,64 +49,72 @@ impl Plugin for DiscordBotToken {
         declaration: &Declaration,
         _inputs: &Inputs<'_>,
     ) -> Result<Description, DeclarationError> {
-        describe(declaration).map_err(DeclarationError::new)
+        Settings::try_from(declaration)
+            .map(|settings| settings.description())
+            .map_err(DeclarationError::new)
     }
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
-        inspect(value)
+        if value.expose().iter().all(u8::is_ascii_graphic) {
+            Ok(())
+        } else {
+            Err(
+                "has a space, a control character or a character outside ASCII; paste the token without `Bot ` before it",
+            )
+        }
     }
 }
 
-fn describe(declaration: &Declaration) -> Result<Description, SettingsError> {
-    let settings = Settings::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
-    if declaration
-        .settings
-        .get("permissions")
-        .is_some_and(serde_json::Value::is_null)
-    {
-        return Err(SettingsError::NullPermissions);
-    }
-    let application = settings.application;
-    if !application
-        .parse::<u64>()
-        .is_ok_and(|id| id != 0 && id.to_string() == application)
-    {
-        return Err(SettingsError::Application(application));
-    }
-    if declaration.days.is_some() {
-        return Err(SettingsError::Days);
-    }
+impl TryFrom<&Declaration> for Settings {
+    type Error = SettingsError;
 
-    let mut steps = vec![
-        format!(
-            "Open https://discord.com/developers/applications/{application}/bot in the Developer Portal."
-        ),
-        String::from("If you have the current token, enter it and skip the reset."),
-        String::from("Discord shows a token only when you reset it."),
-        String::from("A reset ends the old token. A running bot fails until the next deploy."),
-        String::from(
-            "Under Token, choose Reset Token, and enter your two-factor code if Discord asks.",
-        ),
-        String::from("Copy the token."),
-    ];
-    if let Some(permissions) = settings.permissions {
-        steps.push(format!(
-            "Add the bot to a server at https://discord.com/oauth2/authorize?client_id={application}&scope=bot&permissions={permissions}"
-        ));
+    fn try_from(declaration: &Declaration) -> Result<Self, SettingsError> {
+        let settings = Self::deserialize(&declaration.settings).map_err(SettingsError::Shape)?;
+        if declaration
+            .settings
+            .get("permissions")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            return Err(SettingsError::NullPermissions);
+        }
+        if !settings
+            .application
+            .parse::<u64>()
+            .is_ok_and(|id| id != 0 && id.to_string() == settings.application)
+        {
+            return Err(SettingsError::Application(settings.application));
+        }
+        if declaration.days.is_some() {
+            return Err(SettingsError::Days);
+        }
+        Ok(settings)
     }
-    Ok(Description {
-        summary: format!("Discord bot token, application {application}, no expiry"),
-        steps,
-    })
 }
 
-fn inspect(value: &Value) -> Result<(), &'static str> {
-    if value.expose().iter().all(u8::is_ascii_graphic) {
-        Ok(())
-    } else {
-        Err(
-            "has a space, a control character or a character outside ASCII; paste the token without `Bot ` before it",
-        )
+impl Settings {
+    fn description(&self) -> Description {
+        let application = &self.application;
+        let mut steps = vec![
+            format!(
+                "Open https://discord.com/developers/applications/{application}/bot in the Developer Portal."
+            ),
+            String::from("If you have the current token, enter it and skip the reset."),
+            String::from("Discord shows a token only when you reset it."),
+            String::from("A reset ends the old token. A running bot fails until the next deploy."),
+            String::from(
+                "Under Token, choose Reset Token, and enter your two-factor code if Discord asks.",
+            ),
+            String::from("Copy the token."),
+        ];
+        if let Some(permissions) = self.permissions {
+            steps.push(format!(
+                "Add the bot to a server at https://discord.com/oauth2/authorize?client_id={application}&scope=bot&permissions={permissions}"
+            ));
+        }
+        Description {
+            summary: format!("Discord bot token, application {application}, no expiry"),
+            steps,
+        }
     }
 }
 
@@ -117,7 +122,7 @@ fn inspect(value: &Value) -> Result<(), &'static str> {
 mod tests {
     use sauce::format::Value;
 
-    use super::{Declaration, describe, inspect};
+    use super::{Declaration, DiscordBotToken, Plugin, Settings};
 
     fn declaration(json: serde_json::Value) -> Declaration {
         serde_json::from_value(json).unwrap()
@@ -131,7 +136,11 @@ mod tests {
             "permissions": 2048
         }));
 
-        let steps = describe(&declaration).unwrap().steps.join("\n");
+        let steps = Settings::try_from(&declaration)
+            .unwrap()
+            .description()
+            .steps
+            .join("\n");
 
         assert!(
             steps.contains("https://discord.com/developers/applications/1234567890123456789/bot ")
@@ -146,13 +155,13 @@ mod tests {
             "application": "1234567890123456789"
         }));
 
-        assert!(
-            !describe(&declaration)
-                .unwrap()
-                .steps
-                .join("\n")
-                .contains("oauth2/authorize")
-        );
+        let steps = Settings::try_from(&declaration)
+            .unwrap()
+            .description()
+            .steps
+            .join("\n");
+
+        assert!(!steps.contains("oauth2/authorize"));
     }
 
     #[test]
@@ -166,7 +175,10 @@ mod tests {
             serde_json::json!({ "type": "discord-bot-token", "application": "0" }),
             serde_json::json!({ "type": "discord-bot-token" }),
         ] {
-            assert!(describe(&declaration(json.clone())).is_err(), "{json}");
+            assert!(
+                Settings::try_from(&declaration(json.clone())).is_err(),
+                "{json}"
+            );
         }
     }
 
@@ -179,7 +191,7 @@ mod tests {
             ("abc.def\0ghi", false),
             ("abc.d\u{e9}f.ghi", false),
         ] {
-            let result = inspect(&Value::from(value.as_bytes().to_vec()));
+            let result = DiscordBotToken.inspect(&Value::from(value.as_bytes().to_vec()));
 
             assert_eq!(result.is_ok(), passes, "{value:?}");
         }
