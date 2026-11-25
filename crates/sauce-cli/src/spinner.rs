@@ -35,45 +35,6 @@ struct Line {
     frame: usize,
 }
 
-#[must_use = "the step ends when the value drops"]
-pub struct Step {
-    previous: Option<String>,
-}
-
-impl Step {
-    pub fn show(text: impl Into<String>) -> Self {
-        Self::replace(Some(text.into()))
-    }
-
-    pub fn hide() -> Self {
-        Self::replace(None)
-    }
-
-    pub fn secrets(verb: &str, count: usize) -> Self {
-        let noun = if count == 1 { "secret" } else { "secrets" };
-        Self::show(format!("{verb} {count} {noun}…"))
-    }
-
-    fn replace(text: Option<String>) -> Self {
-        ANIMATION.call_once(|| {
-            let enabled = io::stdout().is_terminal()
-                && io::stderr().is_terminal()
-                && env::var_os("TERM").is_none_or(|term| term != "dumb");
-            if enabled {
-                thread::spawn(|| {
-                    loop {
-                        thread::sleep(DELAY);
-                        Line::lock().tick();
-                    }
-                });
-            }
-        });
-        Self {
-            previous: Line::lock().replace(text),
-        }
-    }
-}
-
 impl Line {
     fn lock() -> MutexGuard<'static, Line> {
         LINE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -110,8 +71,19 @@ impl Line {
     }
 }
 
-impl Drop for Step {
-    fn drop(&mut self) {
-        Line::lock().replace(self.previous.take());
-    }
+pub fn draw(text: Option<String>) -> Option<String> {
+    ANIMATION.call_once(|| {
+        let enabled = io::stdout().is_terminal()
+            && io::stderr().is_terminal()
+            && env::var_os("TERM").is_none_or(|term| term != "dumb");
+        if enabled {
+            thread::spawn(|| {
+                loop {
+                    thread::sleep(DELAY);
+                    Line::lock().tick();
+                }
+            });
+        }
+    });
+    Line::lock().replace(text)
 }

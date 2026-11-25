@@ -1,11 +1,11 @@
 use std::io;
 
-use sauce::format::Name;
-
-use crate::{
+use sauce::{
+    format::Name,
     issuer::{Plugin, input::Moved},
-    say::{self, Mark, Paint},
 };
+
+use crate::say::{self, Mark, Paint};
 
 #[derive(Debug, thiserror::Error)]
 #[error(

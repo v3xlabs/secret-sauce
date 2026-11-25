@@ -5,11 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Issuer, IssuerReferenceError, Name, NameError, Value};
-
-use crate::{
-    address,
-    credential::{self, Resolved},
+use sauce::{
+    format::{self, Date, Facts, Issuer, IssuerReferenceError, Name, NameError, Value},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
@@ -19,6 +16,11 @@ use crate::{
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
     publish::{self, Lock, PublishError, Update},
+};
+
+use crate::{
+    address,
+    credential::{self, Resolved},
     say::{self, Mark, Paint, Request, Say},
 };
 

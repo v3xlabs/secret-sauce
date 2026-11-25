@@ -1,6 +1,5 @@
 use std::{net::IpAddr, num::NonZeroU16};
 
-use sauce::format::{Date, Name};
 use serde::Deserialize;
 use serde_json::{Map, json};
 
@@ -9,6 +8,7 @@ use super::{
     cloudflare_api::{Group, HOST, Id},
     http,
 };
+use crate::format::{Date, Name};
 
 const NEW_TOKEN: &str = "https://dash.cloudflare.com/profile/api-tokens";
 
@@ -339,7 +339,7 @@ fn join<'a>(items: impl Iterator<Item = &'a str>) -> String {
 mod tests {
     use std::num::NonZeroU16;
 
-    use sauce::format::Date;
+    use crate::format::Date;
 
     use super::{Declaration, Settings, SettingsError};
 

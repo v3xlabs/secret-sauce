@@ -1,6 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{RngCore as _, rngs::OsRng};
-use sauce::format::{Date, Value};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -10,6 +9,7 @@ use super::{
     http::{self, bearer},
     timestamp::Timestamp,
 };
+use crate::format::{Date, Value};
 
 /// Only this host receives a key, a management key or a code.
 pub const HOST: &str = "openrouter.ai";
@@ -262,14 +262,14 @@ impl<'a> TryFrom<&'a str> for KeyHash<'a> {
 
 impl Verifier {
     /// RFC 7636 4.1: 43 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`.
-    pub fn random() -> Self {
+    pub(crate) fn random() -> Self {
         let mut bytes = [0; VERIFIER_BYTES];
         OsRng.fill_bytes(&mut bytes);
         Self(Value::from(URL_SAFE_NO_PAD.encode(bytes).into_bytes()))
     }
 
     /// RFC 7636 4.2: the base64url SHA-256 of the verifier, with no padding.
-    pub fn challenge(&self) -> String {
+    pub(crate) fn challenge(&self) -> String {
         URL_SAFE_NO_PAD.encode(Sha256::digest(self.0.expose()))
     }
 }
@@ -292,7 +292,7 @@ fn json_text(body: &serde_json::Map<String, serde_json::Value>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{Api, KeyHash, RequestError, Verifier};
     use crate::issuer::http::{

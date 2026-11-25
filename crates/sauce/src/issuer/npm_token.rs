@@ -1,12 +1,11 @@
 //! No npm API call makes a token without a login and a one-time password.
 
-use crate::color::Brand;
 use std::{borrow::Borrow, fmt::Write as _, num::NonZeroU16};
 
-use sauce::format::{Name, Value};
 use serde::Deserialize;
 
-use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
+use super::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::format::{Name, Value};
 
 /// npm's cap on write access since its token changes of 2025-09-29.
 const LONGEST_WRITE_DAYS: u16 = 90;
@@ -208,7 +207,7 @@ impl Plugin for NpmToken {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{Declaration, Inputs, NpmToken, Plugin as _};
 

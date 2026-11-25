@@ -25,7 +25,7 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [
             "--package"
-            "sauce"
+            "sauce-cli"
           ];
           doCheck = false;
           postInstall = ''
@@ -493,7 +493,7 @@
           ] "cargo clippy --all-targets --offline -- -D warnings";
           test = cargoCheck "test" [ pkgs.util-linux ] ''
             cargo test --offline -- --skip an_edit_of_the_address_and_the_token
-            ${inRuntime} cargo test --offline -p sauce --test mattermost an_edit_of_the_address_and_the_token
+            ${inRuntime} cargo test --offline -p sauce-cli --test mattermost an_edit_of_the_address_and_the_token
           '';
           decrypt = cargoCheck "decrypt" [ (python pkgs) ] ''
             cargo run --offline --quiet --example decrypt_fixture -- example/snakeoil/admin.key > secret.sauce.yaml

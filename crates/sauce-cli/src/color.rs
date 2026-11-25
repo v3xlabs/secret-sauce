@@ -5,6 +5,8 @@ use std::{
     ops::RangeInclusive,
 };
 
+use sauce::issuer::Brand;
+
 const HUE_FROM: u32 = 170;
 const HUE_TO: u32 = 320;
 
@@ -47,12 +49,6 @@ pub enum Color {
     Bold,
     Dim,
     Link,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Brand {
-    pub rgb: [u8; 3],
-    pub index: u8,
 }
 
 #[derive(Clone, Copy, Default)]

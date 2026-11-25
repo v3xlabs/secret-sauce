@@ -3,11 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, IssuerReferenceError, Name, NameError, Value};
-
-use crate::{
-    address,
-    credential::Resolved,
+use sauce::{
+    format::{self, Date, Facts, IssuerReferenceError, Name, NameError, Value},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
@@ -15,9 +12,14 @@ use crate::{
         input::{self, InputError, Opened as OpenedInputs},
     },
     manifest::{FolderError, Machines, RuleError, Secret},
+    progress::Step,
     publish::{self, Lock, PublishError, Update},
+};
+
+use crate::{
+    address,
+    credential::Resolved,
     say::{self, Mark, Request, Say},
-    spinner::Step,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -447,11 +449,14 @@ mod tests {
     use std::{fs, path::Path};
 
     use age::x25519::Identity;
-    use sauce::format::{Date, Facts, Key, Name, Reader, Value, write};
+    use sauce::{
+        format::{Date, Facts, Key, Name, Reader, Value, write},
+        issuer::Declaration,
+        manifest::Machines,
+    };
     use serde_json::json;
 
     use super::{UpdateError, update};
-    use crate::{issuer::Declaration, manifest::Machines};
 
     fn date(text: &str) -> Date {
         text.parse().unwrap()

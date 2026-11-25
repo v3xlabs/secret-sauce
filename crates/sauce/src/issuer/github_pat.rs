@@ -1,14 +1,13 @@
 //! No GitHub API makes a token; the plugin prints the pre-filled link.
 
-use crate::color::Brand;
 use std::{collections::BTreeMap, fmt::Write as _, num::NonZeroU16};
 
-use sauce::format::{Date, Name, Value};
 use serde::Deserialize;
 
 use super::{
-    Check, Declaration, DeclarationError, Description, Inputs, Plugin, RequestError, http,
+    Brand, Check, Declaration, DeclarationError, Description, Inputs, Plugin, RequestError, http,
 };
+use crate::format::{Date, Name, Value};
 
 const HOST: &str = "api.github.com";
 
@@ -384,7 +383,7 @@ impl GithubPat {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{
         Check, Declaration, GithubPat, Inputs, Plugin as _, RequestError,

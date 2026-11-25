@@ -1,8 +1,7 @@
 use std::io::{self, IsTerminal as _};
 
 use dialoguer::{FuzzySelect, theme::ColorfulTheme};
-
-use crate::manifest::{ReadManifests, RuleError};
+use sauce::manifest::{ReadManifests, RuleError};
 
 const PICKER_ROWS: usize = 15;
 

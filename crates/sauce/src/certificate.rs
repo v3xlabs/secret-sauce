@@ -1,6 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use sauce::format::Date;
 use x509_cert::{Certificate as Der, der::Decode, time::Time};
+
+use crate::format::Date;
 
 const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const END: &[u8] = b"-----END CERTIFICATE-----";
@@ -15,6 +16,7 @@ pub enum Certificate {
 }
 
 impl Certificate {
+    #[must_use]
     pub fn date(self) -> Option<Date> {
         match self {
             Self::Ends(date) => Some(date),

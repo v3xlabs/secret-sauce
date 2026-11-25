@@ -1,11 +1,9 @@
 //! No Discord API call makes a bot token.
 
-use crate::color::Brand;
-
-use sauce::format::{Name, Value};
 use serde::Deserialize;
 
-use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
+use super::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::format::{Name, Value};
 
 #[derive(Debug, thiserror::Error)]
 enum SettingsError {
@@ -120,7 +118,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{Declaration, DiscordBotToken, Plugin, Settings};
 

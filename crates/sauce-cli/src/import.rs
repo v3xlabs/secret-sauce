@@ -9,18 +9,17 @@ use std::{
     process::{Command, ExitStatus, Stdio},
 };
 
-use sauce::format::{self, Date, Facts, Name, Value};
-use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
-use zeroize::Zeroizing;
-
-use crate::{
+use sauce::{
     certificate::{self, Certificate},
+    format::{self, Date, Facts, Name, Value},
     gpg,
     issuer::input,
     make::Recipe,
     manifest::{Machines, RuleError, Secret},
-    publish, spinner,
+    progress, publish,
 };
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use zeroize::Zeroizing;
 
 const LARGEST_MAPPING: usize = 1024 * 1024;
 
@@ -412,7 +411,7 @@ pub fn import(
     let Pairs(mut values) = Pairs::decrypt(sops)?;
 
     let verb = if dry_run { "Checking" } else { "Encrypting" };
-    let working = spinner::Step::secrets(verb, pairs.len());
+    let working = progress::Step::secrets(verb, pairs.len());
     let mut steps = Vec::with_capacity(pairs.len());
     let mut keys = HashSet::with_capacity(pairs.len());
     let mut names = HashSet::with_capacity(pairs.len());

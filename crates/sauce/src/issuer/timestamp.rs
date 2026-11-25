@@ -3,10 +3,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use sauce::format::Date;
 use serde::{Deserialize, Serialize};
 
 use super::RequestError;
+use crate::format::Date;
 
 const DAY_SECONDS: u64 = 86_400;
 
@@ -68,7 +68,7 @@ impl UnixSecond {
 mod tests {
     use std::num::NonZeroU16;
 
-    use sauce::format::Date;
+    use crate::format::Date;
 
     use super::{Timestamp, UnixSecond};
 

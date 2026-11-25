@@ -7,14 +7,14 @@ use std::{
     io::{self, BufRead, IsTerminal as _, Write as _},
 };
 
-use sauce::format::Name;
-
-use crate::{
-    color::{Color, Folders, Palette},
+use sauce::{
+    format::Name,
     issuer::{Declaration, Inputs, Plugin, RequestError},
     manifest::Secret,
-    spinner::Step,
+    progress::Step,
 };
+
+use crate::color::{Color, Folders, Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mark {

@@ -5,15 +5,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Name, NameError};
-use sha2::{Digest as _, Sha256};
-
-use crate::{
+use sauce::{
     files::{declared_files, sauce_files},
+    format::{self, Name, NameError},
     manifest::{FolderError, Machines, RuleError, Secret, checked_path},
     publish::{self, PublishError},
-    rotate::Pattern,
 };
+use sha2::{Digest as _, Sha256};
+
+use crate::rotate::Pattern;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemoveError {

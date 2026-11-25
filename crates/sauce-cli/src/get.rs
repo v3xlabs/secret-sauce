@@ -3,14 +3,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Facts, Name, NameError};
-
-use crate::{
-    clipboard::{self, CopyError},
+use sauce::{
+    format::{self, Facts, Name, NameError},
     identity::{Admin, IdentityError, OpenError},
     manifest::{ReadManifests, RuleError, Secret},
-    spinner::Step,
+    progress::Step,
 };
+
+use crate::clipboard::{self, CopyError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GetError {

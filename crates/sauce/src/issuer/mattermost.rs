@@ -1,17 +1,15 @@
 use std::fmt;
 
-use crate::color::Brand;
-
-use sauce::format::{Date, Name, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    Address, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made,
-    Plugin, RequestError, Role, SecretSetting, UrlCheck,
+    Address, Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey,
+    Inputs, Made, Plugin, RequestError, Role, SecretSetting, UrlCheck,
     http::{self, Fault, agent, bearer},
     timestamp::UnixSecond,
 };
+use crate::format::{Date, Name, Value};
 
 const CREDENTIAL: Credential = Credential {
     label: "Mattermost access token",
@@ -549,7 +547,7 @@ impl<'a> Api<'a> {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::{Name, Value};
+    use crate::format::{Name, Value};
 
     use super::{Address, Api, Declaration, Inputs, MattermostToken, NotBot, Plugin, RequestError};
     use crate::issuer::http::{

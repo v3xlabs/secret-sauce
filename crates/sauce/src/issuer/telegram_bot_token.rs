@@ -1,9 +1,8 @@
 //! No Bot API call makes a bot token.
 
-use crate::color::Brand;
-use sauce::format::{Name, Value};
+use crate::format::{Name, Value};
 
-use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
+use super::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
 
 /// `ClientManager::send` in telegram-bot-api answers 401 to a longer token before it looks for the bot.
 const LONGEST_TOKEN: usize = 80;
@@ -90,7 +89,7 @@ impl Plugin for TelegramBotToken {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{Declaration, Inputs, Plugin as _, TelegramBotToken};
 

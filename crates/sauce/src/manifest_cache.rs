@@ -12,11 +12,11 @@ use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use sauce::format::Name;
+use crate::format::Name;
 
 use crate::{
     manifest::{Machines, ReadError, ReadManifests, Secret},
-    spinner::Step,
+    progress::Step,
 };
 
 // Bump when cached declarations or evaluator arguments change.
@@ -60,6 +60,7 @@ struct Setting<T> {
 }
 
 impl Saved {
+    #[must_use]
     pub fn secrets(&self) -> BTreeMap<Name, Secret<'_>> {
         self.0.secrets().unwrap_or_default()
     }
@@ -204,6 +205,7 @@ pub fn load(flake: &Path) -> Result<ReadManifests, ReadError> {
 }
 
 /// Skips the key comparison, so the result may be stale.
+#[must_use]
 pub fn saved(flake: &Path) -> Option<Saved> {
     Cached::path(flake)
         .and_then(|path| Cached::read(&path))

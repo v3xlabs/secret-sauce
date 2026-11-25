@@ -1395,15 +1395,10 @@ dependencies = [
  "base64 0.22.1",
  "bech32",
  "chacha20poly1305",
- "clap",
- "clap_complete",
- "dialoguer",
  "ed25519-dalek",
  "hkdf",
  "libc",
  "rand",
- "rpassword",
- "saphyr-parser",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1412,6 +1407,26 @@ dependencies = [
  "thiserror 2.0.21",
  "ureq",
  "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "sauce-cli"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "clap",
+ "clap_complete",
+ "dialoguer",
+ "libc",
+ "rand",
+ "rpassword",
+ "saphyr-parser",
+ "sauce",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 

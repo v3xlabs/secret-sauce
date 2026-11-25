@@ -4,19 +4,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Name, Reader};
-
-use crate::{
+use sauce::{
+    format::{self, Date, Facts, Name, Reader},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{self, Inputs, Role},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
+    progress,
     publish::{self, PublishError, Update, public_path},
+};
+
+use crate::{
     readers::{self, ReaderChange},
     say::{self, Mark, Paint, Say},
     set::{self, Dates, SetError},
-    spinner,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -256,7 +258,7 @@ impl<'a> Plan<'a> {
         let mut creations = Vec::new();
         let mut changes = Vec::new();
         let mut unset = Vec::new();
-        let _reading = spinner::Step::secrets("Reading", secrets.len());
+        let _reading = progress::Step::secrets("Reading", secrets.len());
         for name in order {
             let secret = &secrets[name];
             match Step::new(name, secret, root)? {
@@ -298,7 +300,7 @@ impl<'a> Plan<'a> {
         identity: Option<&Path>,
         out: &Paint,
     ) -> Result<(), GenerateError> {
-        let step = spinner::Step::secrets("Encrypting", self.creations.len() + self.changes.len());
+        let step = progress::Step::secrets("Encrypting", self.creations.len() + self.changes.len());
         let mut updates = Vec::with_capacity(self.creations.len() + self.changes.len());
         for creation in &self.creations {
             updates.push(creation.update()?);

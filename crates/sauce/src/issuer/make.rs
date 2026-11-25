@@ -1,6 +1,6 @@
 use std::fmt;
 
-use sauce::format::{Date, Facts, Issuer, Value};
+use crate::format::{Date, Facts, Issuer, Value};
 
 use super::{Declaration, RequestError, find};
 
@@ -30,6 +30,7 @@ pub enum Plan {
 }
 
 impl Plan {
+    #[must_use]
     pub fn decide(record: &Issuer, declaration: &Declaration, facts: &Facts) -> Option<Self> {
         if record.r#type() != declaration.r#type {
             return Some(Self::New(format!(

@@ -3,9 +3,10 @@ use std::{
     time::Duration,
 };
 
-use sauce::format::Value;
 use serde::Deserialize;
 use serde_json::error::Category;
+
+use crate::format::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -58,21 +59,22 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    pub fn reach(host: &str, source: ureq::Error) -> Self {
+    pub(crate) fn reach(host: &str, source: ureq::Error) -> Self {
         Self::Reach {
             host: host.to_owned(),
             source,
         }
     }
 
-    pub fn rule(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+    pub(crate) fn rule(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Rule(Box::new(error))
     }
 
-    pub fn unsent(self) -> Self {
+    pub(crate) fn unsent(self) -> Self {
         Self::Unsent(Box::new(self))
     }
 
+    #[must_use]
     pub fn cause(&self) -> &Self {
         match self {
             Self::Unsent(cause) => cause.cause(),
@@ -81,6 +83,7 @@ impl RequestError {
     }
 
     /// A 5xx or a lost reply may still have changed the token.
+    #[must_use]
     pub fn changed_nothing(&self) -> bool {
         match self {
             Self::Reach { source, .. } => {

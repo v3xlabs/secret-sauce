@@ -6,12 +6,8 @@ use std::{
     process::Command,
 };
 
-use sauce::format::{self, Facts, Issuer, Name, NameError, Value};
-
-use crate::{
-    address,
-    color::Color,
-    credential::Resolved,
+use sauce::{
+    format::{self, Facts, Issuer, Name, NameError, Value},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
@@ -19,9 +15,15 @@ use crate::{
         input::{self, InputError, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError, Secret},
+    progress::Step,
     publish::{self, Lock, PublishError},
+};
+
+use crate::{
+    address,
+    color::Color,
+    credential::Resolved,
     say::{Mark, Paint, Request, Say},
-    spinner::Step,
 };
 
 #[derive(Debug, thiserror::Error)]

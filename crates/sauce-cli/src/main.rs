@@ -1,6 +1,5 @@
 mod address;
 mod buffer;
-mod certificate;
 mod check;
 mod clipboard;
 mod color;
@@ -8,17 +7,9 @@ mod complete;
 mod credential;
 mod edit;
 mod expire;
-mod files;
 mod generate;
 mod get;
-mod gpg;
-mod identity;
 mod import;
-mod issuer;
-mod make;
-mod manifest;
-mod manifest_cache;
-mod publish;
 mod readers;
 mod remove;
 mod revoke;
@@ -42,15 +33,19 @@ use std::{
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use clap_complete::{CompleteEnv, engine::ArgValueCompleter};
-use sauce::format::{self, Date, Name};
+use sauce::{
+    format::{self, Date, Name},
+    identity::Admin,
+    issuer,
+    manifest::{self, Machines, ReadError, ReadManifests, Secret},
+    manifest_cache,
+    progress::{self, Step},
+};
 
 use crate::{
     color::Palette,
     get::Out,
-    identity::Admin,
-    manifest::{Machines, ReadError, ReadManifests, Secret},
     set::Dates,
-    spinner::Step,
     status::{Evaluator, FactDates, StatusError},
 };
 
@@ -58,7 +53,7 @@ const HEADER: [&str; 6] = ["NAME", "MACHINES", "MADE BY", "SET", "EXPIRES", "STA
 
 /// Keeps the secrets of NixOS machines in git.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "sauce", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -424,6 +419,7 @@ fn list(
 }
 
 fn main() -> ExitCode {
+    progress::draw_with(spinner::draw);
     CompleteEnv::with_factory(Cli::command)
         .var(complete::VARIABLE)
         .complete();

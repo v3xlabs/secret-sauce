@@ -7,7 +7,8 @@ use std::{
 };
 
 use rand::{RngCore as _, rngs::OsRng};
-use sauce::format;
+
+use crate::format;
 
 /// Never unlinked: a new file at this name would let a second writer in.
 const LOCK_FILE: &str = ".sauce.lock";
@@ -76,10 +77,6 @@ enum Old {
 }
 
 impl Lock {
-    #[expect(
-        clippy::unused_self,
-        reason = "the receiver shows that the caller holds the lock"
-    )]
     pub fn check(&self, path: &Path, read: Option<&str>) -> Result<(), PublishError> {
         let found = match format::load(path) {
             Ok(text) => Some(text),
@@ -245,6 +242,7 @@ pub fn lock(root: &Path) -> Result<Lock, PublishError> {
         .map_err(|source| PublishError::Lock { path, source })
 }
 
+#[must_use]
 pub fn public_path(path: &Path) -> PathBuf {
     let mut path = path.with_extension("");
     path.set_extension("pub");

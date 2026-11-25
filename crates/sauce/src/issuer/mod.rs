@@ -1,3 +1,4 @@
+mod brand;
 mod check;
 mod cloudflare;
 mod cloudflare_api;
@@ -19,18 +20,19 @@ mod order;
 mod telegram_bot_token;
 mod timestamp;
 
+pub use brand::Brand;
 pub use check::Check;
-pub use declaration::{Declaration, SecretSetting};
+pub use declaration::Declaration;
+pub(crate) use declaration::SecretSetting;
 pub use http::RequestError;
 pub use input::{Address, Input, InputKey, Inputs, Role};
 pub use make::{Link, Made, Plan, Redeemed};
-pub use order::{IssuerError, order, resolve};
+pub use order::order;
+pub(crate) use order::{IssuerError, resolve};
 
 use std::fmt;
 
-use crate::color::Brand;
-
-use sauce::format::{Date, Name, Value};
+use crate::format::{Date, Name, Value};
 
 static PLUGINS: &[&dyn Plugin] = &[
     &github_pat::GithubPat,
@@ -58,7 +60,7 @@ pub struct NoReference {
     pub page: &'static str,
 }
 
-pub type UrlCheck = fn(&Address) -> Result<String, RequestError>;
+pub(crate) type UrlCheck = fn(&Address) -> Result<String, RequestError>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Credential {
@@ -220,7 +222,7 @@ pub trait Plugin: Sync {
 
 impl DeclarationError {
     /// Control characters are escaped; the reason can quote the declaration.
-    pub fn new(reason: impl fmt::Display) -> Self {
+    pub(crate) fn new(reason: impl fmt::Display) -> Self {
         Self(printable(&reason.to_string()))
     }
 }
@@ -232,6 +234,7 @@ pub fn find(r#type: &str) -> Option<&'static dyn Plugin> {
         .find(|plugin| plugin.r#type() == r#type)
 }
 
+#[must_use]
 pub fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for character in text.chars() {

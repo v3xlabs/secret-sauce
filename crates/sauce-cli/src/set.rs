@@ -5,13 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{
-    self, Date, Facts, InputVersion, IssuerReferenceError, Name, NameError, Reader, Value,
-};
-
-use crate::{
+use sauce::{
     certificate::{self, Certificate},
-    credential, gpg,
+    format::{
+        self, Date, Facts, InputVersion, IssuerReferenceError, Name, NameError, Reader, Value,
+    },
+    gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
         self, Address, Check, Declaration, Inputs, Made, Plugin, Redeemed, RequestError, Role,
@@ -19,10 +18,14 @@ use crate::{
     },
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
+    progress::Step,
     publish::{self, Lock, PublishError, Update},
+};
+
+use crate::{
+    credential,
     readers::{self, ReaderChange},
     say::{self, Mark, Request, Say},
-    spinner::Step,
 };
 
 #[derive(Debug, thiserror::Error)]

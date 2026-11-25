@@ -1,11 +1,10 @@
 //! The expiry is the `exp` claim of an HS256 JWT, read without checking the signature.
 
-use crate::color::Brand;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sauce::format::{Date, Name, Value};
 use serde::Deserialize;
 
-use super::{Declaration, DeclarationError, Description, InputKey, Inputs, Plugin, Role};
+use super::{Brand, Declaration, DeclarationError, Description, InputKey, Inputs, Plugin, Role};
+use crate::format::{Date, Name, Value};
 
 /// Home Assistant's frontend sends this as `lifespan`.
 const DAYS: u16 = 3650;
@@ -151,9 +150,9 @@ impl Jwt<'_> {
 #[cfg(test)]
 mod tests {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sauce::format::Value;
 
     use super::{Declaration, HomeAssistantToken, Inputs, Plugin as _};
+    use crate::format::Value;
 
     #[test]
     fn the_link_leaves_out_the_query_and_the_fragment() {

@@ -1,12 +1,11 @@
 //! No crates.io API call makes a token.
 
-use crate::color::Brand;
 use std::{borrow::Borrow, num::NonZero};
 
-use sauce::format::{Name, Value};
 use serde::Deserialize;
 
-use super::{Declaration, DeclarationError, Description, Inputs, Plugin};
+use super::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::format::{Name, Value};
 
 const NEW_TOKEN: &str = "https://crates.io/settings/tokens/new";
 
@@ -169,7 +168,7 @@ impl Plugin for CratesIoToken {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{CratesIoToken, Declaration, Inputs, Plugin as _};
 

@@ -3,7 +3,7 @@ use std::{
     fmt,
 };
 
-use sauce::format::{Name, NameError};
+use crate::format::{Name, NameError};
 
 use super::{DeclarationError, Input, Inputs, printable};
 use crate::manifest::Secret;
@@ -153,6 +153,7 @@ pub fn resolve(
         .collect())
 }
 
+#[must_use]
 pub fn order<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>) -> Vec<&'a Name> {
     let mut names: Vec<&Name> = secrets.keys().collect();
     names.sort_by_key(|name| secrets[*name].rank);
@@ -221,7 +222,7 @@ fn sort<'a>(needs: &BTreeMap<&'a Name, BTreeSet<&'a Name>>) -> Result<Vec<&'a Na
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use sauce::format::Name;
+    use crate::format::Name;
 
     use super::{IssuerError, Loop, sort};
     use crate::manifest::{Machines, RuleError};

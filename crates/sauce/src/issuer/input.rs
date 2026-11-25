@@ -4,13 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, InputVersion, Issuer, Name, Value};
+use crate::format::{self, InputVersion, Issuer, Name, Value};
 
 use super::{Plugin, find, order};
 use crate::{
     identity::{Admin, OpenError},
     manifest::{FolderError, Secret},
-    spinner::Step,
+    progress::Step,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,12 +104,12 @@ pub struct Input {
 }
 
 impl Role {
-    pub fn kept(self) -> bool {
+    pub(crate) fn kept(self) -> bool {
         matches!(self, Self::Url)
     }
 
     /// The words never quote the value.
-    pub fn inspect(self, value: &Value) -> Result<(), &'static str> {
+    pub(crate) fn inspect(self, value: &Value) -> Result<(), &'static str> {
         match self {
             Self::Url => Address::try_from(value).map(|_| ()),
             Self::Credential => Ok(()),
@@ -174,13 +174,14 @@ impl<'a> TryFrom<&'a Value> for Address<'a> {
 }
 
 impl<'a> Address<'a> {
+    #[must_use]
     pub fn host(&self) -> &'a str {
         let rest = self.0.split_once("://").map_or(self.0, |(_, rest)| rest);
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         &rest[..end]
     }
 
-    pub fn base(&self) -> &'a str {
+    pub(crate) fn base(&self) -> &'a str {
         let end = self.0.find(['?', '#']).unwrap_or(self.0.len());
         self.0[..end].trim_end_matches('/')
     }
@@ -196,6 +197,7 @@ impl fmt::Display for Role {
 }
 
 impl InputKey {
+    #[must_use]
     pub fn recorded(&self, secret: &Name, version: u32) -> Option<InputVersion> {
         self.role.kept().then(|| {
             InputVersion::new(self.key, secret.clone(), version)
@@ -205,11 +207,12 @@ impl InputKey {
 }
 
 impl<'a> Inputs<'a> {
+    #[must_use]
     pub fn get(&self, key: &str) -> Option<&'a Value> {
         self.values.get(key).copied()
     }
 
-    pub fn address(&self, key: &str) -> Option<Address<'a>> {
+    pub(crate) fn address(&self, key: &str) -> Option<Address<'a>> {
         self.get(key).map(|value| {
             Address(
                 std::str::from_utf8(value.expose())
@@ -228,6 +231,7 @@ impl<'a> FromIterator<(&'static str, &'a Value)> for Inputs<'a> {
 }
 
 impl Opened {
+    #[must_use]
     pub fn inputs(&self) -> Inputs<'_> {
         self.entries
             .iter()
@@ -235,6 +239,7 @@ impl Opened {
             .collect()
     }
 
+    #[must_use]
     pub fn versions(&self) -> Vec<InputVersion> {
         self.entries
             .iter()
@@ -242,6 +247,7 @@ impl Opened {
             .collect()
     }
 
+    #[must_use]
     pub fn moved<'a>(&'a self, record: Option<&'a Issuer>) -> Option<Moved<'a>> {
         self.entries
             .iter()
@@ -343,6 +349,7 @@ pub fn check(name: &Name, dependency: &Name, role: Role, value: &Value) -> Resul
     })
 }
 
+#[must_use]
 pub fn dependencies<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>, name: &Name) -> Vec<&'a Name> {
     let mut found = BTreeSet::new();
     let mut next = vec![name];
@@ -359,6 +366,7 @@ pub fn dependencies<'a>(secrets: &'a BTreeMap<Name, Secret<'_>>, name: &Name) ->
         .collect()
 }
 
+#[must_use]
 pub fn url_readers(secrets: &BTreeMap<Name, Secret<'_>>, name: &Name) -> Vec<&'static dyn Plugin> {
     let mut plugins: Vec<&'static dyn Plugin> = Vec::new();
     for secret in secrets.values() {
@@ -398,7 +406,7 @@ pub fn inspect(
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::Address;
 

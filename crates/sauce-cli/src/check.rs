@@ -4,20 +4,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Name, NameError, Value};
-
-use crate::{
-    address,
-    color::Color,
+use sauce::{
+    format::{self, Date, Facts, Name, NameError, Value},
     identity::{Admin, IdentityError, OpenError},
     issuer::{
         self, Check, Inputs, Plugin,
         input::{self, Opened},
     },
     manifest::{FolderError, ReadManifests, RuleError, Secret},
+    progress::Step,
+};
+
+use crate::{
+    address,
+    color::Color,
     rotate,
     say::{self, Mark, Paint, Request, Say},
-    spinner::Step,
 };
 
 #[derive(Debug, thiserror::Error)]

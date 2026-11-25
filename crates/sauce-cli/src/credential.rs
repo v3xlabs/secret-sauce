@@ -1,11 +1,11 @@
 use std::io;
 
-use sauce::format::Value;
-
-use crate::{
+use sauce::{
+    format::Value,
     issuer::{Inputs, Plugin, Role},
-    say::{self, Paint},
 };
+
+use crate::say::{self, Paint};
 
 pub enum Resolved<'a> {
     Declared(&'a Value),

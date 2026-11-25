@@ -1,6 +1,5 @@
 use std::{fmt, marker::PhantomData};
 
-use sauce::format::{Date, Value};
 use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
@@ -11,6 +10,7 @@ use super::{
     http::{self, Fault, bearer},
     timestamp::Timestamp,
 };
+use crate::format::{Date, Value};
 
 pub const HOST: &str = "api.cloudflare.com";
 
@@ -356,7 +356,7 @@ fn json(body: &serde_json::Map<String, serde_json::Value>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Value;
+    use crate::format::Value;
 
     use super::{Api, RequestError, TokenId};
     use crate::issuer::http::{

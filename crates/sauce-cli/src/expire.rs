@@ -3,15 +3,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Name, NameError};
-
-use crate::{
+use sauce::{
+    format::{self, Date, Facts, Name, NameError},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError},
+    progress::Step,
     publish::{self, PublishError, Update},
-    spinner::Step,
 };
 
 #[derive(Debug, thiserror::Error)]

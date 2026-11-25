@@ -11,10 +11,10 @@ use std::{
 
 use age::secrecy::ExposeSecret as _;
 use age_core::format::FileKey;
-use sauce::format::LARGEST_PGP_WRAP;
 use zeroize::Zeroizing;
 
-use crate::spinner::Step;
+use crate::format::LARGEST_PGP_WRAP;
+use crate::progress::Step;
 
 const FILE_KEY_BYTES: usize = 16;
 
@@ -93,7 +93,7 @@ pub enum GpgError {
     MoreRecipients(String),
 }
 
-pub struct SecretKeys(Vec<Cert>);
+pub(crate) struct SecretKeys(Vec<Cert>);
 
 struct Cert {
     keys: Vec<CertKey>,

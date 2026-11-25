@@ -5,10 +5,11 @@ use std::{
     time::Instant,
 };
 
-use sauce::format::{self, Name};
+use crate::format::{self, Name};
 
 use crate::manifest::Secret;
 
+#[must_use]
 pub fn declared_files(secrets: &BTreeMap<Name, Secret<'_>>, root: &Path) -> BTreeSet<PathBuf> {
     secrets
         .values()

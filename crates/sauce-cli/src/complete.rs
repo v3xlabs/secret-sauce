@@ -7,10 +7,9 @@ use std::{
 };
 
 use clap_complete::engine::CompletionCandidate;
-use sauce::format;
-
-use crate::{
+use sauce::{
     files::{declared_files, sauce_files},
+    format,
     manifest::source_root,
     manifest_cache,
 };

@@ -1,15 +1,14 @@
-use crate::color::Brand;
-use sauce::format::{Date, Name, Value};
 use serde_json::json;
 
 use super::{
-    Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Link, Made,
-    NoReference, Plan, Plugin, Redeemed, RequestError, Role,
+    Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Link,
+    Made, NoReference, Plan, Plugin, Redeemed, RequestError, Role,
     http::agent,
     openrouter_api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash, LONGEST_KEY, Verifier},
     openrouter_settings::Settings,
     timestamp::Timestamp,
 };
+use crate::format::{Date, Name, Value};
 
 /// A read-only key gets 403 for every create, change or delete.
 const CREDENTIAL: Credential = Credential {
@@ -237,10 +236,10 @@ impl Api<'_> {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::{Date, Value};
     use serde_json::json;
 
     use super::{Api, Check, Declaration, Inputs, OpenRouterKey, Plan, Plugin as _, RequestError};
+    use crate::format::{Date, Value};
     use crate::issuer::http::testing::{Server, agent, reply};
     use crate::issuer::openrouter_api::Verifier;
 
@@ -273,7 +272,7 @@ mod tests {
         Value::from(text.as_bytes().to_vec())
     }
 
-    fn name() -> sauce::format::Name {
+    fn name() -> crate::format::Name {
         "openrouter/acme".parse().unwrap()
     }
 

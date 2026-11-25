@@ -1,15 +1,14 @@
-use crate::color::Brand;
-use sauce::format::{Date, Name, Value};
 use serde_json::json;
 
 use super::{
-    Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made, Plan,
-    Plugin, RequestError, Role,
+    Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made,
+    Plan, Plugin, RequestError, Role,
     cloudflare_api::{Api, BASE, HOST, LONGEST_TOKEN, TokenId, Verified},
     cloudflare_settings::Settings,
     http::agent,
     timestamp::Timestamp,
 };
+use crate::format::{Date, Name, Value};
 
 /// Only the "Create additional tokens" template grants User > API Tokens > Edit.
 const CREDENTIAL: Credential = Credential {
@@ -217,10 +216,10 @@ impl Api<'_> {
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::{Date, Value};
     use serde_json::json;
 
     use super::{Api, Check, CloudflareToken, Declaration, Plugin, RequestError};
+    use crate::format::{Date, Value};
     use crate::issuer::{
         cloudflare_settings::NoPermission,
         http::testing::{Server, agent, reply},
@@ -249,7 +248,7 @@ mod tests {
         Value::from(CREDENTIAL.as_bytes().to_vec())
     }
 
-    fn name() -> sauce::format::Name {
+    fn name() -> crate::format::Name {
         "cloudflare/dns".parse().unwrap()
     }
 

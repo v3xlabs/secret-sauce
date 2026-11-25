@@ -1,9 +1,10 @@
 use std::num::NonZeroU16;
 
-use sauce::format::{Facts, Issuer, IssuerReferenceError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+
+use crate::format::{Facts, Issuer, IssuerReferenceError};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct Declaration {
@@ -28,12 +29,13 @@ pub struct Reference<'a> {
 }
 
 impl Declaration {
+    #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         let value = serde_json::to_value(self).expect("a declaration is JSON");
         Sha256::digest(value.to_string()).into()
     }
 
-    pub fn references(&self) -> Vec<Reference<'_>> {
+    pub(crate) fn references(&self) -> Vec<Reference<'_>> {
         let mut found = Vec::new();
         for (key, value) in &self.settings {
             walk(value, key.clone(), &mut found);
@@ -50,7 +52,7 @@ impl Declaration {
         }
     }
 
-    pub fn renews(&self, facts: &Facts) -> bool {
+    pub(crate) fn renews(&self, facts: &Facts) -> bool {
         match (self.days, facts.expires) {
             (None, expires) => expires.is_some(),
             (Some(_), None) => true,
@@ -85,10 +87,10 @@ fn walk<'a>(value: &'a Value, key: String, found: &mut Vec<Reference<'a>>) {
 mod tests {
     use std::num::NonZeroU16;
 
-    use sauce::format::{Date, Facts};
     use serde_json::Map;
 
     use super::Declaration;
+    use crate::format::{Date, Facts};
 
     fn date(text: &str) -> Date {
         text.parse().unwrap()

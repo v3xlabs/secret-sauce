@@ -10,9 +10,9 @@ use std::{
 };
 
 use age::IdentityFile;
-use sauce::format::{self, Facts, Key, Name, Opener, ReadError, Value};
 use zeroize::Zeroizing;
 
+use crate::format::{self, Facts, Key, Name, Opener, ReadError, Value};
 use crate::gpg::{GpgError, SecretKeys};
 
 const KEY_VARIABLE: &str = "SOPS_AGE_KEY";

@@ -1,6 +1,5 @@
 use std::{fmt, fmt::Write as _, num::NonZeroU16};
 
-use sauce::format::{Date, Name};
 use serde::Deserialize;
 use serde_json::{Map, json};
 
@@ -8,6 +7,7 @@ use super::{
     Declaration, Description, Link, SecretSetting, http,
     openrouter_api::{CHALLENGE_METHOD, Verifier},
 };
+use crate::format::{Date, Name};
 
 const KEYS_PAGE: &str = "https://openrouter.ai/keys";
 
@@ -251,10 +251,10 @@ impl Settings {
 mod tests {
     use std::num::NonZeroU16;
 
-    use sauce::format::{Date, Value};
     use serde_json::json;
 
     use super::{Declaration, Settings, SettingsError, Verifier};
+    use crate::format::{Date, Value};
 
     fn declaration(extra: serde_json::Value) -> Declaration {
         let mut json = json!({ "type": "openrouter-key" });

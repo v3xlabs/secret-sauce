@@ -12,21 +12,23 @@ use std::{
     process::{self, Command, ExitStatus, Stdio},
 };
 
-use sauce::format::{self, Date, Facts, Name, NameError, Value};
-use zeroize::Zeroizing;
-
-use crate::{
-    buffer::{Buffer, Entry, Found, LeftOut, Problem, Saved},
+use sauce::{
     certificate::{self, Certificate},
+    format::{self, Date, Facts, Name, NameError, Value},
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer,
     make::{Recipe, RecipeError},
     manifest::{FolderError, Machines, RuleError, Secret},
+    progress::Step,
     publish::{self, PublishError, Update},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    buffer::{Buffer, Entry, Found, LeftOut, Problem, Saved},
     rotate::Pattern,
     set::{self, SetError},
-    spinner::Step,
 };
 
 /// No swap, viminfo, backup or undo file may keep the value; `patchmode` keeps a backup even with `nobackup`.
@@ -299,7 +301,7 @@ impl Session {
             r#" "$1"; status=$?; read -r _ _ _ parent _ < /proc/$$/stat; [ "$parent" = "$3" ] || { rm -f "$1"; rmdir "$2"; }; exit $status"#,
         );
         let mut command = Command::new("sh");
-        crate::identity::without_key(&mut command);
+        sauce::identity::without_key(&mut command);
         command
             .arg("-c")
             .arg(script)

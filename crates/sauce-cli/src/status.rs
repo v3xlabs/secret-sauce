@@ -5,16 +5,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sauce::format::{self, Date, Facts, Issuer, Name};
-
-use crate::{
-    color::Color,
+use sauce::{
     files::{declared_files, sauce_files},
+    format::{self, Date, Facts, Issuer, Name},
     identity::{Admin, IdentityError, KeySource, OpenError},
     issuer::{self, Declaration, Plan, Role},
     manifest::{ReadManifests, RuleError, Secret},
+    progress::Step,
+};
+
+use crate::{
+    color::Color,
     say::{Mark, Paint, Say},
-    spinner::Step,
 };
 
 const SOON_DAYS: i64 = 30;

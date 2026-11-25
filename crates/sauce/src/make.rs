@@ -1,15 +1,15 @@
 use rand::{Rng as _, RngCore as _, rngs::OsRng};
-use sauce::format::Value;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use zeroize::Zeroizing;
 
+use crate::format::Value;
 use crate::manifest::{Definition, Generator, Once};
 
 /// Equals `longestOf` in `nix/module.nix`.
 const ED25519_BYTES: usize = 387;
 
 /// 4 bytes short of the largest step in `docs/spec/format.md`.
-pub const LARGEST: usize = 65_532;
+pub(crate) const LARGEST: usize = 65_532;
 
 static ENCODINGS: [Encoding; 5] = [
     Encoding {
@@ -123,7 +123,7 @@ impl Recipe {
         Ok(Some(recipe))
     }
 
-    pub fn bound(&self) -> usize {
+    pub(crate) fn bound(&self) -> usize {
         match self {
             Self::Text { max, .. } => *max,
             Self::Bytes {

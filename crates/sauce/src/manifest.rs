@@ -7,13 +7,13 @@ use std::{
     thread,
 };
 
-use sauce::format::{self, Key, Name, Reader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::format::{self, Key, Name, Reader};
 use crate::issuer::{self, Declaration, Input, IssuerError};
 use crate::make::{LARGEST, Recipe};
-use crate::spinner::Step;
+use crate::progress::Step;
 
 const MANIFESTS: &str = r"machines:
 builtins.mapAttrs (_: machine: machine.config.sauce.manifest) (
@@ -55,7 +55,7 @@ pub enum RuleError {
         name: String,
         machine: String,
         #[source]
-        source: sauce::format::NameError,
+        source: crate::format::NameError,
     },
     #[error("secret {name} has the file {}, which must end in .sauce.yaml", file.display())]
     FileSuffix { name: Name, file: PathBuf },
@@ -98,7 +98,7 @@ pub enum RuleError {
     Recipient {
         machine: String,
         #[source]
-        source: sauce::ssh::KeyError,
+        source: crate::ssh::KeyError,
     },
     #[error("secret {0} has issuer and also generator or once; a secret can have only one of them")]
     IssuerWithRecipe(Name),
@@ -214,7 +214,7 @@ impl Manifest {
         if self.recipient.starts_with("age1") {
             return Ok(self.recipient.clone());
         }
-        sauce::ssh::recipient(&self.recipient)
+        crate::ssh::recipient(&self.recipient)
             .map(|recipient| recipient.to_string())
             .map_err(|source| RuleError::Recipient {
                 machine: machine.to_owned(),
@@ -236,6 +236,7 @@ impl Manifest {
 }
 
 impl Definition {
+    #[must_use]
     pub fn declaration(&self) -> Option<String> {
         match (&self.generator, &self.once) {
             (Some(generator), _) => Some(generator.to_string()),
@@ -244,6 +245,7 @@ impl Definition {
         }
     }
 
+    #[must_use]
     pub fn prefix(&self) -> &str {
         match (&self.generator, &self.once) {
             (Some(Generator { prefix, .. }), _) | (None, Some(Once { prefix, .. })) => {
@@ -253,6 +255,7 @@ impl Definition {
         }
     }
 
+    #[must_use]
     pub fn made_by(&self) -> String {
         if let Some(issuer) = &self.issuer {
             return issuer.r#type.clone();
@@ -322,11 +325,13 @@ impl Definition {
         }
     }
 
+    #[must_use]
     pub fn digest(&self) -> Option<[u8; 32]> {
         self.declaration()
             .map(|declaration| Sha256::digest(declaration).into())
     }
 
+    #[must_use]
     pub fn bound(&self, recipe: Option<&Recipe>) -> usize {
         self.max_length
             .unwrap_or_else(|| recipe.map_or(SET_BOUND, Recipe::bound))
@@ -454,7 +459,7 @@ impl From<Machines> for ReadManifests {
 }
 
 impl ReadManifests {
-    pub fn eval(flake: &Path) -> Result<Self, ReadError> {
+    pub(crate) fn eval(flake: &Path) -> Result<Self, ReadError> {
         match Machines::eval_bulk(flake, false) {
             Ok(machines) => Ok(Self::Complete(machines)),
             Err(error @ ReadError::Eval { .. }) => PartialManifests::eval(flake, false)
@@ -464,6 +469,7 @@ impl ReadManifests {
         }
     }
 
+    #[must_use]
     pub fn failures(&self) -> Option<&MachineFailures> {
         match self {
             Self::Complete(_) => None,
@@ -685,6 +691,7 @@ impl fmt::Display for Once {
 }
 
 /// Nix copies the git repository that holds the flake, or the flake folder alone outside git.
+#[must_use]
 pub fn source_root(flake: &Path) -> &Path {
     flake
         .ancestors()
@@ -738,7 +745,7 @@ fn nix_eval(flake: &Path, apply: &str, write_lock: bool) -> Result<Output, ReadE
 
 #[cfg(test)]
 mod tests {
-    use sauce::format::Key;
+    use crate::format::Key;
 
     use super::{Definition, Machines, RuleError};
 
