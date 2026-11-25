@@ -9,7 +9,7 @@ use std::{
 use rand::{RngCore as _, rngs::OsRng};
 use sauce::format;
 
-/// Never unlinked, because the lock lives on the inode and a new file at this name would let a second writer in.
+/// Never unlinked: a new file at this name would let a second writer in.
 const LOCK_FILE: &str = ".sauce.lock";
 
 #[derive(Debug, thiserror::Error)]
@@ -192,7 +192,6 @@ impl Staged {
                 Err(io::Error::last_os_error())
             }
         };
-        // A file made since the writer looked must stay, so a new or vanished file goes in only if its name is free.
         if self.absent {
             return create();
         }
@@ -204,7 +203,6 @@ impl Staged {
             }
             Ok(_) => Old::File(fs::read(&self.path)?),
         };
-        // A plain rename refuses a folder.
         fs::rename(&self.temporary, &self.path)?;
         Ok(Swapped::Replaced(old))
     }
@@ -228,7 +226,6 @@ impl Swapped {
 }
 
 pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> {
-    // With nothing to write, a read-only checkout stays as it is and gets no lock file.
     if updates.is_empty() {
         return Ok(());
     }
@@ -259,7 +256,6 @@ pub fn stage(path: &Path, text: &[u8]) -> io::Result<PathBuf> {
         fs::create_dir_all(parent)?;
     }
     let temporary = sibling(path, "new")?;
-    // Exclusive: a file or symbolic link already at that name, maybe another writer's, stays as it is.
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -282,7 +278,6 @@ fn sibling(path: &Path, kind: &str) -> io::Result<PathBuf> {
 }
 
 fn remove(files: impl IntoIterator<Item = PathBuf>) {
-    // A file that stays is clutter and nothing more.
     for file in files {
         let _ = fs::remove_file(file);
     }
@@ -333,7 +328,6 @@ mod tests {
                 absent: false,
             },
         ];
-        // Without its staged file, the rename of the private key fails after the public key is in place.
         fs::remove_file(&staged_private).unwrap();
 
         assert!(Staged::replace_all(staged).is_err());

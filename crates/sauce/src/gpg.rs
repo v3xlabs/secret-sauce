@@ -27,10 +27,10 @@ const DEADLINE: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(20);
 
-/// `--no-options` keeps `gpg.conf` from changing a wrap, for example with `encrypt-to` or a `group` that adds a reader the header does not show.
+/// Ignores gpg.conf, which could add a reader to the wrap.
 const OPTIONS: [&str; 3] = ["--no-options", "--batch", "--quiet"];
 
-/// The log can quote text from the wrap, so it goes nowhere and only status lines reach stderr.
+/// The log can quote the wrap, so it is discarded.
 const STATUS_ONLY: [&str; 4] = ["--log-file", "/dev/null", "--status-fd", "2"];
 
 const AGE_KEY_VARIABLES: [&str; 4] = [
@@ -42,7 +42,7 @@ const AGE_KEY_VARIABLES: [&str; 4] = [
 
 const HIDDEN_RECIPIENT: &str = "0000000000000000";
 
-/// Matched as a status line, because the text of the message beside it follows the locale.
+/// Matched as a status line: gpg's message text follows the locale.
 const NO_PUBLIC_KEY: &str = "ERROR keylist.getkey 9";
 
 const SESSION_KEY: u8 = 1;
@@ -96,7 +96,6 @@ pub enum GpgError {
 pub struct SecretKeys(Vec<Cert>);
 
 struct Cert {
-    /// The primary key, then each subkey.
     keys: Vec<CertKey>,
 }
 
@@ -183,7 +182,7 @@ impl SecretKeys {
             .then(|| self.decrypt(fingerprint, wrap))
     }
 
-    /// gpg decrypts with whichever secret key the wrap names, so any other local key in the wrap would make gpg use it, or ask for its PIN.
+    /// gpg decrypts with any local key that the wrap names, so only vetted wraps may reach it.
     fn decrypt(&self, fingerprint: &str, wrap: &[u8]) -> Result<FileKey, GpgError> {
         if !Message(wrap).is_wrap() {
             return Err(GpgError::Packets);
@@ -199,7 +198,7 @@ impl SecretKeys {
             .flat_map(|cert| cert.keys.iter().map(move |key| (cert, key)))
             .filter(|(_, key)| key.key_id == recipient)
             .collect();
-        // gpg lists one key under each certificate that has it, for example as an additional decryption subkey, and that is one key.
+        // gpg lists a key once per certificate that holds it, so one key can repeat.
         let one_key = keys
             .iter()
             .all(|(_, key)| key.fingerprint == keys[0].1.fingerprint);
@@ -210,7 +209,7 @@ impl SecretKeys {
             return Err(GpgError::Recipient(fingerprint.to_owned()));
         }
 
-        // `--unwrap` parses nothing inside the encryption layer, so packets in the encrypted data, such as a message for a passphrase, never reach gpg.
+        // Use --unwrap so gpg never interprets the decrypted bytes as a second OpenPGP message.
         let unwrapped = [&STATUS_ONLY[..], &["--unwrap", "--output", "-"]].concat();
         let (output, stderr) = match run(&unwrapped, wrap, FILE_KEY_BYTES) {
             Err(GpgError::TooLong(_)) => return Err(GpgError::FileKey),
@@ -219,7 +218,7 @@ impl SecretKeys {
         if !stderr.status_lines().any(|line| line == "DECRYPTION_OKAY") {
             return Err(GpgError::Failed(stderr.message()));
         }
-        // `DECRYPTION_KEY` names the fingerprint of the key that gpg used, then the fingerprint of its primary key.
+        // DECRYPTION_KEY lists the used key's fingerprint, then its primary's.
         let used = stderr
             .status_lines()
             .find_map(|line| line.strip_prefix("DECRYPTION_KEY "))
@@ -238,7 +237,6 @@ impl SecretKeys {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // gpg has ended or is stopped either way, so the errors are moot.
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -279,7 +277,7 @@ impl Stderr {
 }
 
 impl Message<'_> {
-    /// Reads tags and lengths only, so a message for a passphrase, which gpg would open after a prompt, never reaches gpg.
+    /// Reject passphrase packets before invoking gpg, which can prompt for them.
     fn is_wrap(&self) -> bool {
         if self.0.len() > LARGEST_PGP_WRAP {
             return false;
@@ -375,8 +373,8 @@ pub fn wrap(fingerprint: &str, file_key: &FileKey) -> io::Result<Vec<u8>> {
     } else {
         fingerprint.to_owned()
     };
-    // The fingerprint in the Nix config is the trust anchor, so the web of trust has no say.
-    // `--no-literal` leaves the 16 bytes of the file key bare in the encrypted data, for `--unwrap` on a read.
+    // The fingerprint is the trust anchor, so the web of trust has no say.
+    // --no-literal keeps the 16-byte file key bare, as --unwrap expects.
     let args = [
         "--trust-model",
         "always",
@@ -413,7 +411,7 @@ fn run(
     input: &[u8],
     limit: usize,
 ) -> Result<(Zeroizing<Vec<u8>>, Stderr), GpgError> {
-    // A pinentry for the PIN of a card asks on the terminal, where the spinner would draw over it.
+    // Hides the spinner, which would draw over the pinentry prompt.
     let _hidden = Step::hide();
     let mut command = Command::new("gpg");
     for name in AGE_KEY_VARIABLES {
@@ -431,8 +429,7 @@ fn run(
     let mut running = Running(child);
     let child = &mut running.0;
 
-    // Each pipe has a reader of its own, so that the deadline holds while a read waits.
-    // A reader that still waits when sauce gives up is left behind, and its pipe closes when its writer ends or sauce exits.
+    // Read both pipes off-thread so a blocked read cannot suspend the deadline.
     let (sender, receiver) = mpsc::channel();
     let mut stdout = child.stdout.take().expect("stdout of gpg is piped");
     let read_limit = u64::try_from(limit + 1).expect("a limit fits in u64");
@@ -443,7 +440,6 @@ fn run(
             .take(read_limit)
             .read_to_end(&mut output)
             .map(|_| output);
-        // A send fails only when sauce gave up on gpg, which leaves nothing to tell.
         let _ = stdout_sender.send(Pipe::Stdout(read));
     });
     let mut stderr = child.stderr.take().expect("stderr of gpg is piped");
@@ -456,7 +452,7 @@ fn run(
             .map(|_| text);
         let _ = sender.send(Pipe::Stderr(read));
     });
-    // The input is a file key or a wrap, which fits in the buffer of a pipe, so this write cannot wait on gpg.
+    // The 4096-byte wrap limit fits an empty Linux pipe, so writing stdin cannot stall the deadline loop.
     let written = child
         .stdin
         .take()
@@ -513,14 +509,12 @@ mod tests {
     #[test]
     fn wrap_for_a_public_key_passes() {
         assert!(Message(&wrap()).is_wrap());
-        // A session key packet with a header of the old format, as gpg writes it.
         assert!(Message(&[0x84, 2, 0, 0, 0xd2, 1, 0]).is_wrap());
         assert!(Message(&[0xc1, 1, 0, 0xd4, 1, 0]).is_wrap());
     }
 
     #[test]
     fn wrap_for_a_passphrase_is_refused() {
-        // Tag 3 is a symmetric-key encrypted session key packet.
         assert!(!Message(&[0xc3, 1, 0, 0xd2, 1, 0]).is_wrap());
     }
 

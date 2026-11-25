@@ -43,7 +43,6 @@ pub struct KeyFile {
 
 struct Route {
     ends_in_folder: bool,
-    /// Reversed, so `pop` gives the next name.
     names: Vec<OsString>,
 }
 
@@ -66,7 +65,7 @@ impl KeyFile {
             ends_in_folder,
             names: mut pending,
         } = Route::new(path);
-        // A trailing `/` or `/.` names a folder, which Linux refuses for a file.
+        // Linux treats a trailing / or /. as a directory lookup, even when Path::components drops it.
         if ends_in_folder {
             return Err(refused());
         }
@@ -108,7 +107,7 @@ impl KeyFile {
     fn open_file(resolved: &Path, path: &Path, owner: Uid) -> Result<Self, KeyFileError> {
         let file = OpenOptions::new()
             .read(true)
-            // A FIFO opens at once and is refused below; a link swapped in after the walk is refused by the open.
+            // O_NOFOLLOW refuses a link swapped in after the walk; O_NONBLOCK stops a FIFO hanging.
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(resolved)
             .map_err(KeyFileError::io("cannot read", path))?;

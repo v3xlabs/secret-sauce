@@ -105,7 +105,6 @@ impl Generations {
     }
 
     pub fn clean(&self) -> Result<(), GenerationError> {
-        // A name such as `01` is refused, because the prune below keeps a numbered generation by its name as an earlier version wrote it.
         let served = match fs::symlink_metadata(&self.link) {
             Ok(meta) if meta.is_symlink() => {
                 let target = fs::read_link(&self.link)
@@ -146,7 +145,7 @@ impl Generations {
                 .mode(0o700)
                 .create(folder)
                 .map_err(GenerationError::io("cannot create", folder))?;
-            // The mode follows `mkdir`, because a umask such as `0077` would close the folder to the owners of its files.
+            // Set the final mode after mkdir because umask can mask search permissions.
             fs::set_permissions(folder, Permissions::from_mode(mode))
                 .map_err(GenerationError::io("cannot set the mode of", folder))?;
         }
@@ -177,7 +176,6 @@ impl Generations {
         }
         let active = self.mount_point.join(ACTIVE);
         if target.as_deref() != Some(active.as_path()) {
-            // `clean` removed a new link that an earlier run left, so the new link is made here or the run fails.
             let temporary = self.next_to_link(".new");
             symlink(&active, &temporary)
                 .map_err(GenerationError::io("cannot create", &temporary))?;
@@ -217,7 +215,7 @@ impl Generations {
     }
 }
 
-/// Atomic, so a reader of either path sees one generation or the other, never neither.
+/// Exchange atomically so a reader always sees either the old or new generation.
 fn exchange(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
@@ -290,7 +288,6 @@ mod tests {
         let generations = Generations::new(&link, &mount_point);
         let next = generations.stage().unwrap();
 
-        // Without search permission on the mount point, the lookup of the served generation fails with an error other than NotFound.
         set_mode(&mount_point, 0o000);
         let published = generations.publish(&next);
         set_mode(&mount_point, 0o755);

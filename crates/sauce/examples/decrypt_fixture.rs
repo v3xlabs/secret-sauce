@@ -3,7 +3,6 @@ use std::{env, fs};
 use age::x25519::Identity;
 use sauce::format::{Facts, InputVersion, Issuer, Key, Reader, Value, write};
 
-/// Prints a file for the key file of the first argument, and with `issuer` as the second argument a file of format 2.
 fn main() {
     let key = fs::read_to_string(env::args().nth(1).expect("a key file path"))
         .expect("the key file is readable");
@@ -43,7 +42,6 @@ fn main() {
                 r#for: "admin".to_owned(),
                 key: Key::Age(identity.to_public().to_string()),
             },
-            // The second decrypt program skips a GPG reader, but binds its fingerprint as `sauce` does.
             Reader {
                 r#for: "admin".to_owned(),
                 key: Key::Pgp("0123456789ABCDEF0123456789ABCDEF01234567".to_owned()),

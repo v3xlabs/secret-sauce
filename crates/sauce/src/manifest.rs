@@ -25,10 +25,9 @@ builtins.mapAttrs (_: machine: machine.config.sauce.manifest) (
 const MACHINE_MANIFEST: &str =
     "machine: if machine.options ? sauce then machine.config.sauce.manifest else null";
 
-/// Each worker runs its own Nix evaluator, so cap concurrent CPU and memory use.
+/// Each worker starts a Nix evaluator, so cap concurrent evaluator memory use.
 const RETRY_WORKERS: usize = 4;
 
-/// From `spec/format.md`.
 const SET_BOUND: usize = 252;
 
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +63,6 @@ pub enum RuleError {
         "secret {name} has maxLength {max_length}, and a file holds a value of 1 to {LARGEST} bytes"
     )]
     MaxLength { name: Name, max_length: usize },
-    /// One name has one definition, so two machines that define it give it the same fields.
     #[error("secret {name} has a different {field} on {} and on {}", machines[0], machines[1])]
     Redefined {
         name: Name,
@@ -92,7 +90,6 @@ pub enum RuleError {
         list: &'static str,
         key: String,
     },
-    /// The same text as the evaluation error of `nix/module.nix`, for a `--manifest` file that skips it.
     #[error(
         "{0}: sauce.adminRecipients.age and sauce.adminRecipients.pgp are both empty, and every secret needs the key of an admin"
     )]
@@ -123,7 +120,6 @@ pub enum FolderError {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Definition {
-    /// Relative to [`source_root`].
     pub file: PathBuf,
     pub generator: Option<Generator>,
     pub once: Option<Once>,
@@ -188,13 +184,10 @@ pub struct Once {
 #[derive(Debug)]
 pub struct Secret<'a> {
     pub definition: &'a Definition,
-    /// Sorted by name, without repeats.
     pub machines: Vec<&'a str>,
-    /// The admins of the machines first, then the machines.
     pub readers: Vec<Reader>,
-    /// A reference to a secret that no machine declares is left out, which only a partial read allows.
+    /// Omits references to undeclared secrets, which only a partial read allows.
     pub inputs: Vec<Input>,
-    /// Each secret ranks after the secrets that it refers to.
     pub rank: usize,
 }
 
@@ -217,7 +210,6 @@ impl AdminRecipients {
 }
 
 impl Manifest {
-    /// An `ssh-ed25519` recipient becomes the `age1...` key that `ssh-to-age` makes.
     fn age_recipient(&self, machine: &str) -> Result<String, RuleError> {
         if self.recipient.starts_with("age1") {
             return Ok(self.recipient.clone());
@@ -261,7 +253,6 @@ impl Definition {
         }
     }
 
-    /// Other fields keep the long form, so that `sauce list` does not hide them.
     pub fn made_by(&self) -> String {
         if let Some(issuer) = &self.issuer {
             return issuer.r#type.clone();
@@ -583,7 +574,6 @@ impl Machines {
                 }
             }
         }
-        // A machine that reads no secret is never a reader, so its recipient is not converted and cannot fail.
         let mut recipients = BTreeMap::new();
         for secret in secrets.values_mut() {
             secret.add_readers(&self.0, &mut recipients)?;
@@ -591,7 +581,7 @@ impl Machines {
         let mut files = BTreeMap::new();
         for (name, secret) in &secrets {
             let file = &secret.definition.file;
-            // The Nix module gives a clean relative path, and a `--manifest` file can give any path.
+            // --manifest can give any path, unlike the Nix module.
             if file
                 .as_os_str()
                 .as_encoded_bytes()
@@ -955,7 +945,6 @@ mod tests {
 
     #[test]
     fn machine_with_no_admin_key_stops() {
-        // `backup` has an admin, so the secret that both share would still have one admin reader.
         let machines: Machines = serde_json::from_value(serde_json::json!({
             "backup": {
                 "recipient": "age1backup",

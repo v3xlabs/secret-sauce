@@ -1,14 +1,14 @@
 openssh:
 let
   startsWith = prefix: path: builtins.substring 0 (builtins.stringLength prefix) path == prefix;
-  # A Nix path or a string with store context copies the key into the store once it is read as a string, so test those first.
+  # Reject Nix path values before string operations can copy their contents into the store.
   usable =
     key:
     builtins.isString key.path
     && !builtins.hasContext key.path
     && startsWith "/" key.path
     && !startsWith "${builtins.storeDir}/" key.path;
-  # A key that sauce delivers cannot open the files that deliver it.
+  # A key delivered by sauce cannot decrypt the files that deliver it.
   inSauce =
     path:
     builtins.any (dir: startsWith dir path) [
@@ -29,7 +29,7 @@ in
   paths = map (entry: entry.key.path) (
     builtins.filter (entry: usable entry.key && !inSauce entry.key.path) ed25519
   );
-  # Named by position and never printed, because a key pasted where its path belongs would show in the output of every build.
+  # Never print the key: a key pasted as its path would show in every build's output.
   warnings = map (
     entry:
     "services.openssh.hostKeys entry ${toString entry.position} is an ed25519 key whose path is not an absolute path outside the Nix store given as a plain string, so sauce.age.sshKeyPaths leaves it out. Give its path on the machine as a plain string."

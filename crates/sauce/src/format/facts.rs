@@ -7,10 +7,10 @@ use std::{
 
 use super::Name;
 
-/// The step of the facts holds this length, so a longer type would move every file to a larger step.
+/// Included in format 2 padding even when the actual issuer type is shorter.
 const LONGEST_TYPE: usize = 32;
 
-/// The step of the facts holds this length, so a longer ref would move every file of format 2 to a larger step.
+/// Included in format 2 padding even when the issuer reference is absent.
 const LONGEST_REFERENCE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,7 +28,6 @@ pub struct DateError;
 pub struct Issuer {
     r#type: String,
     declaration: [u8; 32],
-    /// Sorted by key, one for each key.
     inputs: Vec<InputVersion>,
     reference: Option<String>,
 }
@@ -41,7 +40,6 @@ pub struct IssuerTypeError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputVersion {
-    /// The key of the declaration where the plugin reads the secret.
     key: String,
     secret: Name,
     version: u32,
@@ -60,19 +58,14 @@ pub struct IssuerReferenceError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
-    /// The number of writes of a value.
     pub version: u32,
-    /// The date of the last write of a value.
     pub set: Date,
     pub issued: Option<Date>,
     pub expires: Option<Date>,
-    /// The SHA-256 digest of the declared generator.
     pub generator: Option<[u8; 32]>,
-    /// A file with a `generator` never has one.
     pub issuer: Option<Issuer>,
-    /// Oldest first.
     pub formerly: Vec<Name>,
-    /// A former reader still knows the value.
+    /// A former reader still knows the current value.
     pub revoke: bool,
 }
 
@@ -91,7 +84,6 @@ impl Date {
         Self::from_days(self.days() + i64::from(days))
     }
 
-    /// Howard Hinnant's `days_from_civil`, counted from 1970-01-01.
     fn days(self) -> i64 {
         let month = i64::from(self.month);
         let year = i64::from(self.year) - i64::from(month <= 2);
@@ -121,7 +113,6 @@ impl Date {
             .and_then(Self::from_days)
     }
 
-    /// Howard Hinnant's `civil_from_days`, and `None` for a year that `YYYY` cannot write.
     fn from_days(days: i64) -> Option<Self> {
         let days = days + 719_468;
         let (era, day_of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
@@ -272,7 +263,6 @@ impl Facts {
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let mut fields = Fields(text.lines().peekable());
-        // An optional fact that does not parse becomes `None`, and then the printed text differs.
         let facts = Self {
             version: fields.field("version: ")?.parse().ok()?,
             set: Date::parse(fields.field("set: ")?)?,
@@ -315,7 +305,7 @@ impl Facts {
         (one_origin && facts.to_string() == text).then_some(facts)
     }
 
-    /// The step of the facts follows this, so it stays the same when an optional fact comes or goes.
+    /// Size for optional facts so their presence cannot be inferred from the padding step.
     #[must_use]
     pub fn longest_text_len(&self) -> usize {
         let (generator, issuer) = if let Some(issuer) = &self.issuer {

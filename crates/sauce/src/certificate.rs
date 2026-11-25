@@ -10,7 +10,7 @@ const SEQUENCE: u8 = 0x30;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Certificate {
     Ends(Date),
-    /// A `notAfter` of `9999-12-31 23:59:59` as a `GeneralizedTime` is a certificate with no end, by RFC 5280.
+    /// RFC 5280: a `notAfter` of 9999-12-31 23:59:59 as `GeneralizedTime` has no end.
     Never,
 }
 
@@ -23,7 +23,6 @@ impl Certificate {
     }
 }
 
-/// The block goes to `x509-cert` as DER from a slice, not as PEM from a reader, so a short input ends in an error and never waits for more.
 pub fn expires(value: &[u8], bound: usize) -> Option<Certificate> {
     if value.len() > bound {
         return None;
@@ -42,7 +41,7 @@ pub fn expires(value: &[u8], bound: usize) -> Option<Certificate> {
     }
     let der = STANDARD.decode(body).ok()?;
 
-    // Nested lengths are left to `x509-cert`, and one that claims more bytes than there are can make `der` 0.7 allocate that much before it fails.
+    // der 0.7 allocates a claimed length before it fails, so check lengths first.
     let Some((&SEQUENCE, rest)) = der.split_first() else {
         return None;
     };

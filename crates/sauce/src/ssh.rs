@@ -20,7 +20,7 @@ struct Header<'a> {
 
 struct Wire<'a>(&'a [u8]);
 
-/// No variant holds bytes of a private key, because the errors of the parsers can hold the bytes that they refused.
+/// Never include private-key parser errors, which may quote rejected bytes.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     #[error("it is a key of type {0}, and sauce reads only ssh-ed25519 keys")]
@@ -38,7 +38,7 @@ pub enum KeyError {
 }
 
 impl KeyError {
-    /// The name of an unknown algorithm stays out of the text, because it comes from the bytes of the key file.
+    /// Unknown names stay out of the text, since they come from the key file.
     fn algorithm(algorithm: &Algorithm) -> Self {
         Self::Algorithm(match algorithm {
             Algorithm::Other(_) => "unknown".to_owned(),
@@ -90,7 +90,7 @@ impl<'a> Wire<'a> {
 
 /// # Panics
 ///
-/// Never, because the bech32 of 32 bytes always fits and always parses as an identity.
+/// Never.
 pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
     let inner = openssh
         .trim_ascii()
@@ -112,7 +112,7 @@ pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
         let mut binary = Zeroizing::new(Vec::with_capacity(base64::decoded_len_estimate(
             encoded.len(),
         )));
-        // The error of base64 names the byte that it refused, so only its absence is used.
+        // base64 errors name the refused byte, so none is surfaced.
         if STANDARD
             .decode_vec(encoded.as_slice(), &mut binary)
             .is_err()
@@ -131,7 +131,7 @@ pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
     if header.cipher != b"none" {
         return Err(KeyError::Encrypted);
     }
-    // ssh-key picks the decoder of the private part by the algorithm in that part, before it compares it with the public part.
+    // ssh-key chooses the private decoder before checking it against the public algorithm.
     if header.private_algorithm() != Some(Algorithm::Ed25519.as_str().as_bytes()) {
         return Err(KeyError::NotPrivateKey);
     }
@@ -145,7 +145,7 @@ pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
     let scalar = scalar.as_slice();
     let length = bech32::encoded_length::<Bech32>(IDENTITY_PREFIX, scalar)
         .expect("32 bytes fit in one bech32 string");
-    // Each character goes straight into memory of the final size, so no copy of the text is left behind.
+    // Sized up front, so no copy of the key text is left in freed memory.
     let mut text = Zeroizing::new(String::with_capacity(length));
     text.extend(
         scalar
@@ -163,7 +163,7 @@ pub fn identity(openssh: &[u8]) -> Result<x25519::Identity, KeyError> {
 
 /// # Panics
 ///
-/// Never, because the bech32 of 32 bytes always fits and always parses as a recipient.
+/// Never.
 pub fn recipient(openssh: &str) -> Result<x25519::Recipient, KeyError> {
     let key = PublicKey::from_openssh(openssh.trim()).map_err(KeyError::Parse)?;
     let public = key
@@ -171,7 +171,7 @@ pub fn recipient(openssh: &str) -> Result<x25519::Recipient, KeyError> {
         .ed25519()
         .ok_or_else(|| KeyError::algorithm(&key.algorithm()))?;
     let point = ed25519_dalek::VerifyingKey::from_bytes(&public.0).map_err(KeyError::Point)?;
-    // age refuses to wrap for a point of small order, because its shared secret is zero.
+    // age refuses small-order points, whose shared secret is zero.
     if point.is_weak() {
         return Err(KeyError::Weak);
     }
@@ -191,7 +191,6 @@ mod tests {
 
     #[test]
     fn recipient_is_the_one_of_ssh_to_age() {
-        // `ssh-to-age -i` printed this recipient for this public key.
         let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICTXzxJ50h6ryTt3OJCdNFH02sI6SG73QRmRPQeFsLy9 root@host\n";
         assert_eq!(
             recipient(public).unwrap().to_string(),
@@ -205,7 +204,6 @@ mod tests {
             "{error:?}"
         );
 
-        // The encoding of the neutral point, which has order 1.
         let mut neutral = [0; 32];
         neutral[0] = 1;
         let weak = PublicKey::from(Ed25519PublicKey(neutral))

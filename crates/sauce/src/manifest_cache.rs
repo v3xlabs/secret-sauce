@@ -19,7 +19,7 @@ use crate::{
     spinner::Step,
 };
 
-// Bump when the stored declarations or evaluator arguments change.
+// Bump when cached declarations or evaluator arguments change.
 const CACHE_SCHEMA: u32 = 4;
 
 #[derive(Deserialize, Serialize)]
@@ -60,7 +60,6 @@ struct Setting<T> {
 }
 
 impl Saved {
-    /// A saved evaluation that breaks a rule gives no secrets.
     pub fn secrets(&self) -> BTreeMap<Name, Secret<'_>> {
         self.0.secrets().unwrap_or_default()
     }
@@ -118,7 +117,7 @@ impl Cached {
 
 impl CacheKey {
     fn new(flake: &Path) -> Option<Self> {
-        // A saved flake setting can override the evaluator settings reported by `nix config show`.
+        // Saved flake settings can override what nix config show reports.
         let nix_data = env_path("NIX_DATA_HOME")
             .or_else(|| data_home("XDG_DATA_HOME", ".local/share").map(|dir| dir.join("nix")))?;
         if !matches!(fs::symlink_metadata(nix_data.join("trusted-settings.json")), Err(error) if error.kind() == io::ErrorKind::NotFound)
@@ -195,7 +194,7 @@ pub fn load(flake: &Path) -> Result<ReadManifests, ReadError> {
         ReadManifests::Complete(machines) => machines,
         partial @ ReadManifests::Partial(_) => return Ok(partial),
     };
-    // Do not save an evaluation under the fingerprint of a worktree it did not read.
+    // Do not cache the result under a fingerprint that may precede the evaluated worktree.
     if CacheKey::new(flake).as_ref() != Some(&key) {
         return Ok(machines.into());
     }
@@ -204,7 +203,7 @@ pub fn load(flake: &Path) -> Result<ReadManifests, ReadError> {
     Ok(cached.machines.into())
 }
 
-/// Skips the key comparison, because a name that has gone stale only costs a wrong suggestion.
+/// Skips the key comparison, so the result may be stale.
 pub fn saved(flake: &Path) -> Option<Saved> {
     Cached::path(flake)
         .and_then(|path| Cached::read(&path))

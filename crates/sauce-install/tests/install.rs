@@ -9,7 +9,6 @@ use age::x25519::Identity;
 use sauce::format::{Facts, Key, Reader, Value, write};
 
 const NAME: &str = "app/password";
-/// A run takes well under a second, so a longer one is stuck, as on the open of a FIFO.
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn name_of(file: &str, id: u32) -> String {
@@ -27,7 +26,6 @@ fn key(machine: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../example/snakeoil/{machine}.key"))
 }
 
-/// The copy gets `mode` because sauce-install refuses a key that other users can read.
 fn identity(dir: &Path, mode: u32) -> PathBuf {
     let path = dir.join("identity.key");
     fs::copy(key("notes"), &path).expect("a writable test folder");
@@ -60,7 +58,6 @@ fn seal(dir: &Path, machine: &str, name: &str, value: &str) -> PathBuf {
         r#for: machine.to_owned(),
         key: Key::Age(identity.to_public().to_string()),
     };
-    // A GPG reader as an admin has, so that every test proves a machine skips its entry without gpg.
     let admin = Reader {
         r#for: "admin".to_owned(),
         key: Key::Pgp("0123456789ABCDEF0123456789ABCDEF01234567".to_owned()),
@@ -156,7 +153,6 @@ fn a_lock_descriptor_that_is_not_the_lock_is_refused() {
     );
     assert!(installed.status.success(), "{installed:?}");
 
-    // Negative, not open, standard input (open but not the lock), and not a number.
     for fd in ["-1", "999", "0", "lock"] {
         let refused = run(&dir.join("config.json"), Some(fd));
         assert!(!refused.status.success(), "{fd}");
@@ -173,7 +169,6 @@ fn a_generation_has_its_modes_under_a_umask_that_closes_new_folders() {
     let installed = install(&dir, &identity(&dir, 0o600), &[(NAME, &file)], &content);
     assert!(installed.status.success(), "{installed:?}");
 
-    // The second run makes its generation under umask 0077, in a shell, so the umask of the other tests stays as it is.
     let installed = Command::new("sh")
         .args(["-c", "umask 077 && exec \"$0\" \"$1\""])
         .arg(env!("CARGO_BIN_EXE_sauce-install"))
@@ -255,7 +250,6 @@ fn a_key_that_another_user_can_read_is_refused_by_its_path() {
     assert!(!error.contains("AGE-SECRET-KEY"), "{error}");
     assert!(!dir.join("sauce").exists());
 
-    // A FIFO with no writer would block an open, and it is refused before one.
     let fifo = dir.join("fifo.key");
     let made = Command::new("mkfifo")
         .arg(&fifo)
@@ -285,7 +279,6 @@ fn a_key_behind_a_folder_that_another_user_can_change_is_refused() {
     let installed = install(&dir, &link, &[(NAME, &file)], &content);
     assert!(installed.status.success(), "{installed:?}");
 
-    // A link whose target ends in `/` is a folder on the way to the key, which is fine.
     let keys = dir.join("keys");
     fs::create_dir(&keys).expect("a writable test folder");
     fs::copy(&key, keys.join("identity.key")).expect("a writable test folder");
@@ -296,7 +289,6 @@ fn a_key_behind_a_folder_that_another_user_can_change_is_refused() {
     let installed = install(&dir, &through_folder_link, &[(NAME, &file)], &content);
     assert!(installed.status.success(), "{installed:?}");
 
-    // A folder that every user can write could hold the key, or a link to any other key.
     let open = dir.join("open");
     fs::create_dir(&open).expect("a writable test folder");
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).expect("a writable test folder");
@@ -306,7 +298,6 @@ fn a_key_behind_a_folder_that_another_user_can_change_is_refused() {
     std::os::unix::fs::symlink(&key, &linked).expect("a writable test folder");
     let through = dir.join("through-open.key");
     std::os::unix::fs::symlink(&copied, &through).expect("a writable test folder");
-    // A path that ends in `/` or `/.` names a folder, which Linux refuses for a file.
     let mut folder = key.clone().into_os_string();
     folder.push("/");
     let mut current = folder.clone();

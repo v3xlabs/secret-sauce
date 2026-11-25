@@ -176,7 +176,6 @@ impl Config {
         for output in outputs {
             output.write(next)?;
         }
-        // Before systemd runs, at boot, no unit has started yet, so there is nothing to restart.
         let booted = Path::new("/run/systemd/system").exists();
         let pending = self.pending();
         let units = if booted {
@@ -184,7 +183,7 @@ impl Config {
         } else {
             Units::default()
         };
-        // A run that fails after the switch leaves the units in `pending`, so the next run restarts them.
+        // Record pending units before publishing so the next run retries an interrupted restart.
         units
             .save(&pending)
             .map_err(Error::io("cannot write", &pending))?;
@@ -251,7 +250,7 @@ impl<'a> Output<'a> {
             for name in parent.components() {
                 folder.push(name);
                 match DirBuilder::new().mode(0o700).create(&folder) {
-                    // The mode follows `mkdir`, because a umask such as `0077` would close the folder to the owners of its files.
+                    // Set the final mode after mkdir because umask can mask search permissions.
                     Ok(()) => fs::set_permissions(&folder, Permissions::from_mode(0o751))
                         .map_err(Error::io("cannot set the mode of", &folder))?,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -260,7 +259,6 @@ impl<'a> Output<'a> {
             }
         }
         let path = generation.join(&self.relative);
-        // Mode 0600 and the owner of this process, so no other user reads the file before its owner and mode are set.
         let write = || -> io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -287,7 +285,7 @@ impl Secret {
             .as_ref()
             .ok_or_else(|| Error::NoFile(name.clone()))?;
         let text = format::load(file).map_err(Error::io("cannot read", file))?;
-        // A wrap that fails for one identity can sit next to the wrap of another, so only a success or a failure of the whole file ends the search.
+        // A broken wrap must not stop another identity from opening a different wrap in the same file.
         let mut failure = None;
         let read = identities
             .iter()
@@ -311,7 +309,7 @@ impl Secret {
 }
 
 impl Template {
-    /// A value goes in as it is and is never searched again, so a value that holds a placeholder cannot pull in another secret.
+    /// Never rescan substituted values, so a placeholder inside a value cannot pull in a second secret.
     fn render(&self, secrets: &[Secret], values: &[Value]) -> Value {
         let content = self.content.as_bytes();
         let mut rendered = Zeroizing::new(Vec::with_capacity(content.len()));
@@ -359,7 +357,6 @@ impl Units {
 
     fn changed(link: &Path, outputs: &[Output], pending: &Path) -> Result<Self, Error> {
         let mut units = Self::load(pending).map_err(Error::io("cannot read", pending))?;
-        // A pending unit that no file declares any more is dropped, so a removed unit does not fail every later run.
         units.restart.retain(|unit| {
             outputs
                 .iter()
@@ -430,7 +427,7 @@ impl Value {
         &self.0
     }
 
-    /// Reads at most one byte past `self`, because a service that owns the old file can make it longer than memory without filling the tmpfs, as a sparse file.
+    /// Reads at most one byte past the value: the old file may be a sparse file larger than memory.
     fn holds(&self, old: impl Read) -> io::Result<bool> {
         let mut rest = self.as_bytes();
         let mut old = old.take(rest.len() as u64 + 1);
@@ -452,7 +449,6 @@ impl Value {
     }
 }
 
-/// Everything is opened and rendered before anything is written, so a failure leaves the current generation as it is.
 pub fn run(config_path: &Path) -> Result<(), Error> {
     let text = fs::read(config_path).map_err(Error::io("cannot read", config_path))?;
     let config: Config = serde_json::from_slice(&text).map_err(|source| Error::Config {
@@ -461,7 +457,6 @@ pub fn run(config_path: &Path) -> Result<(), Error> {
     })?;
     let generations = Generations::new(&config.link, &config.mount_point);
     let _lock = generations.lock()?;
-    // Before anything that can fail, so a run that fails still removes what a stopped run left.
     generations.clean()?;
     let identities = config.identities()?;
     let values = config

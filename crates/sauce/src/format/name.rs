@@ -1,6 +1,6 @@
 use std::{fmt, str::FromStr};
 
-/// A segment never starts with `.`, so a name is always a safe relative path.
+/// No segment starts with `.`, so a name is never a path traversal.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Name(String);
 

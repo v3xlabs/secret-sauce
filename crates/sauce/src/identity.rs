@@ -24,7 +24,6 @@ const SOPS_KEYS: &str = "sops/age/keys.txt";
 
 pub struct Admin {
     age: Option<AgeKeys>,
-    /// Listed at the first file that no age key opens; `None` never starts gpg.
     gpg: Option<OnceCell<SecretKeys>>,
 }
 
@@ -57,7 +56,7 @@ impl KeySource {
         value: OsString,
         read: impl FnOnce(&str) -> Result<T, IdentityError>,
     ) -> Result<T, IdentityError> {
-        // The bytes stay in a `Zeroizing` buffer while they are checked, also when they are not UTF-8.
+        // Stays in `Zeroizing` while checked, even when not UTF-8.
         let bytes = Zeroizing::new(value.into_vec());
         let text = std::str::from_utf8(&bytes).map_err(|_ignored| IdentityError::Read {
             from: self,
@@ -122,7 +121,7 @@ impl Admin {
         })
     }
 
-    /// Never starts gpg, so a command that opens many files does not make a card ask once for each.
+    /// Never starts gpg, which would make a card prompt for each file.
     pub fn find_age(identity: Option<&Path>) -> Result<Option<Self>, IdentityError> {
         Ok(AgeKeys::find(identity)?.map(|age| Self {
             age: Some(age),
@@ -146,7 +145,6 @@ impl Admin {
                 source,
             })
         };
-        // A wrap that fails stops only its own reader, so the search goes on and keeps the first failure.
         let mut failed = None;
         for identity in self.age.iter().flat_map(|age| &age.identities) {
             match read(Opener::Age(identity.as_ref())) {
@@ -231,9 +229,8 @@ impl AgeKeys {
         Self::parse(KeySource::File(file), input)
     }
 
-    /// A line can hold several keys, as sops allows.
     fn from_variable(keys: &str) -> Result<Self, IdentityError> {
-        // The words and their line ends fit in the length of the text and one more, so the buffer never grows and leaves no copy of a key in freed memory.
+        // Sized to never grow, so no copy of a key is left in freed memory.
         let mut lines = Zeroizing::new(String::with_capacity(keys.len() + 1));
         for line in keys.lines().filter(|line| !line.starts_with('#')) {
             for word in line.split_whitespace() {
@@ -251,7 +248,6 @@ impl AgeKeys {
         Self::parse(KeySource::Variable, lines.as_bytes())
     }
 
-    /// The command gets no stdin, so it takes nothing meant for sauce.
     fn from_command(command: &str) -> Result<Self, IdentityError> {
         let read = |source| IdentityError::Read {
             from: KeySource::Command,
@@ -276,7 +272,7 @@ impl AgeKeys {
             .stdout
             .take()
             .expect("stdout of the key command is piped");
-        // One buffer takes the whole output, so that no growth leaves a copy of a key in freed memory.
+        // One buffer, so a regrow never leaves a copy of a key in freed memory.
         let mut keys = Zeroizing::new(vec![0; COMMAND_OUTPUT_LIMIT + 1]);
         let mut filled = 0;
         while filled < keys.len() {
@@ -333,7 +329,7 @@ fn default_file(
     xdg: Option<OsString>,
     home: Option<OsString>,
 ) -> Result<Option<PathBuf>, IdentityError> {
-    // A relative `XDG_CONFIG_HOME` is ignored, as the XDG specification says.
+    // The XDG base directory spec requires XDG_CONFIG_HOME to be absolute.
     let xdg = xdg.map(PathBuf::from).filter(|folder| folder.is_absolute());
     let home = home.map(|home| PathBuf::from(home).join(".config"));
     for folder in [xdg, home].into_iter().flatten() {
@@ -341,7 +337,6 @@ fn default_file(
         match fs::metadata(&file) {
             Ok(_) => return Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            // A file that cannot be looked up is an error, not an absent key.
             Err(source) => {
                 return Err(IdentityError::Read {
                     from: KeySource::File(file),
@@ -435,7 +430,6 @@ mod tests {
 
     #[test]
     fn default_key_file_that_cannot_be_looked_up_is_an_error() {
-        // A regular file in the place of the home folder, so the lookup fails with something other than "not found".
         let home = OsString::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
 
         let error = default_file(None, Some(home)).expect_err("the lookup fails");

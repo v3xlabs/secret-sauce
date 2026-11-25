@@ -16,7 +16,6 @@ impl Uid {
     pub const ROOT: Self = Self(0);
 
     pub fn effective() -> io::Result<Self> {
-        // The owner of `/proc/self` is the effective user of this process.
         fs::metadata("/proc/self").map(|meta| Self::from(&meta))
     }
 }
@@ -55,7 +54,7 @@ impl<I: Copy + From<u32>> Ids<I> {
     pub fn load(path: &Path) -> io::Result<Self> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            // `/etc/passwd` does not exist before the first activation that makes users.
+            // neededForUsers can run before /etc/passwd and /etc/group exist.
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
@@ -72,7 +71,6 @@ impl<I: Copy + From<u32>> Ids<I> {
     }
 
     pub fn get(&self, name: &str) -> Option<I> {
-        // `root` is 0 on every system, so it resolves before the files exist.
         if name == "root" {
             return Some(I::from(0));
         }

@@ -24,10 +24,10 @@ use seal::{AssociatedData, Keys, Step};
 
 const LARGEST_FILE: usize = 1024 * 1024;
 
-/// Fits the wrap of an RSA key of 8192 bits, the largest that gpg makes, which is about 1100 bytes.
+/// Fits the largest wrap gpg makes, an RSA 8192 key.
 pub const LARGEST_PGP_WRAP: usize = 4096;
 
-/// `None` for a fingerprint whose key gpg does not hold.
+/// Return `None` if gpg does not hold the fingerprint; return `Some(Err(_))` if its unwrap fails.
 pub type PgpUnwrap<'a> = dyn Fn(&str, &[u8]) -> Option<io::Result<FileKey>> + 'a;
 
 #[derive(Clone, Copy)]
@@ -100,7 +100,6 @@ impl ReadError {
 }
 
 impl Reader {
-    /// `None` for a GPG reader, which `write` wraps through its `pgp` callback.
     fn recipients(
         readers: &[Self],
     ) -> Result<impl Iterator<Item = Result<Option<age::x25519::Recipient>, WriteError>>, WriteError>
@@ -120,7 +119,7 @@ impl Reader {
     }
 }
 
-/// `bound` is the longest value in bytes that the declaration of the secret allows, and it chooses the step of `value`.
+/// Pad to the declared bound's step so ciphertext length does not reveal the value's length.
 pub fn write(
     name: &Name,
     value: &Value,
@@ -212,7 +211,6 @@ pub fn read(text: &str, name: &Name, opener: Opener<'_>) -> Result<(Value, Facts
     if file.name != *name {
         return Err(ReadError::Name);
     }
-    // A damaged wrap must stop only its own reader, so the search goes on after a failure.
     let mut keys = Err(ReadError::NotAReader);
     for entry in &file.entries {
         let unwrapped = match (opener, &entry.wrap) {
@@ -265,7 +263,7 @@ pub fn read(text: &str, name: &Name, opener: Opener<'_>) -> Result<(Value, Facts
     Ok((Value::from(value.to_vec()), facts))
 }
 
-/// Nothing checks them, because anybody who can push can change the text.
+/// Parses the name and readers without authenticating them.
 pub fn look(text: &str) -> Result<(Name, Vec<Reader>), ParseError> {
     let file = File::parse(text)?;
     Ok((

@@ -17,7 +17,7 @@ let
       inherit description;
     };
 
-  # A Nix path, a store path or a string with store context each make the store hold the key or keep it as a dependency.
+  # Use plain machine paths so key files cannot become Nix store inputs.
   keyPath = types.addCheck types.externalPath (
     path: !builtins.hasContext path && !lib.hasPrefix "${builtins.storeDir}/" path
   );
@@ -131,7 +131,6 @@ let
     else
       null;
 
-  # A path in a flake evaluates to /nix/store/<hash>-source/<path from the flake root>.
   inSource = "${lib.escapeRegex builtins.storeDir}/[^/]+/(.+)";
 
   fileOf =
@@ -142,7 +141,7 @@ let
           sauceFile name secret
         else
           throw "sauce.secrets.\"${name}\" has no file, and sauce.defaultDir is not set.";
-      # A string such as "${self}/secrets/../x.sauce.yaml" keeps its `..`, and adding it to `/.` removes it as Nix does for a path.
+      # Adding to /. normalizes ".." as Nix does for a path; a string keeps it.
       file = toString (/. + builtins.unsafeDiscardStringContext (toString declared));
       relative = builtins.match inSource file;
     in
@@ -155,7 +154,6 @@ let
 
   prefixLength = recipe: if recipe.prefix == null then 0 else lib.stringLength recipe.prefix;
 
-  # Null for a shape that `sauce` refuses.
   longestOf =
     recipe:
     let
@@ -238,7 +236,6 @@ let
         file = fileOf name secret;
         generator = if secret.generator == null then null else present secret.generator;
         once = if secret.once == null then null else present secret.once;
-        # Only `days` is an option of this module, so a null that the plugin gets stays for the plugin to refuse.
         issuer =
           if secret.issuer == null then
             null
@@ -255,7 +252,7 @@ let
   # `<link>.lock` lies outside the mount, because its inode must outlive the mount it guards.
   withTools = link: script: ''
     (
-      # An activation script runs without errexit, so without this a failed mount goes on to write plaintext onto /run.
+      # Activation runs without errexit, so a failed mount would write plaintext to /run.
       set -e
       PATH=${
         lib.makeBinPath [
@@ -290,7 +287,6 @@ let
         let
           file = sauceFile name secret;
         in
-        # A missing path gives null so the assertion of the missing file runs; a string path is left to sauce-install at activation.
         if file == null || (lib.isPath file && !builtins.pathExists file) then null else "${file}";
       json = pkgs.writeText "sauce-install.json" (
         builtins.toJSON {
@@ -318,7 +314,6 @@ let
       case "$fstype" in
         "") mount -t tmpfs -o size=16m,noswap,nodev,nosuid,noexec,mode=0751 none ${link}.d ;;
         tmpfs)
-          # A tmpfs from an earlier run, or from anything else, holds the secrets only with the options of the mount above.
           options=",$(findmnt -n -o OPTIONS --mountpoint ${link}.d),"
           for option in noswap nodev nosuid noexec; do
             case "$options" in
@@ -336,7 +331,7 @@ let
         echo "${link}.d has the mode, uid and gid $access, and sauce-install needs 751 0 0" >&2
         exit 1
       fi
-      # A default ACL on the mount gives each new file an entry for another user, which the mode of the file does not take away.
+      # A default ACL gives other users access that the file mode does not take away.
       if ! acl=$(getfacl --absolute-names --skip-base ${link}.d); then
         echo "cannot read the ACL of ${link}.d, so sauce-install does not use it" >&2
         exit 1
@@ -345,12 +340,12 @@ let
         echo "${link}.d has an ACL, and sauce-install needs one without, so run umount --lazy ${link}.d or reboot" >&2
         exit 1
       fi
-      # A core dump of sauce-install would hold the values it decrypted; systemd-coredump also stores none at a limit of zero.
+      # A zero limit tells systemd-coredump not to keep decrypted values.
       ulimit -c 0
       SAUCE_LOCK_FD=9 ${pkgs.callPackage ./sauce-install.nix { }}/bin/sauce-install ${json}
     '';
 
-  # A service can still hold an old file open, so a plain umount can fail, and --lazy takes away every path to the old files at once.
+  # Detach even if a service still holds an old secret file open.
   remove =
     link:
     withTools link ''
@@ -502,7 +497,7 @@ in
       description = "Install the secrets of sauce";
       wantedBy = [ "sysinit.target" ];
       requiredBy = [ "sysinit-reactivation.target" ];
-      # With systemd-sysusers or userborn, the owners of the files exist only after these units, as in sops-nix.
+      # The owners of the files exist only after these units, with systemd-sysusers or userborn.
       after = [
         "local-fs.target"
         "systemd-sysusers.service"
@@ -517,7 +512,7 @@ in
       unitConfig = {
         DefaultDependencies = false;
         RequiresMountsFor = lib.optional (cfg.identityFile != null) cfg.identityFile;
-        # A key of sshKeyPaths that cannot be read is skipped, so its mount must not stop the run.
+        # A skipped key's mount must not stop the run, so it is Wants, not Requires.
         WantsMountsFor = cfg.age.sshKeyPaths;
       };
       serviceConfig = {

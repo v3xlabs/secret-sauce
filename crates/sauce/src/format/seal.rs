@@ -11,7 +11,6 @@ use zeroize::Zeroizing;
 
 use super::{Name, Reader};
 
-/// The sizes that `spec/format.md` lists.
 const STEPS: [usize; 7] = [256, 1024, 4096, 8192, 16384, 32768, 65536];
 
 pub const LENGTH_BYTES: usize = 4;
@@ -47,7 +46,7 @@ impl AssociatedData {
         field(format.to_string().as_bytes());
         field(name.as_str().as_bytes());
         field(commitment);
-        // An age recipient never has the spelling of a GPG fingerprint, so a key needs no mark of its type.
+        // Age and GPG key spellings never collide, so the AAD needs no type mark.
         for reader in readers {
             field(reader.r#for.as_bytes());
             field(reader.key.as_str().as_bytes());
@@ -72,14 +71,13 @@ impl Keys {
         }
     }
 
-    /// Constant time, so the time does not show where the first different byte is.
     pub fn matches(&self, commitment: &[u8; 32]) -> bool {
         self.commitment.ct_eq(commitment).into()
     }
 }
 
 impl SealKey {
-    /// Each key encrypts one message only, so the nonce is zero, as in an age X25519 stanza.
+    /// One message per key, so a zero nonce is safe.
     pub fn seal(&self, associated_data: &AssociatedData, plaintext: &[u8]) -> Vec<u8> {
         let payload = Payload {
             msg: plaintext,

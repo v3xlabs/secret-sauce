@@ -7,7 +7,6 @@
 let
   inherit (pkgs) lib;
 
-  # Each value is made from its name, so the test knows it and can look for it in the store.
   values = lib.genAttrs [
     "ddclient/api-token"
     "hedgedoc/db-password"
@@ -20,7 +19,6 @@ let
   changedValue = "changed-value-of-sso-hedgedoc";
   wrongKeyValue = "wrong-key-value-of-sso-hedgedoc";
 
-  # One value for each secret of notes, so a secret that notes adds or drops fails the evaluation here.
   files =
     assert lib.assertMsg (
       lib.attrNames values == lib.attrNames machines.notes.sauce.secrets
@@ -119,7 +117,6 @@ pkgs.testers.runNixOSTest {
         groups = lib.genAttrs groups (_: { });
       };
 
-      # sauce-install fails on a unit that does not exist, so each unit that a file restarts has a stand-in.
       systemd.services = lib.genAttrs units (unit: {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -133,7 +130,6 @@ pkgs.testers.runNixOSTest {
 
       virtualisation.cores = 2;
 
-      # So that sauce.age.sshKeyPaths takes its default, the ed25519 host key, next to identityFile.
       services.openssh.enable = true;
 
       specialisation.changed.configuration.sauce.secrets."sso/hedgedoc".file = lib.mkForce changed;
@@ -152,7 +148,6 @@ pkgs.testers.runNixOSTest {
     imports = [ sauce.nixosModules.default ];
 
     services.openssh.enable = true;
-    # The host keys are there before the first boot, as on a machine where sshd ran before, and sshd keeps a key that is there.
     environment.etc = {
       "ssh/ssh_host_ed25519_key" = {
         source = "${hostKeys}/ed25519";
@@ -162,14 +157,12 @@ pkgs.testers.runNixOSTest {
         source = "${hostKeys}/rsa";
         mode = "0600";
       };
-      # A usable ed25519 key that is a reader of no file, so the files open only if sauce-install goes on to the next key.
       "ssh/other_ed25519_key" = {
         source = "${hostKeys}/other";
         mode = "0600";
       };
     };
 
-    # userborn makes the users at boot, so the owner of a file exists only after it ran.
     services.userborn.enable = true;
     users.users.hostapp = {
       isSystemUser = true;
@@ -195,7 +188,6 @@ pkgs.testers.runNixOSTest {
     let
       system = nodes.notes.system.build.toplevel;
       closure = pkgs.closureInfo { rootPaths = [ system ]; };
-      # A search of the whole store closure takes about a minute on emulation, and a derivation finds the same files in seconds.
       storeCheck =
         pkgs.runCommand "sauce-vm-store-check"
           {
@@ -306,13 +298,10 @@ pkgs.testers.runNixOSTest {
           notes.succeed("rm /run/sauce.d/filler")
 
       with subtest("a crash of sauce-install leaves no core dump"):
-          # systemd sets fs.suid_dumpable to 2, which only applies to a process that the kernel marks dumpable for root, so it does not undo PR_SET_DUMPABLE.
           assert notes.succeed("sysctl -n fs.suid_dumpable").strip() == "2"
-          # A crashed sleep shows that systemd-coredump keeps the dump of a process that allows one.
           sleep = notes.succeed("sleep 100 > /dev/null 2>&1 & echo $!").strip()
           notes.succeed(f"kill -SEGV {sleep}")
           notes.wait_until_succeeds("coredumpctl --no-pager list sleep")
-          # The config is a FIFO with no writer, so sauce-install waits there; it runs as nobody, because /proc/<pid> of a process that is not dumpable belongs to root.
           notes.succeed("mkfifo -m 666 /tmp/config")
           pid = notes.succeed(
               "setpriv --reuid=nobody --regid=nogroup --clear-groups "
@@ -320,11 +309,8 @@ pkgs.testers.runNixOSTest {
           ).strip()
           notes.wait_until_succeeds(f"grep -E '^Max core file size +0 +0 ' /proc/{pid}/limits")
           assert notes.succeed(f"stat -c %U /proc/{pid}/status").strip() == "root"
-          # Rust catches the first SIGSEGV for its stack guard, and SIGABRT dumps core at once.
           notes.succeed(f"kill -ABRT {pid}")
-          # The shell of the test reaps it late, so a zombie counts as gone, and the kernel runs any core handler before that.
           notes.wait_until_succeeds(f"! test -e /proc/{pid} || grep -q '^State:.*zombie' /proc/{pid}/status", timeout=60)
-          # A second crashed sleep marks a point in the journal after any handler of the first crash has logged.
           marker = notes.succeed("sleep 100 > /dev/null 2>&1 & echo $!").strip()
           notes.succeed(f"kill -SEGV {marker}")
           notes.wait_until_succeeds(f"journalctl -t systemd-coredump --no-pager | grep -F 'Process {marker} (sleep)'")
@@ -333,7 +319,6 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a reused tmpfs without its options, mode or owner stops the install"):
           notes.succeed("${system}/bin/switch-to-configuration test")
-          # Each subtest here starts the unit several times within seconds, past the start limit of systemd.
           notes.succeed("systemctl reset-failed sauce-install.service")
           notes.succeed("mount -o remount,exec /run/sauce.d")
           notes.fail("systemctl restart sauce-install.service")
@@ -355,13 +340,11 @@ pkgs.testers.runNixOSTest {
       with subtest("a value is closed to its owner until its publication, and a stopped run leaves nothing that the next run keeps"):
           value = "${values."hedgedoc/db-password"}"
           notes.succeed("mkdir -m 700 /run/sauce.d/999 && ln -s /run/sauce.d/999 /run/sauce.new")
-          # sauce-install compares the files that it wrote with the served ones before it publishes, so a FIFO in place of a served file holds a run there.
           fifo = "/run/sauce/sso/hedgedoc"
           notes.succeed(f"rm {fifo} && mkfifo -m 600 {fifo}")
           notes.succeed("systemctl reset-failed sauce-install.service")
           notes.succeed("systemctl restart --no-block sauce-install.service")
           staged = "/run/sauce.d/staging/next/hedgedoc/db-password"
-          # A file gets its owner after its value, so this owner means the staged file is complete.
           notes.wait_until_succeeds(f"test \"$(stat -c %U {staged})\" = postgres")
           assert read_as("postgres", "/run/sauce/hedgedoc/db-password") == value
           notes.fail(f"su -s /bin/sh postgres -c 'cat {staged}'")
@@ -462,19 +445,16 @@ pkgs.testers.runNixOSTest {
 
       with subtest("a machine with only ssh host keys opens files for the recipient of ssh-to-age and for its ssh-ed25519 line, with the second usable key"):
           host.wait_for_unit("sauce-install.service")
-          # The journal can hold back lines of a unit that just ended, so it is written out before any check of it.
           host.succeed("journalctl --sync")
           assert host.succeed("cat /run/sauce/host/for-age") == "${hostValues."host/for-age"}"
           assert host.succeed("cat /run/sauce/host/for-ssh") == "${hostValues."host/for-ssh"}"
           host.succeed("journalctl -u sauce-install.service | grep -F 'cannot use /etc/ssh/ssh_host_rsa_key, because it is a key of type ssh-rsa'")
-          # grep exits 1 for no match and 2 for an error, so only 1 passes, and -q keeps the key lines out of the log of the test.
           host.succeed("journalctl -b -o cat > /tmp/journal && test -s /tmp/journal")
           host.succeed("status=0; grep -q -e AGE-SECRET-KEY -e 'PRIVATE KEY' /tmp/journal || status=$?; test $status -eq 1")
           host.succeed("grep -h -v -e ----- /etc/ssh/ssh_host_ed25519_key /etc/ssh/other_ed25519_key /etc/ssh/ssh_host_rsa_key > /tmp/key-lines && test -s /tmp/key-lines")
           host.succeed("status=0; grep -q -F -f /tmp/key-lines /tmp/journal || status=$?; test $status -eq 1")
 
       with subtest("sauce-install runs after userborn and systemd-sysusers, so an owner that they make exists at boot"):
-          # systemd keeps an After= only for a unit that exists, and this machine runs userborn, so the unit file shows the order on systemd-sysusers.
           after = host.succeed("systemctl show -P After sauce-install.service").split()
           assert "userborn.service" in after, after
           host.succeed("systemctl cat sauce-install.service | grep '^After=' | grep -F systemd-sysusers.service")

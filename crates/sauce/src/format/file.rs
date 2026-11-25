@@ -5,22 +5,20 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD as BASE64};
 
 use super::{LARGEST_PGP_WRAP, Name, seal::Step};
 
-/// One DNS label, as `networking.hostName` of NixOS allows.
+/// NixOS host names fit in one DNS label.
 const HOST_NAME_BYTES: usize = 63;
 
-/// The 20 bytes of a version 4 key in hex, which gpg 2.4 makes.
+/// A version 4 `OpenPGP` fingerprint encodes 20 bytes as 40 hex digits.
 const FINGERPRINT_CHARS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Age(String),
-    /// In upper case hex.
     Pgp(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reader {
-    /// `admin`, or the name of a host.
     pub r#for: String,
     pub key: Key,
 }
@@ -32,7 +30,6 @@ pub struct ParseError {
 }
 
 pub struct File {
-    /// 2 when the facts have an issuer, else 1.
     pub format: u8,
     pub name: Name,
     pub commitment: [u8; 32],
@@ -105,7 +102,7 @@ impl File {
                     r#for: host.to_owned(),
                     key: Key::Pgp(fingerprint.to_owned()),
                 };
-                // One entry for each fingerprint, so that gpg gets at most one try for each fingerprint in each file.
+                // Reject duplicate fingerprints so gpg tries each fingerprint at most once per file.
                 let unique = fingerprints.insert(fingerprint);
                 lines.check((reader.is_valid() && unique).then_some(()))?;
                 let wrap = Encoded(lines.next("    wrap: ")?);
@@ -130,7 +127,6 @@ impl File {
             value,
             entries,
         };
-        // Comparing the input with the printed file leaves one spelling for each field.
         let printed = file.to_string();
         if printed != text {
             let same = printed
@@ -204,7 +200,7 @@ impl<'a> Cursor<'a> {
         let body = words.pop().and_then(|body| Encoded(body).decode());
         let stanza = body.and_then(|body| {
             let (tag, args) = words.split_first()?;
-            // Only these characters, so the line stays one plain YAML scalar.
+            // Only these characters keep the line a plain YAML scalar.
             let word = |word: &&str| {
                 !word.is_empty()
                     && word
@@ -227,12 +223,11 @@ impl Encoded<'_> {
         BASE64.decode(self.0).ok()
     }
 
-    /// 4 characters per 3 bytes, and a last group of 2 or 3 characters for 1 or 2 bytes.
     fn decoded_length(&self) -> usize {
         self.0.len() / 4 * 3 + (self.0.len() % 4).saturating_sub(1)
     }
 
-    /// The length check bounds the allocation of the decode.
+    /// Checks the length first, which bounds the allocation.
     fn sealed(&self) -> Option<Vec<u8>> {
         Step::of_sealed(self.decoded_length())?;
         self.decode()
@@ -249,7 +244,6 @@ impl Key {
 }
 
 impl Reader {
-    /// A GPG key reads only for `admin`, because a machine reads with its age key.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let alnum = u8::is_ascii_alphanumeric;
