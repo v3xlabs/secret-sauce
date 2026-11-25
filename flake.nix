@@ -580,7 +580,7 @@
                 cd ${self}
                 sauce list --manifest ${manifests} 2> "$TMPDIR/stderr" | tee $out
                 grep -F 'are not checked, because no private key of an admin is set' "$TMPDIR/stderr"
-                test "$(tail -n +2 $out | wc -l)" -eq 8
+                test "$(tail -n +2 $out | wc -l)" -eq 14
                 grep -E '^NAME +MACHINES +MADE BY +SET +EXPIRES +STATE$' $out
                 grep -E '^backup/ssh-key +backup,offsite +ssh-ed25519 +✗$' $out
                 grep -E '^ddclient/api-token +notes +set +✗$' $out
@@ -601,7 +601,7 @@
                 [[ $(grep -c '✓$' without) -eq 8 ]]
                 printf '%s\n' \
                   'NAME                       MACHINES        MADE BY               SET  EXPIRES  STATE' \
-                  'backup/ssh-key             backup,offsite  ssh-ed25519                         ✓' \
+                  'acme/cloudflare-token      notes           cloudflare-token                    ✗' \
                   | cmp - <(head -n 2 without)
                 grep -E '^ddclient/api-token +notes +set +✓$' without
 
@@ -1087,8 +1087,8 @@
                 grep -Fx '✓ Re-encrypted ddclient/api-token' preview
                 diff before <(files)
 
-                script -qec "sauce generate --manifest ${widerManifests}" /dev/null <<< y
-                script -qec "sauce generate $flags" /dev/null <<< y
+                script -qec "sauce generate --manifest ${widerManifests}" /dev/null <<< $'y\nn\nn\nn\nn'
+                script -qec "sauce generate $flags" /dev/null <<< $'y\nn\nn\nn\nn'
                 printf edited-token | sauce set ddclient/api-token $flags | grep -x '! ddclient/api-token is marked revoke: the value is the same, and a former reader knows it'
 
                 printf '%s\n' sso/hedgedoc sso/miniflux | diff - <(sauce search sso $flags)
@@ -1181,7 +1181,15 @@
                 export SAUCE_IDENTITY=example/snakeoil/admin.key
                 sauce generate $flags
                 printf token | sauce set ddclient/api-token $flags
-                sauce status $flags | grep -x '✓ Nothing needs attention.'
+                sauce status $flags > status
+                printf '%s\n' \
+                  '○ acme/cloudflare-token   unset  sauce set acme/cloudflare-token' \
+                  '○ cloudflare/admin-token  unset  sauce set cloudflare/admin-token' \
+                  '○ home-assistant/token    unset  sauce set home-assistant/token' \
+                  '○ home-assistant/url      unset  sauce set home-assistant/url' \
+                  '○ mirror/github-token     unset  sauce set mirror/github-token' \
+                  '○ telegram/bot-token      unset  sauce set telegram/bot-token' \
+                  | diff - status
 
                 file=example/secrets/hedgedoc/db-password.sauce.yaml
                 size=$(stat -c %s $file)
@@ -1219,7 +1227,7 @@
 
                 rm .sauce.lock
                 chmod a-w .
-                sauce generate $flags | grep -x 'No files changed.'
+                sauce generate $flags | grep -x '! 6 secrets have no value. Set them with:'
                 test ! -e .sauce.lock
                 chmod u+w .
 
@@ -1995,7 +2003,7 @@
                   printf '%s\n' "''${COMPREPLY[@]}"
                 }
 
-                [[ $(COMPLETE=bash sauce list --manifest ${manifests} 2> /dev/null | wc -l) -eq 9 ]]
+                [[ $(COMPLETE=bash sauce list --manifest ${manifests} 2> /dev/null | wc -l) -eq 15 ]]
 
                 [[ -z $(candidates sauce get h) ]]
                 candidates sauce get --pr | grep -x -- '--print'

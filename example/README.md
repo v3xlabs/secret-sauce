@@ -10,8 +10,10 @@ Never keep a private key in your own repository.
 ## The machines
 
 - `notes` runs HedgeDoc and Miniflux with one PostgreSQL, Kanidm for their logins, a restic backup of the database, and ddclient.
-- `backup` copies the restic folder of `notes` every day over SSH.
-- `offsite` does the same from another building, and runs `restic check` every week.
+  It also gets a certificate for `*.example.com` with a DNS challenge at Cloudflare, and sends its free disk space to Home Assistant every hour.
+- `backup` copies the restic folder of `notes` every day over SSH, and mirrors the GitHub repository `example/notes` every day.
+- `offsite` copies the same folder from another building, and runs `restic check` every week.
+  When the check fails, it sends a Telegram message.
 
 | Secret | Defined in | Read by |
 |---|---|---|
@@ -22,6 +24,10 @@ Never keep a private key in your own repository.
 | `ddclient/api-token` | `services/ddclient.nix` | `notes` |
 | `restic/password` | `services/restic.nix` | `notes`, and `offsite` through `sauce.read` in `services/restic-check.nix` |
 | `backup/ssh-key` | `services/rsync.nix` | `backup` and `offsite`, and `notes` trusts its public half in `services/openssh.nix` |
+| `acme/cloudflare-token`, `cloudflare/admin-token` | `services/acme-dns.nix` | `notes` |
+| `home-assistant/url`, `home-assistant/token` | `services/home-assistant.nix` | `notes` |
+| `mirror/github-token` | `services/mirror.nix` | `backup` |
+| `telegram/bot-token` | `services/telegram.nix` | `offsite` |
 
 Each file in `services/` is a NixOS module, and each file in `machines/` imports the modules of one machine and gives its public key.
 Two machines that import one module share its secret.
@@ -44,14 +50,20 @@ sauce list
 
 ```
 NAME                       MACHINES        MADE BY               SET  EXPIRES  STATE
+acme/cloudflare-token      notes           cloudflare-token                    ✗
 backup/ssh-key             backup,offsite  ssh-ed25519                         ✗
+cloudflare/admin-token     notes           set                                 ✗
 ddclient/api-token         notes           set                                 ✗
 hedgedoc/db-password       notes           alphanum, 40<48                     ✗
 hedgedoc/session-secret    notes           base64url, 32 B                     ✗
+home-assistant/token       notes           home-assistant-token                ✗
+home-assistant/url         notes           set                                 ✗
 kanidm/idm-admin-password  notes           alphanum, 40<48                     ✗
+mirror/github-token        backup          github-pat                          ✗
 restic/password            notes,offsite   once alphanum, 40<48                ✗
 sso/hedgedoc               notes           alphanum, 40<48                     ✗
 sso/miniflux               notes           alphanum, 40<48                     ✗
+telegram/bot-token         offsite         telegram-bot-token                  ✗
 The facts are encrypted, so expiry, changed generators and revoke are not checked, because no private key of an admin is set, in --identity, SAUCE_IDENTITY, SOPS_AGE_KEY, SOPS_AGE_KEY_FILE, SOPS_AGE_KEY_CMD or the sops key file in XDG_CONFIG_HOME or ~/.config.
 ```
 
@@ -82,13 +94,40 @@ sauce generate
 ✓ Created restic/password
 ✓ Created sso/hedgedoc
 ✓ Created sso/miniflux
+
+acme/cloudflare-token  Cloudflare token, 1 zone, Zone Read and DNS Write, 90 days
+? Create acme/cloudflare-token at api.cloudflare.com? [Y/n] n
+○ Skipped acme/cloudflare-token
+
+home-assistant/token  Home Assistant token, 3650 days
+? Set up home-assistant/token? [Y/n] n
+○ Skipped home-assistant/token
+
+mirror/github-token  fine-grained GitHub token, example, 90 days
+? Set up mirror/github-token? [Y/n] n
+○ Skipped mirror/github-token
+
+telegram/bot-token  Telegram bot token, no expiry
+? Set up telegram/bot-token? [Y/n] n
+○ Skipped telegram/bot-token
+
 ✓ 7 created
-! 1 secret has no value. Set it with:
+! 7 secrets have no value. Set them with:
+    sauce set cloudflare/admin-token
+    sauce set acme/cloudflare-token
     sauce set ddclient/api-token
+    sauce set home-assistant/url
+    sauce set home-assistant/token
+    sauce set mirror/github-token
+    sauce set telegram/bot-token
 ```
 
+On a terminal, `sauce generate` then offers to set up each token with an `issuer`, and Enter says yes.
+Answer `n` for now, and the section Issued tokens below sets them up.
+
 Each secret is encrypted for the admin keys and for the machines that read it, so this needs no private key.
-A second run reports that no files changed.
+A second run creates nothing, offers the same tokens again, and lists the secrets that still have no value.
+It prints `No files changed.` only when every secret has a value.
 When a machine starts or stops reading a secret, `sauce generate` shows the exact keys that change and asks before it writes any file.
 Re-encrypting existing files needs the private key of an admin.
 
@@ -169,14 +208,20 @@ sauce list
 
 ```
 NAME                       MACHINES        MADE BY               SET    EXPIRES  STATE
+acme/cloudflare-token      notes           cloudflare-token                      ✗
 backup/ssh-key             backup,offsite  ssh-ed25519           today           ✓
+cloudflare/admin-token     notes           set                                   ✗
 ddclient/api-token         notes           set                   today  in 172d  ✓
 hedgedoc/db-password       notes           alphanum, 40<48       today           ✓
 hedgedoc/session-secret    notes           base64url, 32 B       today           ✓
+home-assistant/token       notes           home-assistant-token                  ✗
+home-assistant/url         notes           set                                   ✗
 kanidm/idm-admin-password  notes           alphanum, 40<48       today           ✓
+mirror/github-token        backup          github-pat                            ✗
 restic/password            notes,offsite   once alphanum, 40<48  today           ✓
 sso/hedgedoc               notes           alphanum, 40<48       today           ✓
 sso/miniflux               notes           alphanum, 40<48       today           ✓
+telegram/bot-token         offsite         telegram-bot-token                    ✗
 ```
 
 See what needs attention.
@@ -186,7 +231,12 @@ sauce status
 ```
 
 ```
-✓ Nothing needs attention.
+○ acme/cloudflare-token   unset  sauce set acme/cloudflare-token
+○ cloudflare/admin-token  unset  sauce set cloudflare/admin-token
+○ home-assistant/token    unset  sauce set home-assistant/token
+○ home-assistant/url      unset  sauce set home-assistant/url
+○ mirror/github-token     unset  sauce set mirror/github-token
+○ telegram/bot-token      unset  sauce set telegram/bot-token
 ```
 
 It lists a secret with no file, a file that no machine declares, and a file whose readers differ from the declaration.
@@ -224,7 +274,9 @@ The list draws on the terminal, with no value, and narrows as you type.
   hedgedoc/session-secret    notes           generator encoding=base64url bytes=32
   kanidm/idm-admin-password  notes           generator encoding=alphanum min=40 max=48
   restic/password            notes,offsite   once encoding=alphanum min=40 max=48
+  home-assistant/token       notes           sauce set
   backup/ssh-key             backup,offsite  generator keypair=ssh-ed25519
+  home-assistant/url         notes           sauce set
 ```
 
 Enter prints the name, so `sauce get "$(sauce search)" --print` works.
@@ -331,6 +383,121 @@ Copied ddclient/api-token to the clipboard for 30 seconds. A clipboard history o
 It needs `wl-copy` or `xclip`.
 Over SSH with no display it stops with an error and puts the value nowhere.
 
+## Issued tokens
+
+A secret with an `issuer` is a token that a provider makes.
+The `type` of the issuer names the plugin, and the other keys say what the token needs.
+
+- `acme/cloudflare-token` is a `cloudflare-token`, and `sauce` makes it at Cloudflare with `cloudflare/admin-token`, a token with the API Tokens Edit permission that you set by hand.
+- `mirror/github-token` is a `github-pat`, and `sauce` prints a link to the GitHub page with the fields filled in.
+- `home-assistant/token` is a `home-assistant-token`, and its `url` is the secret `home-assistant/url`, so `sauce` asks for the address first.
+  Make it as an administrator of Home Assistant, because the service posts a state, and [`APIEntityStateView.post`](https://github.com/home-assistant/core/blob/dev/homeassistant/components/api/__init__.py) refuses any other user.
+- `telegram/bot-token` is a `telegram-bot-token`, with the steps in @BotFather.
+
+Run `sauce generate` again to set them up.
+The values here are fake, and Cloudflare gets `n` because this example has no Cloudflare account.
+
+```sh
+sauce generate
+```
+
+```
+acme/cloudflare-token  Cloudflare token, 1 zone, Zone Read and DNS Write, 90 days
+? Create acme/cloudflare-token at api.cloudflare.com? [Y/n] n
+○ Skipped acme/cloudflare-token
+
+home-assistant/token  Home Assistant token, 3650 days
+? Set up home-assistant/token? [Y/n] y
+  The address of Home Assistant, such as https://home.example.com:8123
+? home-assistant/url (required by home-assistant/token):
+✓ Saved home-assistant/url (v1)
+Manual steps:
+  1. Open https://home.example.com:8123/profile/security, the Security tab of your profile.
+  2. Under Long-lived access tokens, choose Create token, and name it home-assistant/token 2026-11-24. Home Assistant refuses a name that another of your tokens has.
+  3. The old token works until you delete it.
+  4. Copy the token. Home Assistant shows it one time only.
+? Paste token for home-assistant/token:
+✓ Saved home-assistant/token (v1, expires 2036-11-21)
+
+mirror/github-token  fine-grained GitHub token, example, 90 days
+? Set up mirror/github-token? [Y/n] y
+Manual steps:
+  1. Open https://github.com/settings/personal-access-tokens/new?name=mirror%2Fgithub-token&target_name=example&expires_in=90&contents=read
+  2. Under Repository access, choose Only select repositories, and pick notes.
+  3. Generate the token and copy it.
+? Paste token for mirror/github-token:
+→ Checking mirror/github-token at api.github.com… rejected
+error: api.github.com rejected mirror/github-token
+Nothing changed.
+○ Skipped mirror/github-token
+
+telegram/bot-token  Telegram bot token, no expiry
+? Set up telegram/bot-token? [Y/n] y
+Manual steps:
+  1. Open a chat with @BotFather at https://t.me/BotFather.
+  2. To use the token that the bot has now, send /mybots, pick the bot, and choose API Token.
+  3. To make a new bot, send /newbot and answer with its name and its username.
+  4. Replacing the token of an existing bot ends the old token. A running bot fails until the next deploy.
+  5. To replace it, send /token and pick the bot.
+  6. Copy the token that BotFather shows.
+? Paste token for telegram/bot-token:
+✓ Saved telegram/bot-token (v1)
+
+✓ 3 saved
+! 3 secrets have no value. Set them with:
+    sauce set cloudflare/admin-token
+    sauce set acme/cloudflare-token
+    sauce set mirror/github-token
+```
+
+The Home Assistant token gives its expiry itself.
+GitHub rejects the fake value, so `mirror/github-token` stays unset.
+`sauce set acme/cloudflare-token` asks for `cloudflare/admin-token` first, and then makes the token at Cloudflare.
+
+`sauce list` shows the plugin in `MADE BY`.
+These are the rows of the issued tokens and of the secrets that they refer to.
+
+```sh
+sauce list
+```
+
+```
+NAME                       MACHINES        MADE BY               SET    EXPIRES   STATE
+acme/cloudflare-token      notes           cloudflare-token                       ✗
+cloudflare/admin-token     notes           set                                    ✗
+home-assistant/token       notes           home-assistant-token  today  in 3650d  ✓
+home-assistant/url         notes           set                   today            ✓
+mirror/github-token        backup          github-pat                             ✗
+telegram/bot-token         offsite         telegram-bot-token    today            ✓
+```
+
+`sauce edit` shows the plugin in the row of the token, and it checks a new value by the shape of the token, with no network.
+
+```sh
+sauce edit 'telegram/*'
+```
+
+```yaml
+# sauce edit 'telegram/*'
+
+# telegram-bot-token  offsite
+telegram/bot-token: 123456789:AAExample-NotARealBotToken_OnlyForTheReadme
+```
+
+```
+No value changed.
+```
+
+```sh
+sauce status
+```
+
+```
+○ acme/cloudflare-token   unset  sauce set acme/cloudflare-token
+○ cloudflare/admin-token  unset  sauce set cloudflare/admin-token
+○ mirror/github-token     unset  sauce set mirror/github-token
+```
+
 ## Deploy
 
 A flake sees only the files that git tracks, so add the secrets before you build a machine.
@@ -339,16 +506,18 @@ A flake sees only the files that git tracks, so add the secrets before you build
 git add secrets
 ```
 
-Without that step, `nix build .#nixosConfigurations.backup.config.system.build.toplevel` stops at evaluation and names the secret.
+Without that step, `nix build .#nixosConfigurations.backup.config.system.build.toplevel` stops at evaluation and names each secret that it cannot see.
 
 ```
        Failed assertions:
        - sauce.secrets."backup/ssh-key" has no file at example/secrets/backup/ssh-key.sauce.yaml. Run `sauce generate`, or `sauce set backup/ssh-key` for a secret that you bring yourself, and then `git add` the file, because a flake in git does not see a file that git does not track.
+       - sauce.secrets."mirror/github-token" has no file at example/secrets/mirror/github-token.sauce.yaml. Run `sauce generate`, or `sauce set mirror/github-token` for a secret that you bring yourself, and then `git add` the file, because a flake in git does not see a file that git does not track.
        - The ‘fileSystems’ option does not specify your root file system.
        - You must set the option ‘boot.loader.grub.devices’ or 'boot.loader.grub.mirroredBoots' to make the system bootable.
 ```
 
 The last two lines are there because the machines of this example leave out their disks and boot loader.
+`mirror/github-token` has no file until you set a real token, so `backup` builds only after that.
 
 On the machine, at every activation, `sauce-install` opens each `.sauce.yaml` file of the machine with the key in `sauce.identityFile` or with a key in `sauce.age.sshKeyPaths`.
 It writes each secret to `/run/sauce/<name>`, and each template to `/run/sauce/rendered/<name>`, on a ramfs, with the owner and mode of the declaration.

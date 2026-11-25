@@ -8,9 +8,13 @@ let
   inherit (pkgs) lib;
 
   values = lib.genAttrs [
+    "acme/cloudflare-token"
+    "cloudflare/admin-token"
     "ddclient/api-token"
     "hedgedoc/db-password"
     "hedgedoc/session-secret"
+    "home-assistant/token"
+    "home-assistant/url"
     "kanidm/idm-admin-password"
     "restic/password"
     "sso/hedgedoc"
