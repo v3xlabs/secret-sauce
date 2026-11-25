@@ -2,7 +2,7 @@
 
 Secret files end in `.sauce.yaml`.
 This file says what they hold, how they are encrypted, and what they hide.
-`spec/design.md` says why.
+`docs/spec/design.md` says why.
 The code of `sauce` in `crates/sauce` and its tests define the exact bytes, such as the grammar, the limits and the layout of the associated data.
 The first line of every file is the format number, so the format can change later under a new number.
 

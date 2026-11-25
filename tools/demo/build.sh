@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rebuilds docs/demo.gif and docs/lettermark.svg of this checkout. Needs only Nix; run it from anywhere:
-#   docs/demo/build.sh
+#   tools/demo/build.sh
 # It records a real `sauce` session with VHS, draws the panels with headless chromium, composes the
 # banner with ffmpeg and shrinks it with gifsicle. Tools and fonts come from the nixpkgs that
 # flake.lock pins. Everything is made in a temporary folder that is removed at the end.

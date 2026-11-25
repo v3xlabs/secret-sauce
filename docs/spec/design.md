@@ -396,7 +396,7 @@ A value whose shape is wrong never leaves the machine.
 A provider that refuses the value stops `sauce set`, and so does a request that fails, and no file changes.
 The expiry is the first date of `--expires`, the provider, the token itself, a certificate in the value, and `days` after the `--issued` date or after today.
 The same token set again with no date from `--expires` or the provider keeps the expiry it had, also one from `sauce expire`, because the provider did not renew it.
-The facts keep the type and a digest of the declaration, as `spec/format.md` says, and the `ref` of the token when the provider names it in a reply to `make` or `check`.
+The facts keep the type and a digest of the declaration, as `docs/spec/format.md` says, and the `ref` of the token when the provider names it in a reply to `make` or `check`.
 `sauce status` names a token whose declaration changed after it was set, and a value that was set before its secret had an issuer.
 `sauce get` says which issuer the token was set for, and `sauce list` shows the type in MADE BY.
 `sauce edit` opens a secret with an issuer in the buffer and checks a new value by the shape of its token with no network, as "Editing in one buffer" says.
@@ -496,7 +496,7 @@ They print `! mattermost/url changed from v1 to v2; 127.0.0.1:8065 may not be th
 When a plugin can ask an address what answers there, `sauce set` of a secret that it reads as its `url` sends that request, unless `--no-network` is given, and the saved line says what answered, such as `✓ Saved mattermost/url (v1, Mattermost 11.10.0)`.
 The request carries the address only, and a failed one stops `sauce set` before the write.
 
-The facts of a token keep the name and the version of each `url` input at its write, as `input` in `spec/format.md`.
+The facts of a token keep the name and the version of each `url` input at its write, as `input` in `docs/spec/format.md`.
 A new credential leaves the tokens that the old one made as they are, so its version is not kept.
 When the version of a `url` input changes, `sauce status` names the token, because it may belong to the old address, and the next `sauce set` of the token clears the mark.
 A reference to another secret than the one in the facts is a changed declaration, which `sauce status` names as such, and no version of the two secrets is compared.
@@ -948,7 +948,7 @@ When a host starts or stops using a secret, `sauce generate` adjusts the readers
 The facts of a secret, such as its version and its expiry date, are encrypted too.
 
 A `.sauce.yaml` file is not a sops file, and sops and age cannot open one.
-To make up for that, `spec/format.md` describes the format and what it hides, and the repository will carry a second small decrypt tool that shares no code with `sauce`.
+To make up for that, `docs/spec/format.md` describes the format and what it hides, and the repository will carry a second small decrypt tool that shares no code with `sauce`.
 You should never depend on `sauce` alone to get your secrets back.
 
 ## Keys
@@ -1095,4 +1095,4 @@ So the buffer is a plain file in a new folder of mode 0700 under `$XDG_RUNTIME_D
 
 `sauce-install` handles templates, unit restarts and `neededForUsers` the way sops-nix does, so they behave the way people already know.
 
-`spec/format.md` comes first, before any code, and gets a security review of its own.
+`docs/spec/format.md` comes first, before any code, and gets a security review of its own.
