@@ -1,6 +1,4 @@
-//! The lines that `sauce` prints for one event each, with a mark first, as "Terminal output" in `spec/design.md` says.
-//!
-//! Results go to stdout, and questions, requests, warnings before a request and errors go to stderr.
+//! Results go to stdout; questions, requests, warnings before a request and errors go to stderr.
 
 use std::{
     collections::BTreeMap,
@@ -13,38 +11,30 @@ use sauce::format::Name;
 
 use crate::{
     color::{Color, Folders, Palette},
-    issuer::{Plugin, RequestError},
+    issuer::{Declaration, Inputs, Plugin, RequestError},
     manifest::Secret,
     spinner::Step,
 };
 
-/// The mark at the start of a line, which says how the event went.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
-    /// A green `✓`.
     Done,
-    /// A yellow `!`.
     Warning,
-    /// A red `✗`, for one failed item of a run.
     Failed,
-    /// A dim `○`, for a skipped or an unset secret.
     Skipped,
 }
 
-/// The colors of one stream, with the folder color of each declared secret.
 pub struct Paint {
     palette: Palette,
     folders: Folders,
 }
 
-/// The two streams of a command.
 pub struct Say {
     pub out: Paint,
     pub err: Paint,
 }
 
 impl Say {
-    /// The colors for a command over the declared `secrets`, so that each folder has the color that `sauce list` gives it.
     pub fn new(secrets: &BTreeMap<Name, Secret<'_>>) -> Self {
         let paint = |palette: Palette| Paint {
             palette,
@@ -68,17 +58,14 @@ impl Paint {
         self.palette.paint(color, glyph)
     }
 
-    /// A secret name, bold, with its folder in its color.
     pub fn name(&self, name: &str) -> impl fmt::Display {
         self.folders.strong(name)
     }
 
-    /// A host that a request goes to, in the color of the provider of `plugin`.
     pub fn host(&self, plugin: &dyn Plugin, host: impl fmt::Display) -> impl fmt::Display {
         self.palette.brand(Some(plugin.brand()), host)
     }
 
-    /// The type of an issuer, in the color of its plugin, or in bold for a type that this `sauce` does not know.
     pub fn brand(&self, plugin: Option<&dyn Plugin>, text: impl fmt::Display) -> impl fmt::Display {
         self.palette.brand(plugin.map(Plugin::brand), text)
     }
@@ -99,7 +86,6 @@ impl Paint {
         self.palette.link(url)
     }
 
-    /// `text` with each `https://` or `http://` address in it painted as a link.
     pub fn links(&self, text: &str) -> String {
         let mut shown = String::with_capacity(text.len());
         for (index, word) in text.split(' ').enumerate() {
@@ -117,7 +103,6 @@ impl Paint {
         shown
     }
 
-    /// `? {question} [Y/n] ` or `? {question} [y/N] `, the start of a question.
     pub fn question(&self, question: impl fmt::Display, yes: bool) -> impl fmt::Display {
         let choices = if yes { "[Y/n]" } else { "[y/N]" };
         format!(
@@ -126,11 +111,29 @@ impl Paint {
             self.palette.paint(Color::Dim, choices)
         )
     }
+
+    pub fn header(
+        &self,
+        name: &Name,
+        plugin: &dyn Plugin,
+        declaration: &Declaration,
+        inputs: &Inputs<'_>,
+    ) {
+        let description = plugin
+            .describe(name, declaration, inputs)
+            .expect("the manifest check described the declaration");
+        println!(
+            "{}  {}",
+            self.name(name.as_str()),
+            self.dim(&description.summary)
+        );
+    }
+
+    pub fn cancelled(&self) {
+        println!("{} Cancelled. Nothing was sent.", self.mark(Mark::Skipped));
+    }
 }
 
-/// A request to a provider on one line of stderr, `→ Creating x at host… `, which ends in `done`, `failed`, `refused` or `rejected` and stays on the screen.
-///
-/// The spinner is hidden while the line is open, so that it does not draw over it.
 #[must_use = "the line ends with the result of the request"]
 pub struct Request {
     palette: Palette,
@@ -138,11 +141,9 @@ pub struct Request {
 }
 
 impl Request {
-    /// Starts the line, with `what`, such as "Creating x at host", painted by the caller.
     pub fn start(paint: &Paint, what: impl fmt::Display) -> Self {
         let hidden = Step::hide();
         let mut stderr = io::stderr().lock();
-        // A terminal that cannot take the line has nothing to show.
         let _ = write!(stderr, "{} {what}… ", paint.palette.paint(Color::Bold, '→'));
         let _ = stderr.flush();
         Self {
@@ -151,7 +152,6 @@ impl Request {
         }
     }
 
-    /// Ends the line with how `result` went, as [`Request::fail`] says for an error.
     pub fn end<T>(self, result: Result<T, RequestError>) -> Result<T, RequestError> {
         match &result {
             Ok(_) => self.done(),
@@ -160,7 +160,6 @@ impl Request {
         result
     }
 
-    /// Ends the line with `refused` for a reply that says no, and with `failed` for any other error.
     pub fn fail(self, error: &RequestError) {
         match error {
             RequestError::Refused { .. } | RequestError::Status { .. } => {
@@ -174,7 +173,6 @@ impl Request {
         self.finish(Color::Green, "done");
     }
 
-    /// Ends the line for a token that the provider does not take.
     pub fn rejected(self) {
         self.finish(Color::Red, "rejected");
     }
@@ -184,7 +182,7 @@ impl Request {
     }
 }
 
-/// Asks `question` on the terminal, yes by default with `yes` and no by default without, and gives `false` with no terminal or at the end of the input.
+/// Without a terminal or at the end of the input, the answer is no.
 pub fn ask(paint: &Paint, question: impl fmt::Display, yes: bool) -> io::Result<bool> {
     let mut stderr = io::stderr().lock();
     if !(io::stdin().is_terminal() && stderr.is_terminal()) {
@@ -195,7 +193,6 @@ pub fn ask(paint: &Paint, question: impl fmt::Display, yes: bool) -> io::Result<
     answer(io::stdin().lock(), yes)
 }
 
-/// Whether one answer line says yes: an empty line is the default, and the end of the input with no line is no.
 fn answer(mut input: impl BufRead, yes: bool) -> io::Result<bool> {
     let mut line = String::new();
     if input.read_line(&mut line)? == 0 {
@@ -207,12 +204,10 @@ fn answer(mut input: impl BufRead, yes: bool) -> io::Result<bool> {
     })
 }
 
-/// Whether stdin and stderr are a terminal, where `sauce` can ask.
 pub fn terminal() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-/// Prints `error` on stderr: its first line after a red `error:`, a line that starts with `hint: ` after a dim `hint:`, and any other line dim.
 pub fn error(error: &dyn Error) {
     let palette = Palette::stderr();
     let text = error.to_string();

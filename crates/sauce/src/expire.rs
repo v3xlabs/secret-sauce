@@ -60,7 +60,6 @@ pub enum ExpireError {
     Open(#[from] OpenError),
 }
 
-/// The file is encrypted again for the declared readers, and the declared bound must still give the padding step of the stored value.
 pub fn expire(
     machines: &Machines,
     root: &Path,

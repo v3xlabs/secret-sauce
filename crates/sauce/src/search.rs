@@ -4,8 +4,7 @@ use dialoguer::{FuzzySelect, theme::ColorfulTheme};
 
 use crate::manifest::{ReadManifests, RuleError};
 
-/// The rows of the picker on screen at one time, so that a long list scrolls and leaves the command line in view.
-const ROWS: usize = 15;
+const PICKER_ROWS: usize = 15;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
@@ -19,8 +18,6 @@ pub enum SearchError {
     NoMatch(String),
 }
 
-/// Picks a secret on the terminal and prints its name, or prints every name that holds `text` with no terminal.
-///
 /// The picker draws on stderr, so `sauce get "$(sauce search)"` works.
 pub fn search(machines: &ReadManifests, text: Option<&str>) -> Result<(), SearchError> {
     let secrets = machines.secrets()?;
@@ -79,7 +76,7 @@ pub fn search(machines: &ReadManifests, text: Option<&str>) -> Result<(), Search
         .with_initial_text(text.unwrap_or_default())
         .items(&items)
         .default(0)
-        .max_length(ROWS)
+        .max_length(PICKER_ROWS)
         .report(false)
         .interact_opt()?
         .ok_or(SearchError::Cancelled)?;

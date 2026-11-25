@@ -1,5 +1,3 @@
-//! The `.sauce.yaml` files under a source root, and the files that the secrets declare, in one place for `sauce status`, `sauce remove` and the completion.
-
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
@@ -11,7 +9,6 @@ use sauce::format::{self, Name};
 
 use crate::manifest::Secret;
 
-/// The files that the secrets declare, in `root`.
 pub fn declared_files(secrets: &BTreeMap<Name, Secret<'_>>, root: &Path) -> BTreeSet<PathBuf> {
     secrets
         .values()
@@ -19,9 +16,6 @@ pub fn declared_files(secrets: &BTreeMap<Name, Secret<'_>>, root: &Path) -> BTre
         .collect()
 }
 
-/// Collects every `.sauce.yaml` file under `root`, nearest folders first, and skips hidden folders and symbolic links.
-///
-/// With `until` it stops at that time and gives the files that it found, and a caller that must answer fast uses it.
 pub fn sauce_files(
     root: &Path,
     until: Option<Instant>,
@@ -46,6 +40,7 @@ pub fn sauce_files(
                 return files;
             }
             let path = entry.path();
+            // `file_type` does not follow symbolic links.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };

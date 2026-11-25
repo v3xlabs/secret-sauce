@@ -5,12 +5,10 @@ use zeroize::Zeroizing;
 
 use crate::manifest::{Definition, Generator, Once};
 
-/// The length of an OpenSSH ed25519 private key with no comment and no passphrase, as `ssh-key` writes it.
-/// It is the bound of the key pair `ssh-ed25519`, so a new layout in `ssh-key` makes `format::write` refuse the key.
-/// `longestOf` in `nix/module.nix` has the same number, so that the evaluation refuses a `maxLength` below it.
+/// Equals `longestOf` in `nix/module.nix`.
 const ED25519_BYTES: usize = 387;
 
-/// The longest value that a `.sauce.yaml` file holds, 4 bytes short of the largest step in `spec/format.md`.
+/// 4 bytes short of the largest step in `spec/format.md`.
 pub const LARGEST: usize = 65_532;
 
 static ENCODINGS: [Encoding; 5] = [
@@ -41,34 +39,28 @@ static ENCODINGS: [Encoding; 5] = [
     },
 ];
 
-/// An encoding of values, by the name that a declaration gives as `encoding`.
 pub struct Encoding {
     name: &'static str,
     alphabet: &'static [u8],
-    /// Whether `bytes` ends the value with `=` up to a multiple of 4 characters.
     padded: bool,
 }
 
-/// How `sauce` makes the value of a secret.
 pub enum Recipe {
-    /// Text of an encoding that starts with `prefix`, with a length drawn between `min` and `max`, the prefix included.
+    /// `min` and `max` count the prefix.
     Text {
         prefix: String,
         encoding: &'static Encoding,
         min: usize,
         max: usize,
     },
-    /// Random bytes, written in an encoding after `prefix`.
     Bytes {
         prefix: String,
         encoding: &'static Encoding,
         count: usize,
     },
-    /// An OpenSSH ed25519 private key, with its public half.
     Ed25519,
 }
 
-/// A declaration that `sauce` cannot make a value for.
 #[derive(Debug, thiserror::Error)]
 pub enum RecipeError {
     #[error(
@@ -93,15 +85,12 @@ pub enum RecipeError {
     GeneratorAndOnce,
 }
 
-/// A value that `sauce` made.
 pub struct Made {
     pub value: Value,
-    /// The public half of a key pair, as one line of OpenSSH text.
     pub public: Option<String>,
 }
 
 impl Recipe {
-    /// The recipe of a declaration, or `None` for a value that `sauce set` gives.
     pub fn new(definition: &Definition) -> Result<Option<Self>, RecipeError> {
         let recipe = match (&definition.generator, &definition.once) {
             (None, None) => return Ok(None),
@@ -134,7 +123,6 @@ impl Recipe {
         Ok(Some(recipe))
     }
 
-    /// The longest value that this recipe makes, in bytes, with its prefix.
     pub fn bound(&self) -> usize {
         match self {
             Self::Text { max, .. } => *max,
@@ -234,7 +222,6 @@ impl Recipe {
         Self::encoded(encoding, *min, *max, *bytes, prefix.as_deref())
     }
 
-    /// `min` and `max` together make `Text`, and `bytes` alone makes `Bytes`.
     fn encoded(
         encoding: &str,
         min: Option<u32>,
@@ -266,7 +253,6 @@ impl Encoding {
         ENCODINGS.iter().find(|encoding| encoding.name == name)
     }
 
-    /// `bytes` needs a power of two of characters, so `alphanum` and `digits` have none.
     fn decodes(&self) -> bool {
         self.alphabet.len().is_power_of_two()
     }
@@ -275,7 +261,6 @@ impl Encoding {
         usize::try_from(self.alphabet.len().ilog2()).expect("a bit count fits in usize")
     }
 
-    /// The length of `count` bytes in this encoding.
     fn length(&self, count: usize) -> usize {
         let length = count.saturating_mul(8).div_ceil(self.bits());
         if self.padded {
@@ -285,7 +270,6 @@ impl Encoding {
         }
     }
 
-    /// `prefix` and then `bytes` in this encoding, in one allocation.
     fn encode(&self, prefix: &[u8], bytes: &[u8]) -> Vec<u8> {
         let bits = self.bits();
         let mask = self.alphabet.len() - 1;

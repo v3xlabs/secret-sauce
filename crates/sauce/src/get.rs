@@ -54,19 +54,13 @@ pub enum GetError {
     Open(#[from] OpenError),
 }
 
-/// What `sauce get` gives.
 #[derive(Clone, Copy)]
 pub enum Out {
-    /// The readers, and the facts with the key of an admin.
     Facts,
-    /// The value on stdout, and nothing else.
     Print,
-    /// The value on the clipboard.
     Copy,
 }
 
-/// Prints the note and the readers of a secret, and its facts when the key of an admin is found.
-/// With [`Out::Print`] it writes the value to stdout and nothing else, and with [`Out::Copy`] it puts the value on the clipboard.
 pub fn get(
     machines: &ReadManifests,
     root: &Path,

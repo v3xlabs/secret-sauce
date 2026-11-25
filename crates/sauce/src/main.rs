@@ -45,13 +45,13 @@ use clap_complete::{CompleteEnv, engine::ArgValueCompleter};
 use sauce::format::{self, Date, Name};
 
 use crate::{
-    color::{Color, Palette},
+    color::Palette,
     get::Out,
     identity::Admin,
     manifest::{Machines, ReadError, ReadManifests, Secret},
     set::Dates,
     spinner::Step,
-    status::{Evaluator, Expiry, FactDates, StatusError},
+    status::{Evaluator, FactDates, StatusError},
 };
 
 const HEADER: [&str; 6] = ["NAME", "MACHINES", "MADE BY", "SET", "EXPIRES", "STATE"];
@@ -257,7 +257,6 @@ struct Source {
 }
 
 impl Source {
-    /// The manifests, and the folder that the files of the secrets are relative to.
     fn load<T: From<Machines>>(
         &self,
         evaluate: fn(&Path) -> Result<T, ReadError>,
@@ -289,59 +288,38 @@ enum Mark {
     NoReader,
 }
 
-/// The `SET` and `EXPIRES` cells of a secret, and the color of its expiry.
-fn date_cells(
-    dates: Option<FactDates>,
-    today: Date,
-) -> (Cow<'static, str>, Cow<'static, str>, Option<Color>) {
-    let set = dates.as_ref().map_or(Cow::Borrowed(""), |dates| {
-        match today.days_until(dates.set) {
-            days @ ..0 => format!("{}d ago", days.unsigned_abs()).into(),
-            0 => Cow::Borrowed("today"),
-            _ => dates.set.to_string().into(),
-        }
-    });
-    let (expires, expiry_color) = match dates.and_then(|dates| dates.expiry) {
-        Some(Expiry::Expired(days)) => (format!("expired {days}d ago").into(), Some(Color::Red)),
-        Some(Expiry::Today) => (Cow::Borrowed("today"), Some(Color::Yellow)),
-        Some(Expiry::Soon(days)) => (format!("in {days}d").into(), Some(Color::Yellow)),
-        Some(Expiry::Later(days)) => (format!("in {days}d").into(), None),
-        None => (Cow::Borrowed(""), None),
-    };
-    (set, expires, expiry_color)
-}
-
-/// The state of the file of `name`, and with the key of an admin its dates.
-fn row_mark(
-    evaluator: &mut Evaluator<'_>,
-    admin: bool,
-    root: &Path,
-    name: &Name,
-    secret: &Secret<'_>,
-) -> Result<(Mark, Option<FactDates>), StatusError> {
-    let path = root.join(&secret.definition.file);
-    if !admin {
-        let mark = if path.exists() {
-            Mark::Present
-        } else {
-            Mark::Missing
-        };
-        return Ok((mark, None));
-    }
-    match format::load(&path) {
-        Ok(text) => {
-            let findings = evaluator.check(name, &text, secret);
-            let mark = if !findings.problems.is_empty() {
-                Mark::Warning
-            } else if findings.no_reader {
-                Mark::NoReader
+impl Mark {
+    fn read(
+        evaluator: &mut Evaluator<'_>,
+        admin: bool,
+        root: &Path,
+        name: &Name,
+        secret: &Secret<'_>,
+    ) -> Result<(Self, Option<FactDates>), StatusError> {
+        let path = root.join(&secret.definition.file);
+        if !admin {
+            let mark = if path.exists() {
+                Self::Present
             } else {
-                Mark::Present
+                Self::Missing
             };
-            Ok((mark, findings.dates))
+            return Ok((mark, None));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Mark::Missing, None)),
-        Err(source) => Err(StatusError::Read { path, source }),
+        match format::load(&path) {
+            Ok(text) => {
+                let findings = evaluator.check(name, &text, secret);
+                let mark = if !findings.problems.is_empty() {
+                    Self::Warning
+                } else if findings.no_reader {
+                    Self::NoReader
+                } else {
+                    Self::Present
+                };
+                Ok((mark, findings.dates))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Self::Missing, None)),
+            Err(source) => Err(StatusError::Read { path, source }),
+        }
     }
 }
 
@@ -363,8 +341,12 @@ fn list(
     let step = Step::secrets("Reading", secrets.len());
     let mut rows = Vec::new();
     for (name, secret) in &secrets {
-        let (mark, dates) = row_mark(&mut evaluator, admin.is_some(), root, name, secret)?;
-        let (set, expires, expiry_color) = date_cells(dates, today);
+        let (mark, dates) = Mark::read(&mut evaluator, admin.is_some(), root, name, secret)?;
+        let (set, expires, expiry_color) = dates
+            .as_ref()
+            .map_or((Cow::Borrowed(""), Cow::Borrowed(""), None), |dates| {
+                dates.cells(today)
+            });
         rows.push((
             [
                 Cow::Borrowed(name.as_str()),
@@ -375,7 +357,6 @@ fn list(
             ],
             mark,
             expiry_color,
-            // The type of an issuer has the color of its provider, so the tokens that a provider makes stand out.
             secret
                 .definition
                 .issuer
@@ -512,7 +493,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 set::Choices {
                     yes,
                     network: !no_network,
-                    walked: false,
+                    header_shown: false,
                 },
             )?;
             Ok(())

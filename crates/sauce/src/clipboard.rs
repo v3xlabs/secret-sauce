@@ -8,11 +8,9 @@ use std::{
 
 use sauce::format::Value;
 
-/// How long sauce offers a copied value: long enough to paste it, short enough that it is gone before the next screen share.
 pub const CLEAR_SECONDS: &str = "30";
 
-/// How long the copy program has to fail, such as for a display that does not answer, before sauce takes its silence as success.
-const START: Duration = Duration::from_millis(500);
+const FAILURE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CopyError {
@@ -35,11 +33,6 @@ pub enum CopyError {
     },
 }
 
-/// Offers a value on the clipboard of the desktop for 30 seconds.
-///
-/// `wl-copy` and `xclip` run in the foreground under `timeout`, so the clipboard is theirs until `timeout` stops them.
-/// The value goes through a pipe, never through an argument, and `wl-copy` keeps its copy of stdin in `$XDG_RUNTIME_DIR`, which is in memory.
-/// A clipboard history of the desktop keeps a copy of its own, which this cannot clear.
 pub fn copy(value: &Value) -> Result<(), CopyError> {
     let set = |name| env::var_os(name).filter(|value| !value.is_empty());
     let mut command = Command::new("timeout");
@@ -47,6 +40,7 @@ pub fn copy(value: &Value) -> Result<(), CopyError> {
     let program = if set("WAYLAND_DISPLAY").is_some() {
         let runtime = set("XDG_RUNTIME_DIR").ok_or(CopyError::NoRuntimeDir)?;
         command
+            // wl-copy spools stdin into TMPDIR, which must be in memory.
             .env("TMPDIR", runtime)
             .args([CLEAR_SECONDS, "wl-copy", "--foreground"]);
         "wl-copy"
@@ -56,7 +50,9 @@ pub fn copy(value: &Value) -> Result<(), CopyError> {
     } else {
         return Err(CopyError::NoDisplay);
     };
-    if !installed(program) {
+    let installed = env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|folder| folder.join(program).is_file()));
+    if !installed {
         return Err(CopyError::Missing(program));
     }
     let start = |source| CopyError::Start { program, source };
@@ -72,14 +68,9 @@ pub fn copy(value: &Value) -> Result<(), CopyError> {
         .expect("stdin is piped")
         .write_all(value.expose())
         .map_err(start)?;
-    thread::sleep(START);
+    thread::sleep(FAILURE_WINDOW);
     match child.try_wait().map_err(start)? {
         Some(status) => Err(CopyError::Failed { program, status }),
         None => Ok(()),
     }
-}
-
-fn installed(program: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|folder| folder.join(program).is_file()))
 }

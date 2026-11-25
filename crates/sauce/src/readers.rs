@@ -1,8 +1,6 @@
-//! The readers that secrets gain and lose, and how `generate` and `set` show them before they ask to write.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io::{self, Write as _},
 };
 
@@ -10,13 +8,11 @@ use sauce::format::{Key, Name, Reader};
 
 use crate::color::{Color, Folders, Palette};
 
-/// The readers that a secret gains and loses, from the readers of its file to the declared ones.
 pub struct ReaderChange<'a> {
     gained: Vec<&'a Reader>,
     lost: Vec<Reader>,
 }
 
-/// One key and one kind of change; a key that is both an admin and a machine has one group for both roles.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Group<'a> {
     key: &'a str,
@@ -43,7 +39,6 @@ impl<'a> ReaderChange<'a> {
         self.gained.is_empty() && self.lost.is_empty()
     }
 
-    /// Whether a reader of the file is not declared, so that it knows the value that the file holds.
     pub fn loses(&self) -> bool {
         !self.lost.is_empty()
     }
@@ -59,9 +54,22 @@ impl<'a> Group<'a> {
     }
 }
 
-/// Prints every reader that changes, each key once with the tree of the secrets that it gets or loses.
-///
-/// `declared` are all declared secrets in name order, the rows of `sauce list`, so each folder has the color that `list` gives it.
+impl fmt::Display for Group<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.pgp {
+            return write!(out, "(age) {}", self.key);
+        }
+        out.write_str("(gpg) ")?;
+        for (index, character) in self.key.chars().enumerate() {
+            if index > 0 && index % 4 == 0 {
+                out.write_str(if index == 20 { "  " } else { " " })?;
+            }
+            out.write_char(character)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn print<'a, 'b: 'a>(
     changes: impl IntoIterator<Item = (&'a Name, &'a ReaderChange<'b>)>,
     declared: impl IntoIterator<Item = &'a Name>,
@@ -73,7 +81,6 @@ pub fn print<'a, 'b: 'a>(
         .write_all(render(changes, palette, &folders).as_bytes())
 }
 
-/// The text of [`print`]: a header for each key and kind of change, with the key in full, and the names of its secrets below it.
 fn render<'a, 'b: 'a>(
     changes: impl IntoIterator<Item = (&'a Name, &'a ReaderChange<'b>)>,
     palette: Palette,
@@ -89,7 +96,6 @@ fn render<'a, 'b: 'a>(
             names.push(name);
         }
     }
-    // The order of the display: admins first, then machines by name, then keys, and gets before loses.
     let mut groups: Vec<_> = groups
         .into_iter()
         .map(|(group, (roles, mut names))| {
@@ -99,7 +105,6 @@ fn render<'a, 'b: 'a>(
                 .into_iter()
                 .chain(roles.into_iter().filter(|role| *role != "admin"))
                 .collect();
-            // A file can list one age key twice, which is still one secret for that key.
             names.sort_unstable();
             names.dedup();
             (!admin, roles, group, names)
@@ -110,18 +115,13 @@ fn render<'a, 'b: 'a>(
     let mut text =
         String::from("These readers change. A key that gets access learns a value that exists:\n");
     for (_, roles, group, names) in &groups {
-        let (kind, key) = if group.pgp {
-            ("gpg", spaced(group.key))
-        } else {
-            ("age", group.key.to_owned())
-        };
         let (verb, color) = if group.loses {
             ("loses", Color::Red)
         } else {
             ("gets", Color::Yellow)
         };
         let change = palette.paint(color, format!("{verb} {}", names.len()));
-        writeln!(text, "  {} ({kind}) {key}  {change}", roles.join(", "))
+        writeln!(text, "  {} {group}  {change}", roles.join(", "))
             .expect("a string takes any text");
         for (index, name) in names.iter().enumerate() {
             let branch = if index + 1 == names.len() {
@@ -132,18 +132,6 @@ fn render<'a, 'b: 'a>(
             writeln!(text, "    {branch} {}", folders.name(name.as_str()))
                 .expect("a string takes any text");
         }
-    }
-    text
-}
-
-/// A GPG fingerprint in the ten groups of four that `gpg` prints, with a wider gap in the middle, so that it reads against a known fingerprint.
-fn spaced(fingerprint: &str) -> String {
-    let mut text = String::with_capacity(fingerprint.len() + fingerprint.len() / 4 + 1);
-    for (index, character) in fingerprint.chars().enumerate() {
-        if index > 0 && index % 4 == 0 {
-            text.push_str(if index == 20 { "  " } else { " " });
-        }
-        text.push(character);
     }
     text
 }
@@ -168,9 +156,7 @@ mod tests {
             "admin",
             Key::Pgp("716C1889C8EBE5C434C106C4C3575672485E2CEC".to_owned()),
         );
-        // A machine whose name sorts before `admin`, so only the rule puts admins first.
         let alpha = reader("alpha", Key::Age("age1alpha".to_owned()));
-        // A file can list one age key twice.
         let lost_twice = [alpha.clone(), alpha.clone(), admin.clone()];
         let only_admin = [admin.clone()];
         let only_alpha = [alpha.clone()];
@@ -179,7 +165,6 @@ mod tests {
             .iter()
             .map(|name| name.parse().unwrap())
             .collect();
-        // The loss of `alpha` comes before its gain in the input.
         let changes = [
             ReaderChange::new(&lost_twice, &only_admin),
             ReaderChange::new(&only_alpha, &both),

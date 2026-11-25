@@ -6,7 +6,7 @@ use std::{
 };
 
 use sauce::format::{
-    self, Date, Facts, InputVersion, Issuer, IssuerReferenceError, Name, NameError, Reader, Value,
+    self, Date, Facts, InputVersion, IssuerReferenceError, Name, NameError, Reader, Value,
 };
 
 use crate::{
@@ -14,8 +14,7 @@ use crate::{
     credential, gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
-        self, Address, Check, Credential, Declaration, Inputs, Made, Plugin, Redeemed,
-        RequestError, Role,
+        self, Address, Check, Declaration, Inputs, Made, Plugin, Redeemed, RequestError, Role,
         input::{self, Input, InputError},
     },
     make::{Recipe, RecipeError},
@@ -136,16 +135,13 @@ pub enum SetError {
     Open(#[from] OpenError),
 }
 
-/// A `sauce set` that failed, and the files of its chain that it saved before the failure.
 #[derive(Debug)]
 pub struct Stopped {
     pub error: Box<SetError>,
-    /// The files that the run saved, as the manifests name them.
     pub saved: Vec<String>,
 }
 
 impl SetError {
-    /// Whether the user refused a choice, or gave a value that sauce or the provider refused, which skips the secret in the walk of `sauce generate`.
     pub fn refused(&self) -> bool {
         matches!(
             self,
@@ -158,13 +154,38 @@ impl SetError {
         )
     }
 
-    /// Whether the error comes before `sauce set` writes the file of its secret: a refusal, or a request that failed before sauce had a value.
     fn unwritten(&self) -> bool {
         self.refused()
             || matches!(
                 self,
                 Self::Check { .. } | Self::Make { .. } | Self::Redeem { .. }
             )
+    }
+
+    fn with_orphan(self, name: &Name, made: Option<&Orphan>) -> Self {
+        match made {
+            Some(Orphan {
+                host,
+                reference: Some(reference),
+                ..
+            }) => Self::Unrecorded {
+                name: name.clone(),
+                host: host.clone(),
+                reference: reference.clone(),
+                source: Box::new(self),
+            },
+            Some(Orphan {
+                host,
+                reference: None,
+                page,
+            }) => Self::UnrecordedWithoutRef {
+                name: name.clone(),
+                host: host.clone(),
+                page: page.unwrap_or("the website of the provider"),
+                source: Box::new(self),
+            },
+            None => self,
+        }
     }
 }
 
@@ -205,47 +226,35 @@ impl fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-/// What the caller of `sauce set` decided before it runs.
 #[derive(Clone, Copy)]
 pub struct Choices {
-    /// Approve a change of readers with no question.
     pub yes: bool,
-    /// Whether a provider may get a request.
     pub network: bool,
-    /// Whether `sauce generate` printed the header line of the secret already.
-    pub walked: bool,
+    pub header_shown: bool,
 }
 
-/// The dates that a provider gives with a value.
 #[derive(Clone, Copy)]
 pub struct Dates {
     pub issued: Option<Date>,
     pub expires: Option<Date>,
 }
 
-/// A token that the provider made in this run and that no file records yet.
 struct Orphan {
     host: String,
-    /// What finds the token at the provider, which some providers give no reply for.
     reference: Option<String>,
-    /// The page where a person deletes such a token, when the plugin names it.
     page: Option<&'static str>,
 }
 
-/// A value for a secret, and what its provider said about the token.
 struct Token {
     value: Value,
-    /// The day that the provider made the token, when `sauce` had it made.
     issued: Option<Date>,
     expires: Option<Date>,
     reference: Option<String>,
-    /// What a check of the value found, such as "Mattermost 11.10.0" for an address.
     found: Option<String>,
-    /// The lock that was taken before the provider made the token, which holds until its file is written.
+    /// Taken before the provider made the token, and held until its file is written.
     lock: Option<Lock>,
 }
 
-/// The file that a `sauce set` writes, in the checkout at `root`, and the text that it read there, `None` for no file.
 struct Target<'a> {
     root: &'a Path,
     path: &'a Path,
@@ -253,7 +262,6 @@ struct Target<'a> {
 }
 
 impl Token {
-    /// A value that no provider made or checked.
     fn plain(value: Value) -> Self {
         Self {
             value,
@@ -265,12 +273,10 @@ impl Token {
         }
     }
 
-    /// Whether the provider made the token in this run, rather than a person pasting it.
     fn is_made(&self) -> bool {
         self.issued.is_some()
     }
 
-    /// The token that the provider made in this run, which exists at the provider whether or not the file takes it, with what finds it there.
     fn made(&self, plugin: Option<&dyn Plugin>, inputs: &Inputs<'_>) -> Option<Orphan> {
         if !self.is_made() {
             return None;
@@ -285,7 +291,6 @@ impl Token {
 }
 
 impl From<Made> for Token {
-    /// A token that the provider made in this run, today.
     fn from(made: Made) -> Self {
         Self {
             value: made.value,
@@ -299,7 +304,7 @@ impl From<Made> for Token {
 }
 
 impl From<Redeemed> for Token {
-    /// A token that the provider made in this run, today, from the code of a link, with the expiry that the provider reports, or none when it reports none or the read failed.
+    /// The expiry is the one reported after the redeem, because the person can change it on the page.
     fn from(redeemed: Redeemed) -> Self {
         Self {
             value: redeemed.value,
@@ -317,15 +322,28 @@ impl<'a> Target<'a> {
         Self { root, path, read }
     }
 
-    /// Takes the lock of the checkout and checks under it that the file is the one that was read, before a provider makes a token for it.
     fn lock(&self) -> Result<Lock, SetError> {
         let lock = publish::lock(self.root)?;
         lock.check(self.path, self.read)?;
         Ok(lock)
     }
+
+    fn save(&self, lock: Option<Lock>, text: String) -> Result<(), SetError> {
+        let lock = match lock {
+            Some(lock) => lock,
+            None => publish::lock(self.root)?,
+        };
+        let update = Update {
+            path: self.path,
+            read: self.read,
+            text,
+            public: None,
+        };
+        lock.publish(&[update])?;
+        Ok(())
+    }
 }
 
-/// One `sauce set`, which writes the secrets that the named secret needs and that have no value before it.
 struct Run<'a> {
     secrets: &'a BTreeMap<Name, Secret<'a>>,
     root: &'a Path,
@@ -335,14 +353,11 @@ struct Run<'a> {
     network: bool,
     say: Say,
     admin: Option<Admin>,
-    /// The value and the version of each secret that this run wrote or opened, so that a secret that needs it later in the run does not open it again.
     known: BTreeMap<Name, (Value, u32)>,
-    /// The files that this run saved, as the manifests name them.
     written: &'a mut Vec<String>,
 }
 
 impl Run<'_> {
-    /// Writes a new value of `name`, which `required_by` needs when it is a dependency, after a header line that says what the token is when `header`.
     fn write(
         &mut self,
         name: &Name,
@@ -396,18 +411,23 @@ impl Run<'_> {
         let made = token.made(issuer.map(|(plugin, _)| plugin), &inputs);
         let value = token.value;
         let found = token.found;
-        let unrecorded = |source| unrecorded(name, made.as_ref(), source);
+        let unrecorded = |source: SetError| source.with_orphan(name, made.as_ref());
 
-        // A former reader knows the old value, so a reader that goes marks it revoke, and only a new value clears `revoke`.
+        // A former reader knows the old value, so only a new value clears `revoke`.
         let lost = reader_change.is_some_and(|change| change.loses());
         let same = old
             .as_ref()
             .is_some_and(|((old_value, _), _)| old_value.expose() == value.expose());
         let revoke = same && old.as_ref().is_some_and(|((_, old), _)| old.revoke || lost);
-        // The same token keeps the ref it had when the provider named none this time.
+        // A ref names a token at the address of its record, so the same token keeps it only while its inputs are the recorded ones.
         let reference = token.reference.as_deref().or_else(|| {
             let ((_, old), _) = old.as_ref().filter(|_| same)?;
-            kept_reference(old.issuer.as_ref()?, &versions)
+            let recorded = old.issuer.as_ref()?;
+            let mut now = versions.clone();
+            now.sort_by(|a, b| a.key().cmp(b.key()));
+            (recorded.inputs() == now.as_slice())
+                .then(|| recorded.reference())
+                .flatten()
         });
         let facts = Facts {
             version: old.as_ref().map_or(1, |((_, old), _)| old.version + 1),
@@ -441,7 +461,7 @@ impl Run<'_> {
         let step = Step::show(format!("Encrypting {name}…"));
         let text = format::write(name, &value, &facts, bound, &secret.readers, gpg::wrap)
             .map_err(|source| unrecorded(source.into()))?;
-        save(&target, token.lock, text).map_err(unrecorded)?;
+        target.save(token.lock, text).map_err(unrecorded)?;
         drop(step);
         self.saved(name, &facts, found);
         self.known.insert(name.clone(), (value, facts.version));
@@ -450,7 +470,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Prints that `name` was saved, with its version, its expiry and what a check of the value found.
     fn saved(&self, name: &Name, facts: &Facts, found: Option<String>) {
         let out = &self.say.out;
         let mut details = vec![format!("v{}", facts.version)];
@@ -471,7 +490,6 @@ impl Run<'_> {
         }
     }
 
-    /// Prints on a terminal the name of `name` and what its token is, with the values of the secrets that it refers to.
     fn header(
         &self,
         name: &Name,
@@ -481,16 +499,11 @@ impl Run<'_> {
         let Some((plugin, declaration)) = issuer.filter(|_| self.terminal) else {
             return;
         };
-        header(
-            &self.say,
-            name,
-            plugin,
-            declaration,
-            &self.inputs(references),
-        );
+        self.say
+            .out
+            .header(name, plugin, declaration, &self.inputs(references));
     }
 
-    /// The values of the secrets of `references`, which [`Run::open_all`] opened.
     fn inputs(&self, references: &[Input]) -> Inputs<'_> {
         references
             .iter()
@@ -498,10 +511,9 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Asks whether the value of `name` may be encrypted for its declared readers, unless `--yes` approves it.
     fn approve(&self, name: &Name, change: &ReaderChange) -> Result<(), SetError> {
         let secret = &self.secrets[name];
-        // The terminal shows the declared readers, so they are checked before they are printed.
+        // The declared readers are checked before the terminal shows them.
         format::validate_readers(&secret.readers)?;
         readers::print([(name, change)], self.secrets.keys()).map_err(SetError::Prompt)?;
         if !self.yes
@@ -513,7 +525,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Opens each secret of `references` that this run did not write or open yet, which `name` needs, and checks each by its role before a plugin sees it.
     fn open_all(&mut self, name: &Name, references: &[Input]) -> Result<(), SetError> {
         let (secrets, root) = (self.secrets, self.root);
         for reference in references {
@@ -533,7 +544,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The value, the facts and the readers of `text`, the file of `name`.
     fn stored(
         &mut self,
         name: &Name,
@@ -546,7 +556,6 @@ impl Run<'_> {
         Ok((opened, readers))
     }
 
-    /// The versions of the secrets of `references` that the facts of the token keep.
     fn versions(&self, references: &[Input]) -> Vec<InputVersion> {
         references
             .iter()
@@ -558,7 +567,6 @@ impl Run<'_> {
             .collect()
     }
 
-    /// The value of `name`: on a terminal made by its provider with a credential or a link, else read and checked by its shape, then on a terminal by its provider.
     fn token(
         &self,
         name: &Name,
@@ -586,7 +594,7 @@ impl Run<'_> {
             && let Some(token) = self.offer(name, plugin, declaration, inputs, target)?
         {
             self.inspect(name, &token.value).map_err(|source| {
-                unrecorded(name, token.made(Some(plugin), inputs).as_ref(), source)
+                source.with_orphan(name, token.made(Some(plugin), inputs).as_ref())
             })?;
             return Ok(token);
         }
@@ -598,7 +606,6 @@ impl Run<'_> {
         self.check_provider(name, plugin, value, inputs)
     }
 
-    /// Reads the value of `name` from a hidden prompt on a terminal, else from stdin, after the note of the secret.
     fn read(
         &self,
         name: &Name,
@@ -606,7 +613,12 @@ impl Run<'_> {
         required_by: Option<&Name>,
     ) -> Result<Value, SetError> {
         if !self.terminal {
-            return read_stdin(bound).map_err(SetError::Value);
+            let mut bytes = Vec::with_capacity(bound + 1);
+            io::stdin()
+                .take(u64::try_from(bound + 1).expect("a bound fits in u64"))
+                .read_to_end(&mut bytes)
+                .map_err(SetError::Value)?;
+            return Ok(Value::from(bytes));
         }
         let err = &self.say.err;
         let secret = &self.secrets[name];
@@ -630,7 +642,6 @@ impl Run<'_> {
             .map_err(SetError::Value)
     }
 
-    /// Prints on a terminal how to make the token of `name` by hand, right before the prompt that takes it.
     fn steps(
         &self,
         name: &Name,
@@ -651,7 +662,6 @@ impl Run<'_> {
         }
     }
 
-    /// Asks the address in `value` what answers there, for each plugin that reads `name` as its `url`, and gives the last answer, such as "Mattermost 11.10.0".
     fn check_url(&self, name: &Name, value: &Value) -> Result<Option<String>, SetError> {
         let err = &self.say.err;
         let mut found = None;
@@ -683,7 +693,6 @@ impl Run<'_> {
         Ok(found)
     }
 
-    /// Asks the provider on a terminal with the network whether it takes the value, and keeps the expiry and the ref that the provider says.
     fn check_provider(
         &self,
         name: &Name,
@@ -737,9 +746,6 @@ impl Run<'_> {
         }
     }
 
-    /// Makes the token of `name` with a credential, and after Enter or no credential with a link from the provider; `None` when the plugin has neither or the user takes neither.
-    ///
-    /// The token holds the lock of the checkout, which was taken after the questions and before the provider made it, until its file is written.
     fn offer(
         &self,
         name: &Name,
@@ -765,7 +771,6 @@ impl Run<'_> {
             }))
     }
 
-    /// Makes the token with the credential that the declaration names, or else asks for one, under the lock of the checkout; `None` when the user gives no credential.
     fn offer_make(
         &self,
         name: &Name,
@@ -782,7 +787,6 @@ impl Run<'_> {
         let credential = if let Some(credential) = credential::declared(plugin, inputs) {
             credential
         } else {
-            // Enter leads to the next step of `offer`, which is the link when the plugin has one.
             let skip = if plugin.links() {
                 "Enter for the link"
             } else {
@@ -813,17 +817,20 @@ impl Run<'_> {
                     .is_none()
                     .then(|| plugin.credential())
                     .flatten();
-                SetError::Make {
-                    hint: make_hint(name, pasted.as_ref(), &source),
-                    source,
-                }
+                let hint = match (pasted, source.cause()) {
+                    (
+                        Some(credential),
+                        RequestError::Refused { .. } | RequestError::Status { .. },
+                    ) => format!(
+                        "the {} must be {}; run sauce set {name} again",
+                        credential.label, credential.kind
+                    ),
+                    _ => format!("run sauce set {name} again to make it by hand"),
+                };
+                SetError::Make { hint, source }
             })
     }
 
-    /// Asks whether the provider makes the token with a link, prints the link, asks for the code that its page shows, and redeems it; `None` when the plugin has no link or the user declines or gives no code.
-    ///
-    /// The expiry of the token is the one that the provider reports for it after the redeem, and not the one that the link asked for, because the person can change it on the page.
-    /// A token that a code gave names no `ref` when the provider gives no hash in its replies, and then no later `update` or `revoke` can find it.
     fn offer_link(
         &self,
         name: &Name,
@@ -892,7 +899,6 @@ impl Run<'_> {
         Ok(Some((redeemed, lock)))
     }
 
-    /// Refuses a value of `name` that is empty, or that [`check_value`] refuses.
     fn inspect(&self, name: &Name, value: &Value) -> Result<(), SetError> {
         if value.expose().is_empty() {
             return Err(SetError::Empty);
@@ -900,25 +906,81 @@ impl Run<'_> {
         check_value(self.secrets, name, value)
     }
 
-    /// The key of the admin, found once for the run, so that gpg asks at most once.
+    /// Found once, so that gpg asks at most once.
     fn admin(&mut self) -> Result<&Admin, IdentityError> {
         if self.admin.is_none() {
             self.admin = Some(Admin::find(self.identity)?);
         }
         Ok(self.admin.as_ref().expect("the admin was found above"))
     }
+
+    fn chain(
+        machines: &Machines,
+        root: &Path,
+        name: &str,
+        dates: Dates,
+        identity: Option<&Path>,
+        choices: Choices,
+        saved: &mut Vec<String>,
+    ) -> Result<(), SetError> {
+        let name = name.parse::<Name>()?;
+        let secrets = machines.secrets()?;
+        if !secrets.contains_key(&name) {
+            return Err(SetError::NotDeclared(name));
+        }
+        let terminal = say::terminal();
+        let mut missing = Vec::new();
+        for dependency in input::dependencies(&secrets, &name) {
+            let path = secrets[dependency].path(dependency, root)?;
+            let exists = path
+                .try_exists()
+                .map_err(|source| SetError::Read { path, source })?;
+            if !exists {
+                missing.push(dependency);
+            }
+        }
+        if let Some(dependency) = missing.first()
+            && !terminal
+        {
+            return Err(SetError::Missing {
+                name,
+                dependency: (*dependency).clone(),
+            });
+        }
+
+        let mut run = Run {
+            secrets: &secrets,
+            root,
+            identity,
+            yes: choices.yes,
+            terminal,
+            network: choices.network,
+            say: Say::new(&secrets),
+            admin: None,
+            known: BTreeMap::new(),
+            written: saved,
+        };
+        let no_dates = Dates {
+            issued: None,
+            expires: None,
+        };
+        for (index, dependency) in missing.iter().enumerate() {
+            let required_by = missing[index + 1..]
+                .iter()
+                .copied()
+                .chain([&name])
+                .find(|needer| {
+                    secrets[*needer]
+                        .inputs
+                        .iter()
+                        .any(|input| input.secret == **dependency)
+                });
+            run.write(dependency, no_dates, required_by, true)?;
+        }
+        run.write(&name, dates, None, !choices.header_shown)
+    }
 }
 
-/// Writes a value from stdin, or from a hidden prompt on a terminal, for the readers that the machines declare.
-///
-/// A new file needs no private key.
-/// A file that exists needs the key of an admin, so that the new value keeps the facts of the old one.
-/// When its readers are not the declared ones, the change needs `yes` or an answer on the terminal.
-/// A secret with an issuer shows how to make the token on a terminal, and takes only a value of the shape its plugin knows.
-/// On a terminal with `network`, its provider makes the token or checks the value, and the expiry that the provider gives comes after `dates` only.
-/// On a terminal, the secrets that its issuer refers to and that have no value come first, each after the secrets that it refers to.
-///
-/// It gives the files that it saved, also when it fails after some of them.
 pub fn set(
     machines: &Machines,
     root: &Path,
@@ -928,7 +990,7 @@ pub fn set(
     choices: Choices,
 ) -> Result<Vec<String>, Stopped> {
     let mut saved = Vec::new();
-    match chain(machines, root, name, dates, identity, choices, &mut saved) {
+    match Run::chain(machines, root, name, dates, identity, choices, &mut saved) {
         Ok(()) => Ok(saved),
         Err(error) => Err(Stopped {
             error: Box::new(error),
@@ -937,109 +999,6 @@ pub fn set(
     }
 }
 
-/// [`set`], which adds each file that it saves to `saved`.
-fn chain(
-    machines: &Machines,
-    root: &Path,
-    name: &str,
-    dates: Dates,
-    identity: Option<&Path>,
-    choices: Choices,
-    saved: &mut Vec<String>,
-) -> Result<(), SetError> {
-    let name = name.parse::<Name>()?;
-    let secrets = machines.secrets()?;
-    if !secrets.contains_key(&name) {
-        return Err(SetError::NotDeclared(name));
-    }
-    let terminal = say::terminal();
-    let mut missing = Vec::new();
-    for dependency in input::dependencies(&secrets, &name) {
-        let path = secrets[dependency].path(dependency, root)?;
-        let exists = path
-            .try_exists()
-            .map_err(|source| SetError::Read { path, source })?;
-        if !exists {
-            missing.push(dependency);
-        }
-    }
-    if let Some(dependency) = missing.first()
-        && !terminal
-    {
-        return Err(SetError::Missing {
-            name,
-            dependency: (*dependency).clone(),
-        });
-    }
-
-    let mut run = Run {
-        secrets: &secrets,
-        root,
-        identity,
-        yes: choices.yes,
-        terminal,
-        network: choices.network,
-        say: Say::new(&secrets),
-        admin: None,
-        known: BTreeMap::new(),
-        written: saved,
-    };
-    let no_dates = Dates {
-        issued: None,
-        expires: None,
-    };
-    for (index, dependency) in missing.iter().enumerate() {
-        // The secret that needs `dependency` is the first after it in the chain that refers to it.
-        let required_by = missing[index + 1..]
-            .iter()
-            .copied()
-            .chain([&name])
-            .find(|needer| refers_to(&secrets, needer, dependency));
-        run.write(dependency, no_dates, required_by, true)?;
-    }
-    run.write(&name, dates, None, !choices.walked)
-}
-
-/// The hint of a failed make: a refused credential that the user pasted must be the one that the plugin names, and else the hand path is left.
-fn make_hint(name: &Name, credential: Option<&Credential>, source: &RequestError) -> String {
-    match (credential, source.cause()) {
-        (Some(credential), RequestError::Refused { .. } | RequestError::Status { .. }) => format!(
-            "the {} must be {}; run sauce set {name} again",
-            credential.label, credential.kind
-        ),
-        _ => format!("run sauce set {name} again to make it by hand"),
-    }
-}
-
-/// Whether the issuer declaration of `name` refers to `dependency`.
-fn refers_to(secrets: &BTreeMap<Name, Secret<'_>>, name: &Name, dependency: &Name) -> bool {
-    secrets[name]
-        .inputs
-        .iter()
-        .any(|input| input.secret == *dependency)
-}
-
-/// Prints the line that names `name` and what its token is: `name  Cloudflare token, 1 zone, DNS Write, 90 days`.
-pub fn header(
-    say: &Say,
-    name: &Name,
-    plugin: &dyn Plugin,
-    declaration: &Declaration,
-    inputs: &Inputs<'_>,
-) {
-    let description = plugin
-        .describe(name, declaration, inputs)
-        .expect("the manifest check described the declaration");
-    println!(
-        "{}  {}",
-        say.out.name(name.as_str()),
-        say.out.dim(&description.summary)
-    );
-}
-
-/// Refuses a value of `name` that does not start with the prefix of its declaration, whose shape a secret that refers to it does not take, or whose shape is not a token of its issuer, with no network.
-///
-/// `sauce set` and `sauce edit` check a new value with it.
 pub fn check_value(
     secrets: &BTreeMap<Name, Secret<'_>>,
     name: &Name,
@@ -1066,67 +1025,12 @@ pub fn check_value(
     Ok(())
 }
 
-/// Puts `text` in place of the file of `target` under `lock`, or under a new lock, which writes nothing when the file no longer holds the text that was read.
-fn save(target: &Target<'_>, lock: Option<Lock>, text: String) -> Result<(), SetError> {
-    let lock = match lock {
-        Some(lock) => lock,
-        None => publish::lock(target.root)?,
-    };
-    let update = Update {
-        path: target.path,
-        read: target.read,
-        text,
-        public: None,
-    };
-    lock.publish(&[update])?;
-    Ok(())
-}
-
-/// `source`, which names the token that the provider made for `name`, because no file records that token.
-///
-/// A token that has a ref is named by it, and one that has none is named by the label that it was made with, which is `name`, and by the page where it is deleted.
-fn unrecorded(name: &Name, made: Option<&Orphan>, source: SetError) -> SetError {
-    match made {
-        Some(Orphan {
-            host,
-            reference: Some(reference),
-            ..
-        }) => SetError::Unrecorded {
-            name: name.clone(),
-            host: host.clone(),
-            reference: reference.clone(),
-            source: Box::new(source),
-        },
-        Some(Orphan {
-            host,
-            reference: None,
-            page,
-        }) => SetError::UnrecordedWithoutRef {
-            name: name.clone(),
-            host: host.clone(),
-            page: page.unwrap_or("the website of the provider"),
-            source: Box::new(source),
-        },
-        None => source,
-    }
-}
-
-/// The `ref` of `record` when the inputs `now` are the ones that it kept, because a ref names a token at the address of its record.
-fn kept_reference<'a>(record: &'a Issuer, now: &[InputVersion]) -> Option<&'a str> {
-    let mut now = now.to_vec();
-    now.sort_by(|a, b| a.key().cmp(b.key()));
-    (record.inputs() == now.as_slice())
-        .then(|| record.reference())
-        .flatten()
-}
-
-/// The issuer fact of a value set for `declaration`, with `reference` as its `ref` and the versions of its inputs.
 fn record(
     name: &Name,
     declaration: &Declaration,
     reference: Option<&str>,
     versions: Vec<InputVersion>,
-) -> Result<Issuer, SetError> {
+) -> Result<format::Issuer, SetError> {
     declaration
         .record(reference)
         .map(|issuer| issuer.with_inputs(versions))
@@ -1137,9 +1041,7 @@ fn record(
         })
 }
 
-/// The expiry of a new value: the date of `--expires` or of the provider, else the `stored` expiry of the same token, because the provider did not renew it, else the date that the value holds, else the lifetime from the declaration.
-///
-/// A token that the provider `made` in this run has the date that the provider reports or none, never the lifetime from the declaration, because the provider decides the date, and a person can change it on the page of a link.
+/// The provider decides the date of a token it made, never the declared lifetime.
 fn expiry(
     given: Option<Date>,
     same_token: bool,
@@ -1160,21 +1062,11 @@ fn expiry(
     held().or_else(lifetime)
 }
 
-/// Reads a value from stdin.
-fn read_stdin(bound: usize) -> io::Result<Value> {
-    // One byte more than the bound is enough for `format::write` to refuse the value.
-    let mut bytes = Vec::with_capacity(bound + 1);
-    io::stdin()
-        .take(u64::try_from(bound + 1).expect("a bound fits in u64"))
-        .read_to_end(&mut bytes)?;
-    Ok(Value::from(bytes))
-}
-
 #[cfg(test)]
 mod tests {
     use sauce::format::{Date, Name};
 
-    use super::{Orphan, SetError, expiry, unrecorded};
+    use super::{Orphan, SetError, expiry};
 
     fn date(text: &str) -> Date {
         text.parse().unwrap()
@@ -1219,7 +1111,7 @@ mod tests {
             page: Some("https://openrouter.ai/settings/keys"),
         };
 
-        let error = unrecorded(&name, Some(&orphan), SetError::Empty);
+        let error = SetError::Empty.with_orphan(&name, Some(&orphan));
 
         assert!(
             matches!(
@@ -1242,7 +1134,7 @@ mod tests {
             page: None,
         };
 
-        let error = unrecorded(&name, Some(&orphan), SetError::Empty);
+        let error = SetError::Empty.with_orphan(&name, Some(&orphan));
 
         assert!(
             matches!(
@@ -1256,7 +1148,7 @@ mod tests {
             "{error:?}"
         );
         assert!(matches!(
-            unrecorded(&name, None, SetError::Empty),
+            SetError::Empty.with_orphan(&name, None),
             SetError::Empty
         ));
     }

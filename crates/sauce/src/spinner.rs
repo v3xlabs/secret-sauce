@@ -1,9 +1,3 @@
-//! A one-line spinner on stderr that names the step that sauce waits for.
-//!
-//! It draws only when stdout and stderr are terminals and `TERM` is not `dumb`, and only after [`DELAY`], so a fast command shows nothing.
-//! A pipe on stdout, such as `sauce list | less`, never gets a frame over its screen.
-//! A [`Step`] shows its text until it is dropped, so the line is gone before the code after the step prints a result, an error or a prompt.
-
 use std::{
     env,
     io::{self, IsTerminal as _, Write as _},
@@ -13,19 +7,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a command runs before the first frame, so that a command that ends at once leaves the terminal as it was.
-/// The animation thread wakes this often, so a step that starts between two frames shows after about this long.
 const DELAY: Duration = Duration::from_millis(20);
 
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// How long one frame stays, which makes the spinner turn about twelve times in a second.
 const INTERVAL: Duration = Duration::from_millis(80);
 
-/// Moves the cursor to the start of the line and erases the line.
 const ERASE: &str = "\r\x1b[2K";
 
-/// Turns autowrap off around a frame, because a frame wider than the terminal would wrap, and [`ERASE`] clears only the last row.
+/// A frame wider than the terminal would wrap, and [`ERASE`] clears only the last row.
 const NO_WRAP: &str = "\x1b[?7l";
 const WRAP: &str = "\x1b[?7h";
 
@@ -40,31 +30,25 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 
 struct Line {
     text: Option<String>,
-    /// When the first step started, which is about when the command started.
     started: Option<Instant>,
-    /// When the frame on the terminal was drawn, and `None` while the terminal shows no frame.
     drawn: Option<Instant>,
     frame: usize,
 }
 
-/// The text on the line while the value lives, and the text from before it when the value drops.
 #[must_use = "the step ends when the value drops"]
 pub struct Step {
     previous: Option<String>,
 }
 
 impl Step {
-    /// Shows `text` on the line.
     pub fn show(text: impl Into<String>) -> Self {
         Self::replace(Some(text.into()))
     }
 
-    /// Erases the line until the value drops, for a prompt or a program that writes to the terminal.
     pub fn hide() -> Self {
         Self::replace(None)
     }
 
-    /// Shows `{verb} {count} secrets…`, such as `Reading 8 secrets…`.
     pub fn secrets(verb: &str, count: usize) -> Self {
         let noun = if count == 1 { "secret" } else { "secrets" };
         Self::show(format!("{verb} {count} {noun}…"))
@@ -72,21 +56,32 @@ impl Step {
 
     fn replace(text: Option<String>) -> Self {
         ANIMATION.call_once(|| {
-            if enabled() {
-                thread::spawn(animate);
+            let enabled = io::stdout().is_terminal()
+                && io::stderr().is_terminal()
+                && env::var_os("TERM").is_none_or(|term| term != "dumb");
+            if enabled {
+                thread::spawn(|| {
+                    loop {
+                        thread::sleep(DELAY);
+                        Line::lock().tick();
+                    }
+                });
             }
         });
         Self {
-            previous: lock().replace(text),
+            previous: Line::lock().replace(text),
         }
     }
 }
 
 impl Line {
+    fn lock() -> MutexGuard<'static, Line> {
+        LINE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn draw(&mut self) {
         let Some(text) = &self.text else { return };
         let frame = FRAMES[self.frame % FRAMES.len()];
-        // A terminal that cannot take a frame has nothing to show and nothing to clean.
         let _ = io::stderr().write_all(format!("{ERASE}{NO_WRAP}{frame} {text}{WRAP}").as_bytes());
         self.drawn = Some(Instant::now());
     }
@@ -117,24 +112,6 @@ impl Line {
 
 impl Drop for Step {
     fn drop(&mut self) {
-        lock().replace(self.previous.take());
+        Line::lock().replace(self.previous.take());
     }
-}
-
-fn animate() {
-    loop {
-        thread::sleep(DELAY);
-        lock().tick();
-    }
-}
-
-fn enabled() -> bool {
-    io::stdout().is_terminal()
-        && io::stderr().is_terminal()
-        && env::var_os("TERM").is_none_or(|term| term != "dumb")
-}
-
-fn lock() -> MutexGuard<'static, Line> {
-    // The line holds no invariant that a panic in the animation could break.
-    LINE.lock().unwrap_or_else(PoisonError::into_inner)
 }

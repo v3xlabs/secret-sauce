@@ -7,7 +7,7 @@ use sauce::format::{self, Date, Facts, IssuerReferenceError, Name, NameError, Va
 
 use crate::{
     address,
-    credential::{self, Resolved},
+    credential::Resolved,
     gpg,
     identity::{Admin, IdentityError, OpenError},
     issuer::{
@@ -80,7 +80,6 @@ pub enum UpdateError {
         #[source]
         source: RequestError,
     },
-    /// The update request failed after the provider may have taken it, which changes the settings of the token and keeps its value.
     #[error(
         "cannot update {name}: {source}\nThe settings of the token of {name} may have changed; check it at {page}."
     )]
@@ -120,7 +119,6 @@ pub enum UpdateError {
     Open(#[from] OpenError),
 }
 
-/// One secret file with an issuer, opened for an update.
 struct Opened<'a> {
     name: Name,
     secret: &'a Secret<'a>,
@@ -132,7 +130,6 @@ struct Opened<'a> {
 }
 
 impl UpdateError {
-    /// The error for a record with no `ref`, with the reason and the page that the plugin gives when `sauce set` cannot help.
     fn unreferenced(name: &Name, plugin: &dyn Plugin) -> Self {
         match plugin.no_reference() {
             Some(NoReference { reason, page }) => Self::Unreferenced {
@@ -144,7 +141,6 @@ impl UpdateError {
         }
     }
 
-    /// The error for a failed update request of `name` at `host`, which says that nothing changed only when `source` shows it.
     fn request(name: &Name, plugin: &dyn Plugin, host: &str, source: RequestError) -> Self {
         if source.changed_nothing() {
             return Self::Request {
@@ -161,7 +157,6 @@ impl UpdateError {
 }
 
 impl Opened<'_> {
-    /// Refuses a file that `write` cannot rewrite as it is: readers other than the declared ones, or another padding step.
     fn writable(&self) -> Result<(), UpdateError> {
         let (_, readers) = format::look(&self.text).map_err(|source| UpdateError::Parse {
             path: self.path.clone(),
@@ -189,7 +184,6 @@ impl Opened<'_> {
         Ok(())
     }
 
-    /// The file that holds the same value and version with `facts`, after [`Opened::writable`] passed.
     fn seal(&self, facts: &Facts) -> Result<String, UpdateError> {
         let _step = Step::show(format!("Encrypting {}…", self.name));
         Ok(format::write(
@@ -202,7 +196,6 @@ impl Opened<'_> {
         )?)
     }
 
-    /// Writes the same value and version with `facts` under `lock`, after [`Opened::writable`] passed, unless the file changed since `sauce update` opened it.
     fn write(&self, lock: &Lock, facts: &Facts) -> Result<(), UpdateError> {
         let update = Update {
             path: &self.path,
@@ -214,10 +207,6 @@ impl Opened<'_> {
         Ok(())
     }
 
-    /// Changes the token that `reference` finds at the provider of `plugin` to `declaration`, and then writes the new record.
-    ///
-    /// The command names the secret, so it asks no question, unless the address of the token changed since it was set.
-    /// With `renew` the token expires `days` from now, and its record takes today as `issued`.
     fn apply(
         &self,
         say: &Say,
@@ -240,15 +229,14 @@ impl Opened<'_> {
         {
             return Err(address::Refused::new(name, &moved, host).into());
         }
-        let resolved =
-            credential::resolve(err, plugin, &inputs, &host, "Update", "", "Enter to cancel")
-                .map_err(UpdateError::Prompt)?;
+        let resolved = Resolved::new(err, plugin, &inputs, &host, "Update", "", "Enter to cancel")
+            .map_err(UpdateError::Prompt)?;
         let credential = match &resolved {
             Resolved::Declared(credential) => *credential,
             Resolved::Asked(credential) => credential,
             Resolved::NoTerminal => return Err(UpdateError::NoCredential(host)),
             Resolved::Cancelled => {
-                credential::cancelled(&say.out);
+                say.out.cancelled();
                 return Ok(());
             }
         };
@@ -260,7 +248,7 @@ impl Opened<'_> {
                 reference: reference.to_owned(),
                 source,
             })?;
-        // Everything that can fail here fails before the provider changes the token, and the lock holds from the check of the file to its write.
+        // The check and the trial seal run under the lock before the request, so only the write can fail after the provider accepted.
         let lock = publish::lock(self.root)?;
         lock.check(&self.path, Some(&self.text))?;
         self.seal(&Facts {
@@ -293,7 +281,13 @@ impl Opened<'_> {
                 name: name.clone(),
                 host: host.clone(),
                 reference: reference.to_owned(),
-                change: change(renew, expires),
+                change: match (renew, expires) {
+                    (true, Some(expires)) => {
+                        format!("the current declaration, with the new expiry {expires}")
+                    }
+                    (true, None) => String::from("the current declaration, with no expiry"),
+                    (false, _) => String::from("the current declaration, with the expiry it had"),
+                },
                 source: Box::new(source),
             })?;
         let out = &say.out;
@@ -307,7 +301,6 @@ impl Opened<'_> {
         Ok(())
     }
 
-    /// Records `declaration` for a value that has no record, such as one from `sauce import`, after a yes on the terminal.
     fn adopt(
         &self,
         say: &Say,
@@ -351,10 +344,6 @@ impl Opened<'_> {
     }
 }
 
-/// Brings the token of `name` to its declaration, by the plan of its plugin, and keeps the value and the version.
-///
-/// With `dry_run` it prints the plan, sends nothing and writes nothing.
-/// A token with no record of its declaration gets one after a yes on the terminal.
 pub fn update(
     machines: &Machines,
     root: &Path,
@@ -453,15 +442,6 @@ pub fn update(
     opened.apply(&say, plugin, declaration, reference, &inputs, renew)
 }
 
-/// What `sauce update` changed at the provider, for an error after the change.
-fn change(renew: bool, expires: Option<Date>) -> String {
-    match (renew, expires) {
-        (true, Some(expires)) => format!("the current declaration, with the new expiry {expires}"),
-        (true, None) => String::from("the current declaration, with no expiry"),
-        (false, _) => String::from("the current declaration, with the expiry it had"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path};
@@ -490,7 +470,6 @@ mod tests {
         }
     }
 
-    /// Runs `sauce update` of a secret whose file records `old`, with no `ref`, and whose declaration is now `new`, with no terminal to ask for a credential.
     fn update_with_no_ref(
         old: serde_json::Value,
         new: &serde_json::Value,
