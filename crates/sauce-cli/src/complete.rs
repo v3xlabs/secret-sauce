@@ -8,10 +8,12 @@ use std::{
 
 use clap_complete::engine::CompletionCandidate;
 use sauce::{
-    files::{declared_files, sauce_files},
     format,
-    manifest::source_root,
-    manifest_cache,
+    manifest::{
+        cache,
+        files::{declared_files, sauce_files},
+        source_root,
+    },
 };
 
 const BASH_COMPLETION_TYPE: &str = "_CLAP_COMPLETE_COMP_TYPE";
@@ -55,10 +57,10 @@ fn candidates(current: &OsStr, patterns: bool, leftovers: bool) -> Vec<Completio
         return Vec::new();
     };
     let root = source_root(&flake);
-    let saved = manifest_cache::saved(&flake);
+    let saved = cache::saved(&flake);
     let secrets = saved
         .as_ref()
-        .map_or_else(BTreeMap::new, manifest_cache::Saved::secrets);
+        .map_or_else(BTreeMap::new, cache::Saved::secrets);
     let started = Instant::now();
     let until = started + SEARCH_BUDGET;
     let mut files = sauce_files(root, Some(started + SEARCH_BUDGET * 3 / 4), &mut Vec::new());

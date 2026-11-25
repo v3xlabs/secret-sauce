@@ -1,32 +1,33 @@
-mod address;
-mod buffer;
-mod check;
-mod clipboard;
-mod color;
+mod command {
+    pub mod check;
+    pub mod edit;
+    pub mod expire;
+    pub mod generate;
+    pub mod get;
+    pub mod import;
+    pub mod list;
+    pub mod remove;
+    pub mod revoke;
+    pub mod rotate;
+    pub mod search;
+    pub mod set;
+    pub mod status;
+    pub mod update;
+}
 mod complete;
-mod credential;
-mod edit;
-mod expire;
-mod generate;
-mod get;
-mod import;
-mod readers;
-mod remove;
-mod revoke;
-mod rotate;
-mod say;
-mod search;
-mod set;
-mod spinner;
-mod status;
-mod update;
+mod terminal {
+    pub mod address;
+    pub mod clipboard;
+    pub mod color;
+    pub mod credential;
+    pub mod readers;
+    pub mod say;
+    pub mod spinner;
+}
 
 use std::{
-    borrow::Cow,
     error::Error,
-    fmt::Write as _,
     fs,
-    io::{self, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -34,22 +35,21 @@ use std::{
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use clap_complete::{CompleteEnv, engine::ArgValueCompleter};
 use sauce::{
-    format::{self, Date, Name},
-    identity::Admin,
-    issuer,
-    manifest::{self, Machines, ReadError, ReadManifests, Secret},
-    manifest_cache,
-    progress::{self, Step},
+    format::Date,
+    manifest::{self, Machines, ReadError, ReadManifests, cache},
+    progress,
 };
 
 use crate::{
-    color::Palette,
-    get::Out,
-    set::Dates,
-    status::{Evaluator, FactDates, StatusError},
+    command::{
+        check, edit, expire, generate,
+        get::{self, Out},
+        import, list, remove, revoke, rotate, search,
+        set::{self, Dates},
+        status, update,
+    },
+    terminal::{say, spinner},
 };
-
-const HEADER: [&str; 6] = ["NAME", "MACHINES", "MADE BY", "SET", "EXPIRES", "STATE"];
 
 /// Keeps the secrets of NixOS machines in git.
 #[derive(Parser)]
@@ -268,154 +268,12 @@ impl Source {
     }
 
     fn load_read(&self) -> Result<(ReadManifests, PathBuf), ReadError> {
-        let (manifests, root) = self.load(manifest_cache::load)?;
+        let (manifests, root) = self.load(cache::load)?;
         if let Some(failures) = manifests.failures() {
             eprintln!("warning: incomplete manifest\n{failures}");
         }
         Ok((manifests, root))
     }
-}
-
-enum Mark {
-    Present,
-    Missing,
-    Warning,
-    NoReader,
-}
-
-impl Mark {
-    fn read(
-        evaluator: &mut Evaluator<'_>,
-        admin: bool,
-        root: &Path,
-        name: &Name,
-        secret: &Secret<'_>,
-    ) -> Result<(Self, Option<FactDates>), StatusError> {
-        let path = root.join(&secret.definition.file);
-        if !admin {
-            let mark = if path.exists() {
-                Self::Present
-            } else {
-                Self::Missing
-            };
-            return Ok((mark, None));
-        }
-        match format::load(&path) {
-            Ok(text) => {
-                let findings = evaluator.check(name, &text, secret);
-                let mark = if !findings.problems.is_empty() {
-                    Self::Warning
-                } else if findings.no_reader {
-                    Self::NoReader
-                } else {
-                    Self::Present
-                };
-                Ok((mark, findings.dates))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Self::Missing, None)),
-            Err(source) => Err(StatusError::Read { path, source }),
-        }
-    }
-}
-
-fn list(
-    machines: &ReadManifests,
-    root: &Path,
-    identity: Option<&Path>,
-) -> Result<(), Box<dyn Error>> {
-    let secrets = machines.secrets()?;
-    let admin = Admin::find_age(identity)?;
-    let today = Date::today();
-    let mut evaluator = Evaluator::new(
-        admin.as_ref(),
-        &secrets,
-        root,
-        machines.failures().is_some(),
-        today,
-    );
-    let step = Step::secrets("Reading", secrets.len());
-    let mut rows = Vec::new();
-    for (name, secret) in &secrets {
-        let (mark, dates) = Mark::read(&mut evaluator, admin.is_some(), root, name, secret)?;
-        let (set, expires, expiry_color) = dates
-            .as_ref()
-            .map_or((Cow::Borrowed(""), Cow::Borrowed(""), None), |dates| {
-                dates.cells(today)
-            });
-        rows.push((
-            [
-                Cow::Borrowed(name.as_str()),
-                Cow::Owned(secret.machines.join(",")),
-                Cow::Owned(secret.definition.made_by()),
-                set,
-                expires,
-            ],
-            mark,
-            expiry_color,
-            secret
-                .definition
-                .issuer
-                .as_ref()
-                .map(|declaration| issuer::find(&declaration.r#type)),
-        ));
-    }
-    drop(step);
-
-    let mut widths = [0; 5];
-    for (width, cell) in widths.iter_mut().zip(HEADER) {
-        *width = cell.len();
-    }
-    for (cells, ..) in &rows {
-        for (width, cell) in widths.iter_mut().zip(cells) {
-            *width = (*width).max(cell.len());
-        }
-    }
-    let palette = Palette::stdout();
-    let out = say::Say::new(&secrets).out;
-    let mut text = String::new();
-    let [
-        name_width,
-        machines_width,
-        made_by_width,
-        set_width,
-        expires_width,
-    ] = widths;
-    let [name, machines, made_by, set, expires, state] = HEADER;
-    writeln!(
-        text,
-        "{name:name_width$}  {machines:machines_width$}  {made_by:made_by_width$}  {set:set_width$}  {expires:expires_width$}  {state}"
-    )?;
-    for ([name, machines, made_by, set, expires], mark, expiry_color, issuer) in rows {
-        let sign = match mark {
-            Mark::Present => say::Mark::Done,
-            Mark::NoReader if evaluator.all_inaccessible() => say::Mark::Done,
-            Mark::Warning | Mark::NoReader => say::Mark::Warning,
-            Mark::Missing => say::Mark::Failed,
-        };
-        let name_padding = name_width - name.len();
-        let made_by_padding = made_by_width - made_by.len();
-        let made_by = match issuer {
-            Some(plugin) => out.brand(plugin, &made_by).to_string(),
-            None => made_by.into_owned(),
-        };
-        write!(
-            text,
-            "{}{:name_padding$}  {machines:machines_width$}  {made_by}{:made_by_padding$}  {set:set_width$}  ",
-            out.name(&name),
-            "",
-            ""
-        )?;
-        let padding = expires_width - expires.len();
-        if let Some(expiry_color) = expiry_color {
-            write!(text, "{}", palette.paint(expiry_color, expires))?;
-        } else {
-            text.push_str(&expires);
-        }
-        writeln!(text, "{:padding$}  {}", "", out.mark(sign))?;
-    }
-    io::stdout().write_all(text.as_bytes())?;
-    evaluator.finish();
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -448,7 +306,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     match command {
         Command::List { source, identity } => {
             let (machines, root) = source.load_read()?;
-            list(&machines, &root, identity.file.as_deref())?;
+            list::list(&machines, &root, identity.file.as_deref())?;
             return Ok(manifest_exit(&machines));
         }
         Command::Generate {

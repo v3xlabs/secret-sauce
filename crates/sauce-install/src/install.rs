@@ -6,7 +6,7 @@ use std::process::Command;
 
 use age::x25519;
 use sauce::format::{self, Name, NameError, Opener, ReadError};
-use sauce::ssh::{self, KeyError};
+use sauce::identity::ssh::{self, KeyError};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 

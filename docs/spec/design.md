@@ -348,9 +348,9 @@ Every other key belongs to the plugin, and `sauce` passes it on as JSON, so a ne
 The evaluation refuses `issuer` next to `generator` or `once`, because `sauce` does not make the value.
 
 A plugin is a type that implements the `Plugin` trait in `crates/sauce/src/issuer/mod.rs`, with one entry in the list of built-in plugins in that file.
-A small plugin is one file, such as `github_pat.rs`.
-Cloudflare and OpenRouter have three, `<name>.rs` for the plugin, `<name>_api.rs` for the requests and replies of the provider, and `<name>_settings.rs` for the keys of the declaration.
-The HTTP client, the references between secrets, and the reply types are shared modules in the same folder.
+A small plugin is one file in `crates/sauce/src/issuer/plugins/`, such as `github_pat.rs`.
+Cloudflare and OpenRouter have a folder each with three files, `mod.rs` for the plugin, `api.rs` for the requests and replies of the provider, and `settings.rs` for the keys of the declaration.
+The HTTP client, the references between secrets, and the reply types are shared modules in `issuer/`.
 `type`, `brand`, `describe` and `inspect` have no default.
 Every other hook has one for a plugin that does not support it: a query answers `None` or an empty list, and `plan` says that the token needs a new one.
 A hook that makes a request panics by default, because `sauce` calls it only after the matching query says that the plugin supports it, except `can_roll` and `roll`, which say that the provider cannot roll.

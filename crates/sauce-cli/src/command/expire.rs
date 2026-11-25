@@ -1,0 +1,131 @@
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+use sauce::{
+    format::{self, Date, Facts, Name, NameError},
+    identity::{Admin, IdentityError, OpenError, gpg},
+    manifest::{
+        FolderError, Machines, RuleError,
+        recipe::{Recipe, RecipeError},
+    },
+    progress::Step,
+    publish::{self, PublishError, Update},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExpireError {
+    #[error(transparent)]
+    Name(#[from] NameError),
+    #[error(transparent)]
+    Rule(#[from] RuleError),
+    #[error("no machine declares secret {0}")]
+    NotDeclared(Name),
+    #[error("secret {name}: {source}")]
+    Recipe {
+        name: Name,
+        #[source]
+        source: RecipeError,
+    },
+    #[error(transparent)]
+    Folder(#[from] FolderError),
+    #[error("{0} has no file yet, and `sauce set {0}` or `sauce generate` makes it")]
+    Missing(Name),
+    #[error("cannot read {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{} is not a .sauce.yaml file: {source}", path.display())]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: format::ParseError,
+    },
+    #[error("readers of {0} differ from the declaration; run `sauce generate` first")]
+    Readers(Name),
+    #[error(
+        "the value of {0} has another padding step than its declaration; run `sauce generate` first"
+    )]
+    Padding(Name),
+    #[error(transparent)]
+    Encrypt(#[from] format::WriteError),
+    #[error(transparent)]
+    Publish(#[from] PublishError),
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error(transparent)]
+    Open(#[from] OpenError),
+}
+
+pub fn expire(
+    machines: &Machines,
+    root: &Path,
+    name: &str,
+    expires: Option<Date>,
+    identity: Option<&Path>,
+) -> Result<(), ExpireError> {
+    let name = name.parse::<Name>()?;
+    let secrets = machines.secrets()?;
+    let secret = secrets
+        .get(&name)
+        .ok_or_else(|| ExpireError::NotDeclared(name.clone()))?;
+    let recipe = Recipe::new(secret.definition).map_err(|source| ExpireError::Recipe {
+        name: name.clone(),
+        source,
+    })?;
+    let bound = secret.definition.bound(recipe.as_ref());
+    let path = secret.path(&name, root)?;
+    let text = format::load(&path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            ExpireError::Missing(name.clone())
+        } else {
+            ExpireError::Read {
+                path: path.clone(),
+                source,
+            }
+        }
+    })?;
+    let (_, readers) = format::look(&text).map_err(|source| ExpireError::Parse {
+        path: path.clone(),
+        source,
+    })?;
+    let declared = readers.iter().all(|reader| secret.readers.contains(reader))
+        && secret.readers.iter().all(|reader| readers.contains(reader));
+    if !declared {
+        return Err(ExpireError::Readers(name));
+    }
+
+    if !format::has_step(&text, bound).map_err(|source| ExpireError::Parse {
+        path: path.clone(),
+        source,
+    })? {
+        return Err(ExpireError::Padding(name));
+    }
+
+    let (value, old) = {
+        let _step = Step::show(format!("Opening {name}…"));
+        Admin::find(identity)?.open(&text, &name)?
+    };
+    if old.expires == expires {
+        println!("{name} did not change");
+        return Ok(());
+    }
+    let facts = Facts { expires, ..old };
+    let step = Step::show(format!("Encrypting {name}…"));
+    let update = Update {
+        path: &path,
+        read: Some(&text),
+        text: format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?,
+        public: None,
+    };
+    publish::publish(root, &[update])?;
+    drop(step);
+    match expires {
+        Some(date) => println!("{name} expires on {date}"),
+        None => println!("{name} has no expiry date"),
+    }
+    Ok(())
+}

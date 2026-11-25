@@ -1,0 +1,475 @@
+pub mod gpg;
+pub mod ssh;
+
+use std::{
+    cell::OnceCell,
+    env,
+    ffi::OsString,
+    fmt, fs,
+    io::{self, BufRead, BufReader, Read as _},
+    os::unix::ffi::OsStringExt as _,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+};
+
+use age::IdentityFile;
+use zeroize::Zeroizing;
+
+use crate::format::{self, Facts, Key, Name, Opener, ReadError, Value};
+use gpg::{GpgError, SecretKeys};
+
+const KEY_VARIABLE: &str = "SOPS_AGE_KEY";
+const KEY_COMMAND: &str = "SOPS_AGE_KEY_CMD";
+
+const COMMAND_OUTPUT_LIMIT: usize = 1 << 16;
+
+const SOPS_KEYS: &str = "sops/age/keys.txt";
+
+pub struct Admin {
+    age: Option<AgeKeys>,
+    gpg: Option<OnceCell<SecretKeys>>,
+}
+
+struct AgeKeys {
+    from: KeySource,
+    identities: Vec<Box<dyn age::Identity + Send + Sync>>,
+}
+
+/// Named in errors, never with the key text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    File(PathBuf),
+    Variable,
+    Command,
+}
+
+impl fmt::Display for KeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "the age identity file {}", path.display()),
+            Self::Variable => f.write_str(KEY_VARIABLE),
+            Self::Command => f.write_str(KEY_COMMAND),
+        }
+    }
+}
+
+impl KeySource {
+    fn with_text<T>(
+        self,
+        value: OsString,
+        read: impl FnOnce(&str) -> Result<T, IdentityError>,
+    ) -> Result<T, IdentityError> {
+        // Stays in `Zeroizing` while checked, even when not UTF-8.
+        let bytes = Zeroizing::new(value.into_vec());
+        let text = std::str::from_utf8(&bytes).map_err(|_ignored| IdentityError::Read {
+            from: self,
+            source: io::Error::new(io::ErrorKind::InvalidData, "the value is not UTF-8"),
+        })?;
+        read(text)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    #[error(
+        "no private key of an admin is set, in --identity, SAUCE_IDENTITY, SOPS_AGE_KEY, SOPS_AGE_KEY_FILE, SOPS_AGE_KEY_CMD or the sops key file in XDG_CONFIG_HOME or ~/.config"
+    )]
+    Missing,
+    #[error("{from} holds no key")]
+    NoKeys { from: KeySource },
+    #[error("cannot read {from}: {source}")]
+    Read {
+        from: KeySource,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{from} is not valid: {source}")]
+    Invalid {
+        from: KeySource,
+        #[source]
+        source: age::DecryptError,
+    },
+    #[error("{KEY_COMMAND} exited with {0}")]
+    CommandExit(ExitStatus),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("no key in {from}{} is a reader of {name}", if *gpg { " and no secret key of gpg" } else { "" })]
+    NotAReader {
+        from: KeySource,
+        name: Name,
+        gpg: bool,
+    },
+    #[error(
+        "{}, and no secret key of gpg is a reader of {name}",
+        IdentityError::Missing
+    )]
+    NoKey { name: Name },
+    #[error("cannot list the secret keys of gpg: {0}")]
+    Gpg(#[from] GpgError),
+    #[error("cannot open {name}: {source}")]
+    Read {
+        name: Name,
+        #[source]
+        source: format::ReadError,
+    },
+}
+
+impl Admin {
+    pub fn find(identity: Option<&Path>) -> Result<Self, IdentityError> {
+        Ok(Self {
+            age: AgeKeys::find(identity)?,
+            gpg: Some(OnceCell::new()),
+        })
+    }
+
+    /// Never starts gpg, which would make a card prompt for each file.
+    pub fn find_age(identity: Option<&Path>) -> Result<Option<Self>, IdentityError> {
+        Ok(AgeKeys::find(identity)?.map(|age| Self {
+            age: Some(age),
+            gpg: None,
+        }))
+    }
+
+    pub fn open(&self, text: &str, name: &Name) -> Result<(Value, Facts), OpenError> {
+        self.first_reader(text, name, |opener| format::read(text, name, opener))
+    }
+
+    fn first_reader<T>(
+        &self,
+        text: &str,
+        name: &Name,
+        read: impl Fn(Opener<'_>) -> Result<T, ReadError>,
+    ) -> Result<T, OpenError> {
+        let opened = |result: Result<T, ReadError>| {
+            result.map_err(|source| OpenError::Read {
+                name: name.clone(),
+                source,
+            })
+        };
+        let mut failed = None;
+        for identity in self.age.iter().flat_map(|age| &age.identities) {
+            match read(Opener::Age(identity.as_ref())) {
+                Err(ReadError::NotAReader) => {}
+                Err(error) if error.is_wrap_failure() => {
+                    failed.get_or_insert(error);
+                }
+                result => return opened(result),
+            }
+        }
+        if let Some(gpg) = self.gpg.as_ref().filter(|_| {
+            format::look(text).is_ok_and(|(_, readers)| {
+                readers
+                    .iter()
+                    .any(|reader| matches!(reader.key, Key::Pgp(_)))
+            })
+        }) {
+            let keys = if let Some(keys) = gpg.get() {
+                keys
+            } else {
+                let found = SecretKeys::find()?;
+                gpg.get_or_init(|| found)
+            };
+            let unwrap = |fingerprint: &str, wrap: &[u8]| {
+                keys.unwrap(fingerprint, wrap)
+                    .map(|unwrapped| unwrapped.map_err(io::Error::other))
+            };
+            match read(Opener::Pgp(&unwrap)) {
+                Err(ReadError::NotAReader) => {}
+                Err(error) if error.is_wrap_failure() => {
+                    failed.get_or_insert(error);
+                }
+                result => return opened(result),
+            }
+        }
+        if let Some(error) = failed {
+            return opened(Err(error));
+        }
+        Err(match &self.age {
+            Some(age) => OpenError::NotAReader {
+                from: age.from.clone(),
+                name: name.clone(),
+                gpg: self.gpg.is_some(),
+            },
+            None => OpenError::NoKey { name: name.clone() },
+        })
+    }
+}
+
+impl AgeKeys {
+    /// In the order that sops reads them, after `--identity` and `SAUCE_IDENTITY`.
+    fn find(identity: Option<&Path>) -> Result<Option<Self>, IdentityError> {
+        if let Some(file) = identity {
+            return Self::from_file(file.to_owned()).map(Some);
+        }
+        if let Some(keys) = env::var_os(KEY_VARIABLE).filter(|keys| !keys.is_empty()) {
+            return KeySource::Variable
+                .with_text(keys, Self::from_variable)
+                .map(Some);
+        }
+        if let Some(file) = env::var_os("SOPS_AGE_KEY_FILE") {
+            return Self::from_file(file.into()).map(Some);
+        }
+        if let Some(command) = env::var_os(KEY_COMMAND).filter(|command| !command.is_empty()) {
+            return KeySource::Command
+                .with_text(command, Self::from_command)
+                .map(Some);
+        }
+        match default_file(env::var_os("XDG_CONFIG_HOME"), env::var_os("HOME"))? {
+            Some(file) => Self::from_file(file).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn from_file(file: PathBuf) -> Result<Self, IdentityError> {
+        let input = fs::File::open(&file)
+            .map(BufReader::new)
+            .map_err(|source| IdentityError::Read {
+                from: KeySource::File(file.clone()),
+                source,
+            })?;
+        Self::parse(KeySource::File(file), input)
+    }
+
+    fn from_variable(keys: &str) -> Result<Self, IdentityError> {
+        // Sized to never grow, so no copy of a key is left in freed memory.
+        let mut lines = Zeroizing::new(String::with_capacity(keys.len() + 1));
+        for line in keys.lines().filter(|line| !line.starts_with('#')) {
+            for word in line.split_whitespace() {
+                // sops reads each word as a key, so a word that starts a comment for age is no key.
+                if word.starts_with('#') {
+                    return Err(IdentityError::Read {
+                        from: KeySource::Variable,
+                        source: io::Error::new(io::ErrorKind::InvalidData, "a word is not a key"),
+                    });
+                }
+                lines.push_str(word);
+                lines.push('\n');
+            }
+        }
+        Self::parse(KeySource::Variable, lines.as_bytes())
+    }
+
+    fn from_command(command: &str) -> Result<Self, IdentityError> {
+        let read = |source| IdentityError::Read {
+            from: KeySource::Command,
+            source,
+        };
+        let words = split_command(command)
+            .map_err(|message| read(io::Error::new(io::ErrorKind::InvalidInput, message)))?;
+        let Some((program, args)) = words.split_first() else {
+            return Err(read(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the command is empty",
+            )));
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(read)?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .expect("stdout of the key command is piped");
+        // One buffer, so a regrow never leaves a copy of a key in freed memory.
+        let mut keys = Zeroizing::new(vec![0; COMMAND_OUTPUT_LIMIT + 1]);
+        let mut filled = 0;
+        while filled < keys.len() {
+            match stdout.read(&mut keys[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(read(error)),
+            }
+        }
+        if filled > COMMAND_OUTPUT_LIMIT {
+            return Err(read(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("its output is longer than {COMMAND_OUTPUT_LIMIT} bytes"),
+            )));
+        }
+        let status = child.wait().map_err(read)?;
+        if !status.success() {
+            return Err(IdentityError::CommandExit(status));
+        }
+        let keys = std::str::from_utf8(&keys[..filled]).map_err(|_ignored| {
+            read(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the output is not UTF-8",
+            ))
+        })?;
+        Self::parse(KeySource::Command, keys.as_bytes())
+    }
+
+    fn parse(from: KeySource, input: impl BufRead) -> Result<Self, IdentityError> {
+        let identities = IdentityFile::from_buffer(input)
+            .map_err(|source| IdentityError::Read {
+                from: from.clone(),
+                source,
+            })?
+            .into_identities()
+            .map_err(|source| IdentityError::Invalid {
+                from: from.clone(),
+                source,
+            })?;
+        if identities.is_empty() {
+            return Err(IdentityError::NoKeys { from });
+        }
+        Ok(Self { from, identities })
+    }
+}
+
+/// Only `sops` in `sauce import` gets the inline key of `SOPS_AGE_KEY`.
+pub fn without_key(command: &mut Command) -> &mut Command {
+    command.env_remove(KEY_VARIABLE)
+}
+
+fn default_file(
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<Option<PathBuf>, IdentityError> {
+    // The XDG base directory spec requires XDG_CONFIG_HOME to be absolute.
+    let xdg = xdg.map(PathBuf::from).filter(|folder| folder.is_absolute());
+    let home = home.map(|home| PathBuf::from(home).join(".config"));
+    for folder in [xdg, home].into_iter().flatten() {
+        let file = folder.join(SOPS_KEYS);
+        match fs::metadata(&file) {
+            Ok(_) => return Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(IdentityError::Read {
+                    from: KeySource::File(file),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// As `google/shlex` does for sops, with no shell, so `$` and `;` stay text.
+fn split_command(line: &str) -> Result<Vec<String>, &'static str> {
+    const OPEN_QUOTE: &str = "the command has a quote that never closes";
+    const OPEN_ESCAPE: &str = "the command ends in a backslash";
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next().ok_or(OPEN_QUOTE)? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next().ok_or(OPEN_QUOTE)? {
+                        '"' => break,
+                        '\\' => word.push(chars.next().ok_or(OPEN_ESCAPE)?),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                word.push(chars.next().ok_or(OPEN_ESCAPE)?);
+            }
+            '#' if !started => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            ' ' | '\t' | '\r' | '\n' => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, io, path::PathBuf};
+
+    use super::{AgeKeys, IdentityError, KeySource, default_file, split_command};
+
+    #[test]
+    fn identity_file_with_no_key_is_an_error_that_names_the_file() {
+        for text in ["", "# created: 2026-11-18\n\n"] {
+            let from = KeySource::File(PathBuf::from("admin.key"));
+            let error = AgeKeys::parse(from, text.as_bytes())
+                .err()
+                .expect("a file with no key is refused");
+
+            assert!(
+                matches!(&error, IdentityError::NoKeys { from: KeySource::File(path) } if path.ends_with("admin.key")),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("admin.key"), "{error}");
+        }
+    }
+
+    #[test]
+    fn default_key_file_that_cannot_be_looked_up_is_an_error() {
+        let home = OsString::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+
+        let error = default_file(None, Some(home)).expect_err("the lookup fails");
+
+        assert!(
+            matches!(
+                &error,
+                IdentityError::Read { from: KeySource::File(path), source }
+                    if path.ends_with("keys.txt") && source.kind() == io::ErrorKind::NotADirectory
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn default_key_file_that_does_not_exist_is_no_key() {
+        let home = OsString::from(env!("CARGO_MANIFEST_DIR"));
+
+        assert_eq!(default_file(None, Some(home)).unwrap(), None);
+    }
+
+    #[test]
+    fn command_splits_like_sops_does() {
+        assert_eq!(
+            split_command(r#"pass show 'my key' "a \"b\" \q" c\ d # a comment"#).unwrap(),
+            ["pass", "show", "my key", r#"a "b" q"#, "c d"]
+        );
+        assert_eq!(
+            split_command(r#"cat $HOME; "" x#y"#).unwrap(),
+            ["cat", "$HOME;", "", "x#y"]
+        );
+        assert_eq!(split_command("a\u{a0}b c").unwrap(), ["a\u{a0}b", "c"]);
+        assert!(split_command("'unterminated").is_err());
+        assert!(split_command("trailing\\").is_err());
+        assert_eq!(
+            split_command("  # nothing but a comment").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+}

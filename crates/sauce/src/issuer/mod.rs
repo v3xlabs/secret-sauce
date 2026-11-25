@@ -1,23 +1,21 @@
 mod brand;
 mod check;
-mod cloudflare;
-mod cloudflare_api;
-mod cloudflare_settings;
-mod crates_io_token;
 mod declaration;
-mod discord_bot_token;
-mod github_pat;
-mod home_assistant;
 mod http;
 pub mod input;
 mod make;
-mod mattermost;
-mod npm_token;
-mod openrouter;
-mod openrouter_api;
-mod openrouter_settings;
 mod order;
-mod telegram_bot_token;
+mod plugins {
+    pub mod cloudflare;
+    pub mod crates_io_token;
+    pub mod discord_bot_token;
+    pub mod github_pat;
+    pub mod home_assistant;
+    pub mod mattermost;
+    pub mod npm_token;
+    pub mod openrouter;
+    pub mod telegram_bot_token;
+}
 mod timestamp;
 
 pub use brand::Brand;
@@ -33,6 +31,10 @@ pub(crate) use order::{IssuerError, resolve};
 use std::fmt;
 
 use crate::format::{Date, Name, Value};
+use plugins::{
+    cloudflare, crates_io_token, discord_bot_token, github_pat, home_assistant, mattermost,
+    npm_token, openrouter, telegram_bot_token,
+};
 
 static PLUGINS: &[&dyn Plugin] = &[
     &github_pat::GithubPat,

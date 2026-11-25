@@ -178,7 +178,7 @@ let
       prefix = prefixLength recipe;
     in
     if (recipe.keypair or null) != null then
-      # `ED25519_BYTES` in `crates/sauce/src/make.rs`.
+      # `ED25519_BYTES` in `crates/sauce/src/manifest/recipe.rs`.
       if
         recipe.keypair == "ssh-ed25519"
         && recipe.encoding == null
