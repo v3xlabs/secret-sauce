@@ -8,7 +8,7 @@ use sauce::{
     derive::rewrite::{Derived, RewriteError},
     format::{self, Date, Facts, Name, Reader, Value},
     identity::{Admin, IdentityError, OpenError, gpg},
-    issuer::{self, Inputs, Role},
+    issuer::{self, Action, Inputs, Role},
     manifest::{
         FolderError, Machines, RuleError, Secret,
         recipe::{Made, Recipe, RecipeError},
@@ -67,10 +67,6 @@ pub enum GenerateError {
     Prompt(#[source] io::Error),
     #[error("reader changes not approved\nNothing changed.")]
     NotConfirmed,
-    #[error(
-        "{name} has a value longer than its bound of {bound} bytes, so sauce generate does not encrypt it again; give it a shorter value with `sauce set {name}`, or raise its maxLength"
-    )]
-    LongerThanBound { name: Name, bound: usize },
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -160,11 +156,14 @@ impl<'a> Step<'a> {
             });
         }
         let access = ReaderChange::new(&readers, &secret.readers);
-        let bound = secret.definition.bound(recipe.as_ref());
-        let restep = !format::has_step(&text, bound).map_err(|source| GenerateError::Parse {
+        let declared = secret.definition.bound(recipe.as_ref());
+        let held = format::value_bound(&text).map_err(|source| GenerateError::Parse {
             path: path.clone(),
             source,
         })?;
+        // A larger step can hold a value saved over its bound, so only a smaller one gets a new encryption, and a new reader keeps the larger one.
+        let restep = held < declared;
+        let bound = declared.max(held);
         if access.is_empty() && !restep {
             return Ok(Self::None);
         }
@@ -240,12 +239,6 @@ impl Creation<'_> {
 impl Change<'_> {
     fn update(&self, admin: &Admin) -> Result<Update<'_>, GenerateError> {
         let (value, mut facts) = admin.open(&self.text, self.name)?;
-        if value.expose().len() > self.bound {
-            return Err(GenerateError::LongerThanBound {
-                name: self.name.clone(),
-                bound: self.bound,
-            });
-        }
         facts.revoke |= self.access.loses();
         let text = format::write(
             self.name,
@@ -470,11 +463,13 @@ impl<'a> Plan<'a> {
                 .inputs
                 .iter()
                 .any(|input| input.key.role == Role::Credential);
-            let question = match plugin.host(&Inputs::default()).filter(|_| makes) {
+            let host = plugin.host(&Inputs::default()).filter(|_| makes);
+            let question = match &host {
                 Some(host) => format!(
-                    "Create {} at {}?",
+                    "Create {} at {}? {}",
                     err.name(name.as_str()),
-                    err.host(plugin, host)
+                    err.host(plugin, host),
+                    say::sends(plugin.requests(Action::Make))
                 ),
                 None => format!("Set up {}?", err.name(name.as_str())),
             };
@@ -494,7 +489,7 @@ impl<'a> Plan<'a> {
                 identity,
                 set::Choices {
                     yes: false,
-                    network: true,
+                    create: host.is_some(),
                     header_shown: true,
                 },
             ) {

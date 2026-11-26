@@ -47,7 +47,7 @@ pub enum ExpireError {
     #[error("readers of {0} differ from the declaration; run `sauce generate` first")]
     Readers(Name),
     #[error(
-        "the value of {0} has another padding step than its declaration; run `sauce generate` first"
+        "the value of {0} has a smaller padding step than its declaration; run `sauce generate` first"
     )]
     Padding(Name),
     #[error(transparent)]
@@ -98,10 +98,11 @@ pub fn expire(
         return Err(ExpireError::Readers(name));
     }
 
-    if !format::has_step(&text, bound).map_err(|source| ExpireError::Parse {
+    let held = format::value_bound(&text).map_err(|source| ExpireError::Parse {
         path: path.clone(),
         source,
-    })? {
+    })?;
+    if held < bound {
         return Err(ExpireError::Padding(name));
     }
 
@@ -118,7 +119,7 @@ pub fn expire(
     let update = Update {
         path: &path,
         absent: false,
-        text: format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?,
+        text: format::write(&name, &value, &facts, held, &secret.readers, gpg::wrap)?,
         public: None,
     };
     publish::publish(&[update])?;

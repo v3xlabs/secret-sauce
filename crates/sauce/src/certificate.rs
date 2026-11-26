@@ -1,7 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use x509_cert::{Certificate as Der, der::Decode, time::Time};
 
-use crate::format::Date;
+use crate::{format::Date, manifest::recipe::LARGEST};
 
 const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const END: &[u8] = b"-----END CERTIFICATE-----";
@@ -25,8 +25,9 @@ impl Certificate {
     }
 }
 
-pub fn expires(value: &[u8], bound: usize) -> Option<Certificate> {
-    if value.len() > bound {
+/// Reads no value longer than a file holds, whatever the declared bound, so `der` allocates no more than that.
+pub fn expires(value: &[u8]) -> Option<Certificate> {
+    if value.len() > LARGEST {
         return None;
     }
     let mut lines = value
@@ -87,14 +88,14 @@ mod tests {
     fn element_that_claims_more_bytes_than_it_has_is_no_certificate() {
         let pem = "-----BEGIN CERTIFICATE-----\nMIT/////\n-----END CERTIFICATE-----\n";
 
-        assert_eq!(expires(pem.as_bytes(), 4096), None);
+        assert_eq!(expires(pem.as_bytes()), None);
     }
 
     #[test]
     fn inner_element_that_claims_two_gibibytes_is_no_certificate() {
         let pem = "-----BEGIN CERTIFICATE-----\nMAgwBgKEf////w==\n-----END CERTIFICATE-----\n";
 
-        assert_eq!(expires(pem.as_bytes(), 4096), None);
+        assert_eq!(expires(pem.as_bytes()), None);
     }
 
     #[test]
@@ -106,7 +107,7 @@ mod tests {
             b"-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----",
             &[0xFF, 0xFE],
         ] {
-            assert_eq!(expires(text, 4096), None, "{text:?}");
+            assert_eq!(expires(text), None, "{text:?}");
         }
     }
 }

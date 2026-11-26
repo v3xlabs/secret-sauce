@@ -85,7 +85,8 @@ Without `maxLength`, the bound of `min` and `max` is `max`, and the bound of `by
 `maxLength` covers the prefix and the random part together, and the evaluation refuses one that is too short for them.
 A key pair has no prefix.
 The prefix is a part of the declaration, so a changed prefix is a changed generator, and `sauce list` and `sauce status` report it as they report any other change.
-A value that you bring yourself for such a secret, with `sauce set`, `sauce edit` or `sauce import`, must start with the prefix, and `sauce` refuses one that does not.
+A value that you bring yourself for such a secret, with `sauce set`, `sauce edit` or `sauce import`, can differ from what the recipe makes: no prefix, with `min` and `max` a character that the encoding does not make or a length outside them, and with `bytes` anything but the one spelling of that many bytes in the encoding, padding and last character included.
+`sauce` warns about it and saves it, as "Making and changing secrets" says.
 
 A secret with neither is one you bring yourself, such as an API token from a provider.
 You paste it in with `sauce set`.
@@ -99,7 +100,10 @@ When a provider issues the value, `issuer` says which provider and what the toke
 A secret with `derive` is made from other secrets, such as an htpasswd file from the passwords of its users, as "Derived secrets" says.
 
 For a larger value, declare its maximum length in bytes.
-The bound selects the padding step, and `sauce` refuses a longer value.
+The bound selects the padding step, so every value up to it has the same size.
+A longer value gets a warning and takes the step that holds it, so its file shows a larger size than declared when that step is larger than the step of the bound.
+A secret with no `maxLength`, no recipe and no `derive` declares no bound, and its value takes the smallest step that holds it, with no warning, so a value of up to 252 bytes takes the 256-byte step.
+The only value that `sauce` refuses for its size is one longer than the largest step holds, 65,532 bytes.
 
 ```nix
 sauce.secrets."tls/private-key".maxLength = 4096;
@@ -109,8 +113,9 @@ sauce.secrets."tls/private-key".maxLength = 4096;
 `sauce generate` and `sauce rotate` still make values of the recipe, and the file takes the padding step of `maxLength`.
 The evaluation refuses a `maxLength` shorter than the longest value of the recipe, and the error names both numbers.
 Adding `maxLength` does not change the `generator` fact, so `sauce status` does not ask for a rotate.
-When a changed bound takes another padding step, `sauce generate` encrypts the same value again in the new step, with the key of an admin, and it refuses a value that is longer than the new bound.
-A lower bound in the same step changes no file, so `sauce generate` does not open the value to compare it, and only the next write of the value meets the new bound.
+When a changed bound takes a larger padding step, `sauce generate` encrypts the same value again in the new step, with the key of an admin.
+A lower bound changes no file, because a larger step can hold a value that was saved over its bound, so `sauce generate` does not open the value to compare it, and only the next write of the value takes the step of the new bound.
+A new encryption that keeps the value, for new readers or with `sauce expire` or `sauce update`, keeps the larger of the step of the bound and the step of the file.
 
 On the host, a secret is a file at `/run/sauce/<name>` with the owner and mode you gave it.
 Templates work as they do in sops-nix, for the env file that needs two secrets and some plain settings.
@@ -167,9 +172,9 @@ That JSON has one spelling, with no spaces and with the keys of a map in sorted 
 A key of a map is a string.
 A key that comes two times in one map is an error, in the edit buffer and in the JSON of `sauce set`, as it is in a `.sauce.yaml` file.
 The padding rule does not change.
-The bound is `maxLength`, in bytes of the stored value, or 252 bytes without it.
-The step follows the bound and never the size of the value.
-So a reader of the repository sees the type and the bound, and not the number of items or their lengths.
+The bound is `maxLength`, in bytes of the stored value, and a secret without it declares none.
+The step follows the bound and never the size of a value that fits it.
+So a reader of the repository sees the type and the bound, and not the number of items or their lengths, unless a value was saved over its bound.
 
 On the host, the file at `/run/sauce/<name>` holds the stored bytes, a string as it is and a list or a map as JSON.
 There is no YAML form, no form with one item on each line, no env form and no choice for each secret.
@@ -216,7 +221,7 @@ sauce.secrets."asterisk/env".maxLength = 1020;
 ```
 
 `value` holds the bytes of the string.
-The bound is `maxLength` when the declaration has one, else the longest value that the generator or `once` can make, else 252 bytes.
+The bound is `maxLength` when the declaration has one, else the longest value that the generator or `once` can make, else none, and then the value takes the smallest step that holds it.
 The file on the host holds the same bytes.
 A string has no items, so a template takes it whole, with `config.sauce.placeholder`.
 `sauce set` takes it from a hidden prompt, or from stdin.
@@ -238,7 +243,7 @@ sauce.secrets."asterisk/allowed".type = "list";
 ```
 
 `value` holds `[1001,1002]`, which is 11 bytes of JSON.
-It has no `maxLength`, so the bound is 252 bytes of that JSON, and the secret takes the 256-byte step.
+It has no `maxLength`, so it declares no bound, and those 11 bytes take the 256-byte step.
 The file on the host holds `[1001,1002]`.
 `config.sauce.item "asterisk/allowed" [ 0 ]` puts `1001` in a template.
 `sauce set asterisk/allowed` reads JSON from stdin, such as `[1001, 1002]`.
@@ -306,7 +311,7 @@ It skips secrets with `once` and secrets you brought yourself.
 A pattern lists the secrets and asks once with `[y/N]`; with no terminal it refuses unless `--yes` is given.
 An exact name is the intent, so `sauce rotate <name>` asks nothing.
 
-`sauce set <name>` takes a value from a hidden prompt.
+`sauce set <name>` takes a value from a hidden prompt on a terminal, or from stdin.
 `sauce edit 'asterisk/*'` opens the matching secrets in one `$EDITOR` buffer, as "Editing in one buffer" says.
 `sauce rename` moves a secret and tells you which lines of Nix still use the old name.
 `sauce remove <name>` deletes the file of a secret that no machine declares anymore, so the declaration goes first.
@@ -323,6 +328,17 @@ It writes every new file next to its place before it puts the first one in place
 Then it puts the files in place one at a time, and that is not a transaction.
 When one fails, the secrets that `sauce` listed as imported keep their file, and a second import skips them and does not compare their values.
 `--dry-run` runs the same checks, lists what `sauce` would write, and writes nothing.
+It sends no request to a provider, also for a secret with an issuer, as "Issuers" says.
+
+You can always store a value that you have: `sauce` warns about an unusual value and saves it.
+`sauce set`, `sauce edit` and `sauce import` warn about a value whose shape differs from its declaration: a value longer than its declared bound, a prefix, an encoding or a length that differs from what the `generator` or `once` makes, an address that a `url` role does not take, or a token of another form than its plugin takes.
+The warning about the bound names the bound and `maxLength`, the option that declares a larger one, and the value takes the step that holds it; when that step is larger than the step of the bound, the warning adds that its file shows a larger size than declared.
+On a terminal, `sauce set` prints `! the value of ntfy/token does not start with "tk_", the prefix of its declaration` and asks `? Save it anyway? [y/N]`, and n asks for the value again.
+`sauce edit` prints each warning with its line and asks the same question, and n opens the buffer again with the warnings as `# error:` lines.
+With no terminal, `sauce set` with a value from stdin, `sauce edit` and `sauce import` print the warning on stderr and save the value.
+A value of an unusual shape never goes to a provider, so `sauce set` sends no check for it.
+
+The refusals that stay are an empty value, a key pair, which `sauce generate` makes with its public key, a password that its derived secret cannot hash, and a value longer than the 65,532 bytes that the largest step holds.
 
 `sauce generate`, `rotate`, `set`, `edit` and `import` refuse a secret when a folder between the root of the flake and its `.sauce.yaml` file is a symbolic link, because the write would land where the link points.
 
@@ -372,10 +388,14 @@ The bound is the sum of the lines, each one the user, a `:`, 60 bytes of hash an
 So the padding step follows the users of the declaration, and never the passwords.
 A `maxLength` must hold that sum.
 
-`sauce set`, `sauce edit` and `sauce rotate` of the derived secret stop with an error that names a password.
+`sauce set` and `sauce import` of the derived secret store the value as it is given, with a warning that `sauce generate` or the next change of a password that it reads writes it again.
+The file then has no digest of the declaration, so `sauce status` names it, as below.
+That write checks no line of such a file against a password, because a line can name any bcrypt cost, and it hashes every line again from its password.
+`sauce edit` and `sauce rotate` of the derived secret stop with an error that names a password.
 `sauce rotate` of a pattern skips it, and `sauce edit` of a pattern leaves it out of the buffer.
-`sauce import` refuses the derived secret and each password that it reads, because `sauce set` writes them together.
-`sauce list` shows `bcrypt htpasswd` in MADE BY, and `sauce status` names a derived secret whose declaration changed, and one whose file `sauce set` wrote before it had `derive`, with `sauce generate` as the fix.
+`sauce import` takes a password that a derived secret reads while that derived secret has no file, and `sauce generate` makes the derived secret after it.
+It refuses the password when the derived secret has a file, because it never writes that file, and `sauce set` writes them together.
+`sauce list` shows `bcrypt htpasswd` in MADE BY, and `sauce status` names a derived secret whose declaration changed, and one whose file `sauce set` or `sauce import` wrote with no digest of its declaration, with `sauce generate` as the fix.
 
 ## Issuers
 
@@ -425,7 +445,7 @@ These hooks make a request, and `sauce` calls them only when it may use the netw
 
 Every command that reads the manifests asks `describe` of each declaration, so a declaration that the plugin cannot use stops the command before it writes anything.
 
-On a terminal, `sauce set github/pat` prints what the token is and the steps right before it asks for the value, and then sends the value to GitHub, because the command names the secret.
+On a terminal, `sauce set github/pat` prints what the token is and the steps right before it asks for the value, and then asks before it sends the value to GitHub, and Enter sends it.
 
 ```
 $ sauce set github/pat
@@ -435,20 +455,24 @@ Manual steps:
   2. Under Repository access, choose Only select repositories, and pick teapot.
   3. Generate the token and copy it.
 ? Paste token for github/pat:
+? Check github/pat at api.github.com? It sends 1 request: token check. [Y/n]
 → Checking github/pat at api.github.com… done
 ✓ Saved github/pat (v1, expires 2027-02-22)
 ```
 
-It checks the shape of the value first, and then the value with the provider.
-A value whose shape is wrong never leaves the machine.
+It checks the shape of the value first, and then, after the question, the value with the provider.
+A value whose shape is wrong gets a warning and `? Save it anyway? [y/N]`, and it never leaves the machine, so a yes saves it with no check.
+The table below says, for each plugin, the shape that it takes with no warning, and the refusals of a value in it are such warnings.
+A no to the check saves the value with no check, as a token set with no terminal.
 A provider that refuses the value stops `sauce set`, and so does a request that fails, and no file changes.
 The expiry is the first date of `--expires`, the provider, the token itself, a certificate in the value, and `days` after the `--issued` date or after today.
 The same token set again with no date from `--expires` or the provider keeps the expiry it had, also one from `sauce expire`, because the provider did not renew it.
 The facts keep the type and a digest of the declaration, as `docs/spec/format.md` says, and the `ref` of the token when the provider names it in a reply to `make` or `check`.
 `sauce status` names a token whose declaration changed after it was set, and a value that was set before its secret had an issuer.
 `sauce get` says which issuer the token was set for, and `sauce list` shows the type in MADE BY.
-`sauce edit` opens a secret with an issuer in the buffer and checks a new value by the shape of its token with no network, as "Editing in one buffer" says.
-`sauce import` refuses a secret with an issuer, because `sauce set` is the command that checks a new token with its provider.
+`sauce edit` opens a secret with an issuer in the buffer and warns about a new value by the shape of its token with no network, as "Editing in one buffer" says.
+`sauce import` writes a secret with an issuer as a token set by hand with no check: the facts keep the record of the declaration with no `ref` and the expiry from the token, a certificate or `days`, and it sends nothing.
+So `sauce update` and `sauce revoke` stop at the record with no `ref`, as for any token set with no check, and `sauce rotate` makes a new token.
 An edit of a value whose secret no longer has an issuer drops the old record.
 
 | Type | Token | What `sauce` does |
@@ -489,8 +513,9 @@ A later role, `source`, is a value that the token is made from, and no plugin re
 Every command that reads the manifests refuses a loop of references, a reference to a secret that no machine declares, and a reference at a key where the plugin reads none.
 `sauce generate` lists the secrets to set in an order where each comes after the secrets that it refers to, and among the secrets whose references are all listed it takes the first name.
 On a terminal, `sauce generate` then walks through every secret with an issuer that has no value yet, in that order.
-Each one gets a header line with its name and what the token is, and one question: `? Create <name> at <host>? [Y/n]` when its declaration names a credential and its provider has a fixed host, else `? Set up <name>? [Y/n]`.
+Each one gets a header line with its name and what the token is, and one question: `? Create <name> at <host>? It sends 2 requests: permission groups, create. [Y/n]` when its declaration names a credential and its provider has a fixed host, else `? Set up <name>? [Y/n]`.
 A yes or Enter runs the same flow as `sauce set <name>`, chain included, and n or the end of the input skips the secret with `○ Skipped <name>`.
+The `Create` question is the question of the create action, so `sauce set` does not ask it again, unless a stored input of the token has a warning.
 A value or a choice that `sauce set` refuses prints its error and the same `○ Skipped` line, and the walk goes on to the next secret.
 Any other error stops the walk, and it names the files that `sauce generate` wrote before it.
 With no terminal it asks nothing.
@@ -530,10 +555,10 @@ Manual steps:
 ```
 
 A value at a `url` key must be an `https` address with a host, such as `https://home.example.org:8123`, or an `http` address of `localhost` or `127.0.0.1`, because a request there never leaves the machine.
-`sauce set`, `sauce edit` and `sauce import` check a new value of a secret by the roles in which the declarations read it.
-`sauce set` of a token also checks each stored input by its role when it opens it, before the plugin sees it or anything prints it, because the value can be older than the reference.
-A failed check stops the command with the name of the secret and the role, and never with the value.
-The check is the shape of the address only, with no network.
+`sauce set`, `sauce edit` and `sauce import` warn about a new value of a secret by the roles in which the declarations read it, and save it.
+`sauce set` of a token checks each stored input by its role when it opens it, before the plugin sees it or anything prints it, because the value can be older than the reference.
+That failed check stops the command with the name of the secret and the role, and never with the value, so an address saved after a warning reaches no plugin.
+Both checks are the shape of the address only, with no network.
 Each request of a plugin, `check`, `make`, `update` and `revoke`, gets the inputs too, so a plugin of a self-hosted provider sends the token to the address in its `url` input.
 A plugin sends a value to its fixed API host, or to the host of its `url` input after the check of its role, and to no other host.
 The HTTP client of `sauce` uses no proxy setting from the environment for any request, because it talks only to those hosts, and a proxy would see a token that goes to a loopback address in plain HTTP.
@@ -541,7 +566,7 @@ When that `url` input is not the one that the facts of the token kept, because i
 They print `! mattermost/url changed from v1 to v2; 127.0.0.1:8065 may not be the server that issued this token.` and ask `? Send and revoke <name> at <host>? [y/N]`, with the verb of the command.
 `--yes` does not confirm it, and with no terminal the command refuses; a `sauce check` of a pattern marks the token `not sent` and asks nothing.
 `sauce check` opens only the `url` inputs and the token, and never a credential.
-When a plugin can ask an address what answers there, `sauce set` of a secret that it reads as its `url` sends that request, unless `--no-network` is given, and the saved line says what answered, such as `✓ Saved mattermost/url (v1, Mattermost 11.10.0)`.
+When a plugin can ask an address what answers there, `sauce set` of a secret that it reads as its `url` asks `? Check mattermost/url at 127.0.0.1:8065? It sends 1 request: ping. [Y/n]` on a terminal, sends that request after a yes, and the saved line says what answered, such as `✓ Saved mattermost/url (v1, Mattermost 11.10.0)`.
 The request carries the address only, and a failed one stops `sauce set` before the write.
 
 The facts of a token keep the name and the version of each `url` input at its write, as `input` in `docs/spec/format.md`.
@@ -553,10 +578,14 @@ A reference to another secret than the one in the facts is a changed declaration
 ### Talking to a provider
 
 `sauce` sends a value to a provider only to the API host that the plugin fixes in its code, or to the host of its checked `url` input.
-A command that names one secret exactly, such as `sauce set <name>`, `sauce check <name>`, `sauce rotate <name>`, `sauce update <name>` or `sauce revoke <name>`, is the intent, so it sends with no question.
+A command that names one secret exactly, such as `sauce check <name>`, `sauce rotate <name>`, `sauce update <name>` or `sauce revoke <name>`, is the intent, so it sends with no question.
+`sauce set <name>` is the exception, because you can always store a value with no request: on a terminal it asks one question before each action, a check, a create or a link, and the question names the host and every request that the action sends, such as `? Create notes/mattermost at chat.example.com? It sends 3 requests: version, owner lookup, create. [Y/n]`.
+Enter is yes, and no request goes out outside an action that was answered.
+When a stored input of the secret, such as its credential or its address, has a shape warning, the question prints that warning first, such as `! the value of mattermost/admin-token is not a Mattermost token; …`, so you decide before it goes out.
+With no terminal, and in `sauce import`, nothing goes out.
 A pattern with `*` asks once on a terminal before the first request, and with no terminal it refuses unless `--yes` is given.
 Every request shows on stderr as one line that stays on the screen, `→ Checking github/pat at api.github.com… done`, which ends in `done`, `rejected` for a token that the provider does not take, `refused` for a reply that says no, or `failed`.
-`sauce set --no-network` sends nothing, and with no terminal `sauce set` sends nothing either, because the value comes from stdin.
+With no terminal `sauce set` sends nothing, because the value comes from stdin, and `sauce import` never sends anything.
 A request follows no redirect and stops after 30 seconds.
 An error about a reply names the request, the status and what is wrong with the reply, such as a missing field, and never text or a value from the reply, because that text can quote the token or the credential.
 A reply with a 4xx status is a refusal that changed nothing, and a 5xx status or a lost reply to a request that makes, changes or ends a token leaves the outcome unknown, so `sauce` never says `Nothing changed.` after one.
@@ -615,11 +644,12 @@ sauce.secrets."cloudflare/acme".issuer = {
 };
 ```
 
-On a terminal, `sauce set cloudflare/acme` prints the header line, then asks for the credential.
+On a terminal, `sauce set cloudflare/acme` prints the header line, asks before the request, then asks for the credential.
 
 ```
 $ sauce set cloudflare/acme
 cloudflare/acme  Cloudflare token, 1 zone, Zone Read and DNS Write, 90 days
+? Create cloudflare/acme at api.cloudflare.com? It sends 2 requests: permission groups, create. [Y/n]
   Create at api.cloudflare.com with an API Tokens Edit token (template: "Create additional tokens").
   Make one at https://dash.cloudflare.com/profile/api-tokens
   Sent only to api.cloudflare.com, not saved.
@@ -628,11 +658,12 @@ cloudflare/acme  Cloudflare token, 1 zone, Zone Read and DNS Write, 90 days
 ✓ Saved cloudflare/acme (v1, expires 2027-02-22)
 ```
 
-With a declared credential it asks nothing and makes the token, because the command names it.
+It asks that question first, and a no leads to the link or the steps.
+With a declared credential it asks only that question and makes the token.
 After a pasted credential, the provider makes the token, and the facts keep today as `issued`, its expiry, and its ID as the `ref`.
 After Enter, `sauce` prints `Manual steps:` with the steps, right before `? Paste token for cloudflare/acme:`, and checks the pasted token as for any issuer, so the check also records the ID.
 
-A plugin with a link asks a question after that Enter: `? Create openrouter/acme with a link from openrouter.ai? [Y/n]`.
+A plugin with a link asks a question after that Enter: `? Create openrouter/acme with a link from openrouter.ai? It sends 2 requests: code exchange, expiry read. [Y/n]`.
 Its credential prompt says so, `(Enter for the link)`, and a no to the link leads to the steps.
 After a yes, `sauce` prints a link to a page of the provider, where you authorize the key and the page shows a code, and it asks for the code at a hidden prompt, `? Code from openrouter.ai (Enter for manual steps):`, where an empty answer, the end of the input and no terminal skip the link.
 The link carries the S256 challenge of a PKCE verifier that `sauce` makes from the random generator of the system, and the verifier stays in memory and goes to the provider only with the code.
@@ -684,7 +715,7 @@ $ sauce revoke cloudflare/acme
 ✓ Revoked cloudflare/acme
 hint: get a new value with sauce rotate cloudflare/acme
 ```
-Every command that reads the manifests refuses a secret whose `maxLength` cannot hold the longest token that the provider makes, so no token is made for a value that the file would refuse.
+Every command that reads the manifests refuses a secret whose declared `maxLength` cannot hold the longest token that the provider makes, so no made token goes over its declared bound, and a secret with an issuer and no `maxLength` takes any token.
 The same commands refuse a `days` whose expiry ends after the year 9999, which a fact cannot write, in the plugins that make tokens by API.
 When the write of `sauce set` fails after the provider made a token, `sauce` writes nothing, and the error names the ID of the token, which no file records, so you revoke it on the page of the provider.
 `sauce rotate` checks every file, that it can stage a replacement beside it, its facts and its readers before the first request, and then writes each secret right after its own new value, so the secrets before a failure keep their new value.
@@ -695,7 +726,7 @@ An error before any request ends in `Nothing changed.`, and a failed roll never 
 ## Terminal output
 
 Each event is one line that starts with a mark: a green `✓` for something done, a yellow `!` for a warning, a red `✗` for one item of a run that failed, and a dim `○` for a secret that was skipped or has no value.
-A question starts with a bold `?` and names the verb, the secret and the host, with the default in capitals, such as `? Create acme_cloudflare_token at api.cloudflare.com? [Y/n]`.
+A question starts with a bold `?` and names the verb, the secret and the host, and for a provider action every request that it sends, with the default in capitals, such as `? Create acme_cloudflare_token at api.cloudflare.com? It sends 2 requests: permission groups, create. [Y/n]`.
 A request to a provider is one line on stderr that starts with `→`, says what happens in the present tense, and ends in `done`, `rejected`, `refused` or `failed`, so the line stays on the screen after the reply.
 A result says what happened in the past tense, such as `✓ Saved cloudflare/acme (v1, expires 2027-02-22)`, with the details dim in brackets.
 No line narrates what `sauce` is about to do.
@@ -893,7 +924,7 @@ When the buffer leaves out every match, no editor opens, and `sauce edit` prints
 
 A secret with an `issuer` opens the same way, with a pattern and with its exact name.
 Its row names the type of the issuer, such as `cloudflare-token`, and the recorded expiry, and no `max N B`.
-A changed value must start with the prefix, have the shape of a token of its issuer and the shape of every role in which another declaration reads it, as for `sauce set`, and no request goes to the provider.
+A changed value gets a warning when it lacks the prefix, does not have the shape of a token of its issuer, or does not have the shape of a role in which another declaration reads it, as for `sauce set`, and no request goes to the provider.
 An unchanged value keeps its file and its issuer record.
 A changed value is saved as a token set by hand: its record keeps the type and the digest of the declaration, and names no token at the provider, so `sauce rotate` makes a new token and `sauce revoke` has no token ID to send, and its expiry comes from the value or from `days`, never from the provider.
 The buffer checks no token against an address, so a saved token keeps no input version, and the next `sauce check` or `sauce rotate` asks about its address as for a token that never had a record.
@@ -916,7 +947,7 @@ A secret that did not change keeps its file byte for byte, and its bound is not 
 A changed secret gets `version` plus 1 and the `set` date of today.
 
 `sauce` finds every error before the first write.
-An error is text that does not parse, a value of the wrong type, a changed value over its bound or a bad name.
+An error is text that does not parse, a value of the wrong type, a changed value longer than the largest step holds, or a bad name.
 `sauce` then opens the same text again, with one `# error: line N: reason` line for each error at the top, and `# sauce: fix the errors above, or quit to cancel` after them.
 It replaces the error lines of the round before, so the line numbers stay correct in each round.
 Each error gives a short fixed reason, its line in the buffer that opens, and at most the name of a secret of the buffer.
@@ -931,6 +962,11 @@ It never quotes the text of the buffer, so a value that you typed in the wrong p
 
 No message on the terminal quotes a value.
 You leave with no write when the editor exits with an error, or when you save a buffer with errors and change nothing below its error lines since the round before.
+
+A warning is a changed value of an unusual shape, as "Making and changing secrets" says.
+With no error left, `sauce edit` prints each warning on stderr as `! line N: reason` and asks `? Save it anyway? [y/N]` on a terminal.
+A yes writes the values, and n opens the buffer again with the warnings among the `# error:` lines.
+With no terminal it prints the warnings and writes the values.
 
 `sauce` writes the changed secrets one at a time.
 Each secret is one file with a `version` of its own, and a write of several files is not one transaction.
@@ -1067,7 +1103,7 @@ It lists every secret that was ever encrypted for the key, and splits the list i
 You give it with `sauce set --expires`, you change or clear it with `sauce expire <name> <date>` or `sauce expire <name> --clear`, and for a certificate `sauce set`, `sauce edit` and `sauce import` read it from the certificate: the `notAfter` of a PEM X.509 certificate, or of the first certificate of a bundle, unless you give `--expires`.
 `sauce` reads a certificate with the `x509-cert` crate, and a value that it cannot decode gives no date.
 A known limit: in `der` 0.7, a length inside a malformed certificate that claims more bytes than there are can make one `sauce` command allocate that much and abort, and nothing leaks.
-Only someone who can already write secrets can give such a value, and the value is at most the bound of the secret.
+Only someone who can already write secrets can give such a value, and the value is at most 65,532 bytes.
 `x509-cert` also refuses a certificate with a `notBefore` or `notAfter` before 1970, so such a certificate gives no date.
 `sauce status` warns before the date.
 
@@ -1088,6 +1124,7 @@ A secret that two of your services share is generated one time and both read it.
 Padding hides a value only inside what you declared.
 `length = 29` in a public config tells everybody the length.
 Use `min` and `max` when the length should stay private.
+A value saved over its declared bound shows a larger size than declared when it takes a larger step, and a value of a secret with no bound shows the smallest step that holds it.
 
 With typed values, the type of a secret and the item paths in a template are plain text in your config.
 So everybody learns that `asterisk/trunk` is a map with a `pin`.

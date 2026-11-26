@@ -52,7 +52,7 @@ pub enum UpdateError {
     #[error("the readers of {0} differ from the declaration\nhint: run sauce generate first")]
     Readers(Name),
     #[error(
-        "the value of {0} has another padding step than its declaration\nhint: run sauce generate first"
+        "the value of {0} has a smaller padding step than its declaration\nhint: run sauce generate first"
     )]
     Padding(Name),
     #[error(
@@ -173,15 +173,18 @@ impl Opened<'_> {
         if !declared {
             return Err(UpdateError::Readers(self.name.clone()));
         }
-        if !format::has_step(&self.text, self.secret.definition.bound(None)).map_err(|source| {
-            UpdateError::Parse {
-                path: self.path.clone(),
-                source,
-            }
-        })? {
+        if self.held()? < self.secret.definition.bound(None) {
             return Err(UpdateError::Padding(self.name.clone()));
         }
         Ok(())
+    }
+
+    /// `writable` refused a smaller step, so this bound is at least the declared one, and a value saved over it keeps its step.
+    fn held(&self) -> Result<usize, UpdateError> {
+        format::value_bound(&self.text).map_err(|source| UpdateError::Parse {
+            path: self.path.clone(),
+            source,
+        })
     }
 
     fn seal(&self, facts: &Facts) -> Result<String, UpdateError> {
@@ -190,7 +193,7 @@ impl Opened<'_> {
             &self.name,
             &self.value,
             facts,
-            self.secret.definition.bound(None),
+            self.held()?,
             &self.secret.readers,
             gpg::wrap,
         )?)

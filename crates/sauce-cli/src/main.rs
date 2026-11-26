@@ -78,7 +78,7 @@ enum Command {
         #[command(flatten)]
         identity: Identity,
     },
-    /// Give a secret a value from stdin, or from a hidden prompt on a terminal.
+    /// Give a secret a value from a hidden prompt on a terminal, which asks once before each provider action and names its requests, or from stdin, which sends no request. A value of an unusual shape or longer than its declared bound gets a warning, and only a value longer than 65532 bytes is refused.
     Set {
         #[arg(add = ArgValueCompleter::new(complete::names))]
         name: String,
@@ -91,9 +91,6 @@ enum Command {
         /// Approve a change of readers with no question, such as when stdin gives the value.
         #[arg(long)]
         yes: bool,
-        /// Send the value to no provider, and do not ask about it.
-        #[arg(long)]
-        no_network: bool,
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -195,7 +192,7 @@ enum Command {
         #[command(flatten)]
         identity: Identity,
     },
-    /// Write the secrets that a mapping file names from a sops file, each for the readers that the machines declare, and never overwrite a .sauce.yaml file.
+    /// Write the secrets that a mapping file names from a sops file, each for the readers that the machines declare, and never overwrite a .sauce.yaml file. It sends no request to a provider, and a value of an unusual shape gets a warning on stderr.
     Import {
         /// The sops file, which `sops decrypt` on PATH opens with your sops key.
         sops: PathBuf,
@@ -332,7 +329,6 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             expires,
             issued,
             yes,
-            no_network,
             source,
             identity,
         } => {
@@ -346,7 +342,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 identity.file.as_deref(),
                 set::Choices {
                     yes,
-                    network: !no_network,
+                    create: false,
                     header_shown: false,
                 },
             )?;

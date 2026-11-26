@@ -471,7 +471,7 @@ mirror/github-token        backup          github-pat                           
 telegram/bot-token         offsite         telegram-bot-token    today            ✓
 ```
 
-`sauce edit` shows the plugin in the row of the token, and it checks a new value by the shape of the token, with no network.
+`sauce edit` shows the plugin in the row of the token, and it warns about a new value that does not have the shape of the token, with no network.
 
 ```sh
 sauce edit 'telegram/*'
@@ -510,8 +510,8 @@ Without that step, `nix build .#nixosConfigurations.backup.config.system.build.t
 
 ```
        Failed assertions:
-       - sauce.secrets."backup/ssh-key" has no file at example/secrets/backup/ssh-key.sauce.yaml. Run `sauce generate`, or `sauce set backup/ssh-key` for a secret that you bring yourself, and then `git add` the file, because a flake in git does not see a file that git does not track.
-       - sauce.secrets."mirror/github-token" has no file at example/secrets/mirror/github-token.sauce.yaml. Run `sauce generate`, or `sauce set mirror/github-token` for a secret that you bring yourself, and then `git add` the file, because a flake in git does not see a file that git does not track.
+       - sauce.secrets."backup/ssh-key" has no file at example/secrets/backup/ssh-key.sauce.yaml. Run `sauce generate` to make it, or `sauce import` or `sauce set backup/ssh-key` to keep a value that you have, and then `git add` the file, because a flake in git does not see a file that git does not track.
+       - sauce.secrets."mirror/github-token" has no file at example/secrets/mirror/github-token.sauce.yaml. Run `sauce generate` to make it, or `sauce import` or `sauce set mirror/github-token` to keep a value that you have, and then `git add` the file, because a flake in git does not see a file that git does not track.
        - The ‘fileSystems’ option does not specify your root file system.
        - You must set the option ‘boot.loader.grub.devices’ or 'boot.loader.grub.mirroredBoots' to make the system bootable.
 ```

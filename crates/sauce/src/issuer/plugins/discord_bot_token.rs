@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 use crate::format::{Name, Value};
-use crate::issuer::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::issuer::{Action, Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
 
 #[derive(Debug, thiserror::Error)]
 enum SettingsError {
@@ -60,6 +60,10 @@ impl Plugin for DiscordBotToken {
                 "has a space, a control character or a character outside ASCII; paste the token without `Bot ` before it",
             )
         }
+    }
+
+    fn requests(&self, _: Action) -> &'static [&'static str] {
+        &[]
     }
 }
 

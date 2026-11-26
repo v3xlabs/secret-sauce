@@ -105,7 +105,7 @@ let
         once = optional once "How `sauce` makes the value one time.";
         issuer = optional issuer "The provider that issues the value, and what the token needs. A set `{ secret = \"<name>\"; }` anywhere inside refers to another secret, `sauce` refuses one at a key where the plugin reads none, and `sauce set` asks first for one that has no value.";
         derive = optional derive "How `sauce` makes the value from other secrets, which it writes again in the same write as each of them.";
-        maxLength = optional (types.ints.between 1 65532) "The maximum length in bytes of the value, which sets its padding step. With `generator` or `once` it must hold the longest value that they make.";
+        maxLength = optional (types.ints.between 1 65532) "The maximum length in bytes of the value, which sets its padding step. A longer value that you bring yourself gets a warning and the larger step that holds it. With `generator` or `once` it must hold the longest value that they make.";
         note = optional types.str "Text that `sauce` shows next to the secret.";
         file = optional types.path "The `.sauce.yaml` file of the secret.";
         neededForUsers = mkOption {
@@ -505,7 +505,7 @@ in
             assertion = !(lib.isPath file && !builtins.pathExists file);
             message = "sauce.secrets.\"${name}\" has no file at ${
               if relative == null then toString file else lib.head relative
-            }. Run `sauce generate`, or `sauce set ${name}` for a secret that you bring yourself, and then `git add` the file, because a flake in git does not see a file that git does not track.";
+            }. Run `sauce generate` to make it, or `sauce import` or `sauce set ${name}` to keep a value that you have, and then `git add` the file, because a flake in git does not see a file that git does not track.";
           }
       ) cfg.secrets
       ++ lib.mapAttrsToList (name: _: {

@@ -16,12 +16,13 @@ use sauce::{
     },
     identity::{Admin, IdentityError, OpenError, gpg},
     issuer::{
-        self, Address, Check, Declaration, Inputs, Made, Plugin, Redeemed, RequestError, Role,
+        self, Action, Address, Check, Declaration, Inputs, Made, Plugin, Redeemed, RequestError,
+        Role,
         input::{self, Input, InputError},
     },
     manifest::{
         FolderError, Machines, RuleError, Secret,
-        recipe::{Recipe, RecipeError},
+        recipe::{LARGEST, Recipe, RecipeError},
     },
     progress::Step,
     publish::{self, PublishError, Update},
@@ -56,10 +57,6 @@ pub enum SetError {
     },
     #[error("{0} is a key pair, and sauce generate makes it with its public key")]
     KeyPair(Name),
-    #[error(
-        "{name} is derived, and sauce writes it when one of its passwords changes\nhint: run sauce set {password}"
-    )]
-    Derived { name: Name, password: String },
     #[error("secret {name}: {source}")]
     Recipe {
         name: Name,
@@ -82,13 +79,15 @@ pub enum SetError {
     NotConfirmed,
     #[error("the value is empty")]
     Empty,
-    #[error("the value of {name} must start with {prefix:?}, the prefix of its declaration")]
-    Prefix { name: Name, prefix: String },
+    #[error("the value of {0} is longer than the {LARGEST} bytes that a file holds")]
+    TooLong(Name),
     #[error("the value of {name} {problem}")]
-    Shape { name: Name, problem: &'static str },
+    Unhashable { name: Name, problem: &'static str },
     #[error("{host} rejected {name}")]
     Refused { name: Name, host: String },
-    #[error("cannot check {name}: {source}\nhint: add --no-network to save it with no check")]
+    #[error(
+        "cannot check {name}: {source}\nhint: run sauce set {name} again, and answer n to save it with no check"
+    )]
     Check {
         name: Name,
         #[source]
@@ -161,7 +160,8 @@ impl SetError {
             self,
             Self::Missing { .. }
                 | Self::Input { .. }
-                | Self::Shape { .. }
+                | Self::TooLong { .. }
+                | Self::Unhashable { .. }
                 | Self::Empty
                 | Self::Refused { .. }
                 | Self::NotConfirmed
@@ -243,7 +243,8 @@ impl std::error::Error for Stopped {}
 #[derive(Clone, Copy)]
 pub struct Choices {
     pub yes: bool,
-    pub network: bool,
+    /// `sauce generate` asked `Create <name> at <host>?` already.
+    pub create: bool,
     pub header_shown: bool,
 }
 
@@ -350,7 +351,7 @@ struct Run<'a> {
     identity: Option<&'a Path>,
     yes: bool,
     terminal: bool,
-    network: bool,
+    create: bool,
     say: Say,
     admin: Option<Admin>,
     known: BTreeMap<Name, (Value, u32)>,
@@ -408,7 +409,7 @@ impl<'a> Run<'a> {
         }
         let inputs = self.inputs(references);
         let target = Target::new(&path, read.is_none());
-        let token = self.token(name, issuer, bound, &inputs, required_by)?;
+        let token = self.token(name, issuer, &inputs, required_by)?;
         let made = token.made(issuer.map(|(plugin, _)| plugin), &inputs);
         let value = token.value;
         let found = token.found;
@@ -443,7 +444,7 @@ impl<'a> Run<'a> {
                     issuer
                         .and_then(|(plugin, _)| plugin.expires(&value))
                         .or_else(|| {
-                            certificate::expires(value.expose(), bound).and_then(Certificate::date)
+                            certificate::expires(value.expose()).and_then(Certificate::date)
                         })
                 },
                 || {
@@ -474,11 +475,14 @@ impl<'a> Run<'a> {
     /// Opens the derived secrets that hash `name` before its value is asked for.
     fn derived(&mut self, name: &Name) -> Result<Vec<Derived<'a>>, SetError> {
         let (secrets, root) = (self.secrets, self.root);
-        if let Some(derive) = &secrets[name].definition.derive {
-            return Err(SetError::Derived {
-                name: name.clone(),
-                password: derive.passwords().next().unwrap_or_default().to_owned(),
-            });
+        if secrets[name].definition.derive.is_some() {
+            let err = &self.say.err;
+            eprintln!(
+                "{} {} is derived, and sauce generate or the next change of a password that it reads writes it again",
+                err.mark(Mark::Warning),
+                err.name(name.as_str())
+            );
+            return Ok(Vec::new());
         }
         if derive::hashing(secrets, name).next().is_none() {
             return Ok(Vec::new());
@@ -616,14 +620,12 @@ impl<'a> Run<'a> {
         &self,
         name: &Name,
         issuer: Option<(&dyn Plugin, &Declaration)>,
-        bound: usize,
         inputs: &Inputs<'_>,
         required_by: Option<&Name>,
     ) -> Result<Token, SetError> {
         let Some((plugin, declaration)) = issuer else {
-            let value = self.read(name, bound, required_by)?;
-            self.inspect(name, &value)?;
-            let found = if self.network {
+            let (value, usual) = self.value(name, required_by)?;
+            let found = if self.terminal && usual {
                 self.check_url(name, &value)?
             } else {
                 None
@@ -633,33 +635,45 @@ impl<'a> Run<'a> {
                 ..Token::plain(value)
             });
         };
-        if self.network
-            && self.terminal
+        if self.terminal
             && let Some(token) = self.offer(name, plugin, declaration, inputs)?
         {
-            self.inspect(name, &token.value).map_err(|source| {
+            self.refuse(name, &token.value).map_err(|source| {
                 source.with_orphan(name, token.made(Some(plugin), inputs).as_ref())
             })?;
+            self.warn(name, &token.value);
             return Ok(token);
         }
         if self.terminal {
             self.steps(name, plugin, declaration, inputs);
         }
-        let value = self.read(name, bound, required_by)?;
-        self.inspect(name, &value)?;
-        self.check_provider(name, plugin, value, inputs)
+        match self.value(name, required_by)? {
+            (value, true) => self.check_provider(name, plugin, value, inputs),
+            (value, false) => Ok(Token::plain(value)),
+        }
     }
 
-    fn read(
-        &self,
-        name: &Name,
-        bound: usize,
-        required_by: Option<&Name>,
-    ) -> Result<Value, SetError> {
+    /// Asks again on a terminal when the person does not save an unusual value, and says whether the value was usual, because only such a value goes to a provider.
+    fn value(&self, name: &Name, required_by: Option<&Name>) -> Result<(Value, bool), SetError> {
+        loop {
+            let value = self.read(name, required_by)?;
+            self.refuse(name, &value)?;
+            if !self.warn(name, &value) {
+                return Ok((value, true));
+            }
+            if !self.terminal
+                || say::ask(&self.say.err, "Save it anyway?", false).map_err(SetError::Prompt)?
+            {
+                return Ok((value, false));
+            }
+        }
+    }
+
+    fn read(&self, name: &Name, required_by: Option<&Name>) -> Result<Value, SetError> {
         if !self.terminal {
-            let mut bytes = Vec::with_capacity(bound + 1);
+            let mut bytes = Vec::with_capacity(LARGEST + 1);
             io::stdin()
-                .take(u64::try_from(bound + 1).expect("a bound fits in u64"))
+                .take(u64::try_from(LARGEST + 1).expect("the largest value fits in u64"))
                 .read_to_end(&mut bytes)
                 .map_err(SetError::Value)?;
             return Ok(Value::from(bytes));
@@ -713,10 +727,12 @@ impl<'a> Run<'a> {
             let Some(check) = plugin.check_url() else {
                 continue;
             };
-            let address = Address::try_from(value).map_err(|problem| SetError::Shape {
-                name: name.clone(),
-                problem,
-            })?;
+            let Ok(address) = Address::try_from(value) else {
+                continue;
+            };
+            if !self.approved(Action::CheckUrl, name, plugin, address.host())? {
+                continue;
+            }
             let request = Request::start(
                 err,
                 format!(
@@ -744,12 +760,12 @@ impl<'a> Run<'a> {
         value: Value,
         inputs: &Inputs<'_>,
     ) -> Result<Token, SetError> {
-        let Some(host) = plugin
-            .host(inputs)
-            .filter(|_| self.network && self.terminal)
-        else {
+        let Some(host) = plugin.host(inputs).filter(|_| self.terminal) else {
             return Ok(Token::plain(value));
         };
+        if !self.approved(Action::Check, name, plugin, &host)? {
+            return Ok(Token::plain(value));
+        }
         let err = &self.say.err;
         let request = Request::start(
             err,
@@ -816,6 +832,9 @@ impl<'a> Run<'a> {
         let host = plugin
             .host(inputs)
             .expect("a plugin with a credential has a host");
+        if !self.approved(Action::Make, name, plugin, &host)? {
+            return Ok(None);
+        }
         let err = &self.say.err;
         let asked;
         let credential = if let Some(credential) = credential::declared(plugin, inputs) {
@@ -878,15 +897,10 @@ impl<'a> Run<'a> {
         let host = plugin
             .host(inputs)
             .expect("a plugin with a link has a host");
-        let err = &self.say.err;
-        let question = format!(
-            "Create {} with a link from {}?",
-            err.name(name.as_str()),
-            err.host(plugin, &host)
-        );
-        if !say::ask(err, question, true).map_err(SetError::Prompt)? {
+        if !self.approved(Action::Redeem, name, plugin, &host)? {
             return Ok(None);
         }
+        let err = &self.say.err;
         eprintln!("  {} {}", err.dim("Open"), err.link(&link.url));
         eprintln!(
             "  {}",
@@ -930,11 +944,69 @@ impl<'a> Run<'a> {
         Ok(Some(redeemed))
     }
 
-    fn inspect(&self, name: &Name, value: &Value) -> Result<(), SetError> {
+    /// The refusals that stay: an empty value, a value that no file holds, and a password that its hash cannot hold.
+    fn refuse(&self, name: &Name, value: &Value) -> Result<(), SetError> {
         if value.expose().is_empty() {
             return Err(SetError::Empty);
         }
-        check_value(self.secrets, name, value)
+        if value.expose().len() > LARGEST {
+            return Err(SetError::TooLong(name.clone()));
+        }
+        derive::inspect(self.secrets, name, value).map_err(|problem| SetError::Unhashable {
+            name: name.clone(),
+            problem,
+        })
+    }
+
+    /// Prints what is unusual about the value, and says whether it printed a warning.
+    fn warn(&self, name: &Name, value: &Value) -> bool {
+        let Some(problem) = unusual(self.secrets, name, value) else {
+            return false;
+        };
+        let err = &self.say.err;
+        eprintln!(
+            "{} the value of {} {problem}",
+            err.mark(Mark::Warning),
+            err.name(name.as_str())
+        );
+        true
+    }
+
+    /// One question covers every request of the action, and Enter answers yes; it shows the warnings of the stored inputs first, so a warned credential or address goes out only after a yes.
+    fn approved(
+        &self,
+        action: Action,
+        name: &Name,
+        plugin: &dyn Plugin,
+        host: &str,
+    ) -> Result<bool, SetError> {
+        let warned: Vec<(&Name, String)> = self.secrets[name]
+            .inputs
+            .iter()
+            .filter_map(|input| {
+                let (value, _) = self.known.get(&input.secret)?;
+                Some((&input.secret, unusual(self.secrets, &input.secret, value)?))
+            })
+            .collect();
+        if action == Action::Make && self.create && warned.is_empty() {
+            return Ok(true);
+        }
+        let err = &self.say.err;
+        for (dependency, problem) in &warned {
+            eprintln!(
+                "{} the value of {} {problem}",
+                err.mark(Mark::Warning),
+                err.name(dependency.as_str())
+            );
+        }
+        let (name, host) = (err.name(name.as_str()), err.host(plugin, host));
+        let what = match action {
+            Action::Check | Action::CheckUrl => format!("Check {name} at {host}"),
+            Action::Make => format!("Create {name} at {host}"),
+            Action::Redeem => format!("Create {name} with a link from {host}"),
+        };
+        let question = format!("{what}? {}", say::sends(plugin.requests(action)));
+        say::ask(err, question, true).map_err(SetError::Prompt)
     }
 
     /// Found once, so that gpg asks at most once.
@@ -985,7 +1057,7 @@ impl<'a> Run<'a> {
             identity,
             yes: choices.yes,
             terminal,
-            network: choices.network,
+            create: false,
             say: Say::new(&secrets),
             admin: None,
             known: BTreeMap::new(),
@@ -1008,6 +1080,7 @@ impl<'a> Run<'a> {
                 });
             run.write(dependency, no_dates, required_by, true)?;
         }
+        run.create = choices.create;
         run.write(&name, dates, None, !choices.header_shown)
     }
 }
@@ -1030,31 +1103,33 @@ pub fn set(
     }
 }
 
-pub fn check_value(
-    secrets: &BTreeMap<Name, Secret<'_>>,
-    name: &Name,
-    value: &Value,
-) -> Result<(), SetError> {
+/// What is unusual about a value, which sauce saves after a warning, in words that never quote the value.
+pub fn unusual(secrets: &BTreeMap<Name, Secret<'_>>, name: &Name, value: &Value) -> Option<String> {
     let definition = secrets[name].definition;
-    let prefix = definition.prefix();
-    if !value.expose().starts_with(prefix.as_bytes()) {
-        return Err(SetError::Prefix {
-            name: name.clone(),
-            prefix: prefix.to_owned(),
-        });
+    let recipe = Recipe::new(definition).ok().flatten();
+    if let Some(bound) = definition.declared_bound(recipe.as_ref())
+        && value.expose().len() > bound
+    {
+        let shows = if format::grows_step(bound, value.expose().len()) {
+            ", so its file shows a larger size than declared"
+        } else {
+            ""
+        };
+        return Some(format!(
+            "is longer than its bound of {bound} bytes{shows}; raise maxLength in its declaration to declare it"
+        ));
     }
-    let shape = |problem| SetError::Shape {
-        name: name.clone(),
-        problem,
-    };
-    input::inspect(secrets, name, value).map_err(shape)?;
-    derive::inspect(secrets, name, value).map_err(shape)?;
-    if let Some(declaration) = &definition.issuer {
-        let plugin =
-            issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
-        plugin.inspect(value).map_err(shape)?;
+    if let Some(recipe) = recipe
+        && let Err(problem) = recipe.inspect(value.expose())
+    {
+        return Some(problem);
     }
-    Ok(())
+    if let Err(problem) = input::inspect(secrets, name, value) {
+        return Some(problem.to_owned());
+    }
+    let declaration = definition.issuer.as_ref()?;
+    let plugin = issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
+    plugin.inspect(value).err().map(str::to_owned)
 }
 
 fn record(

@@ -33,6 +33,7 @@ const MACHINE_MANIFEST: &str =
 /// Each worker starts a Nix evaluator, so cap concurrent evaluator memory use.
 const RETRY_WORKERS: usize = 4;
 
+/// The bound of a secret that declares none, whose step is the smallest one, so every short value has the same size.
 const SET_BOUND: usize = 252;
 
 #[derive(Debug, thiserror::Error)]
@@ -258,16 +259,6 @@ impl Definition {
     }
 
     #[must_use]
-    pub fn prefix(&self) -> &str {
-        match (&self.generator, &self.once) {
-            (Some(Generator { prefix, .. }), _) | (None, Some(Once { prefix, .. })) => {
-                prefix.as_deref().unwrap_or_default()
-            }
-            (None, None) => "",
-        }
-    }
-
-    #[must_use]
     pub fn made_by(&self) -> String {
         if let Some(issuer) = &self.issuer {
             return issuer.r#type.clone();
@@ -346,14 +337,20 @@ impl Definition {
             .map(|declaration| Sha256::digest(declaration).into())
     }
 
+    /// The bound that `maxLength`, the recipe or `derive` states, which a value passes only with a warning.
+    #[must_use]
+    pub fn declared_bound(&self, recipe: Option<&Recipe>) -> Option<usize> {
+        self.max_length.or_else(|| match (recipe, &self.derive) {
+            (Some(recipe), _) => Some(recipe.bound()),
+            (None, Some(derive)) => Some(derive.bound()),
+            (None, None) => None,
+        })
+    }
+
+    /// The bound whose step pads a value that fits it.
     #[must_use]
     pub fn bound(&self, recipe: Option<&Recipe>) -> usize {
-        self.max_length
-            .unwrap_or_else(|| match (recipe, &self.derive) {
-                (Some(recipe), _) => recipe.bound(),
-                (None, Some(derive)) => derive.bound(),
-                (None, None) => SET_BOUND,
-            })
+        self.declared_bound(recipe).unwrap_or(SET_BOUND)
     }
 
     fn check(&self, name: &Name) -> Result<(), RuleError> {

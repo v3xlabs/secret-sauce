@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::format::{Date, Name, Value};
 use crate::issuer::{
-    Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Made,
-    Plan, Plugin, RequestError, Role, http::agent, timestamp::Timestamp,
+    Action, Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs,
+    Made, Plan, Plugin, RequestError, Role, http::agent, timestamp::Timestamp,
 };
 use api::{Api, BASE, HOST, LONGEST_TOKEN, TokenId, Verified};
 use settings::Settings;
@@ -83,6 +83,14 @@ impl Plugin for CloudflareToken {
             _ => Err(
                 "is not a Cloudflare user API token; it starts with cfut_, or is 40 letters, digits, `-` and `_`",
             ),
+        }
+    }
+
+    fn requests(&self, action: Action) -> &'static [&'static str] {
+        match action {
+            Action::Check => &["token verify"],
+            Action::Make => &["permission groups", "create"],
+            Action::CheckUrl | Action::Redeem => &[],
         }
     }
 

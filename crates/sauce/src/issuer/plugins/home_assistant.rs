@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::format::{Date, Name, Value};
 use crate::issuer::{
-    Brand, Declaration, DeclarationError, Description, InputKey, Inputs, Plugin, Role,
+    Action, Brand, Declaration, DeclarationError, Description, InputKey, Inputs, Plugin, Role,
 };
 
 /// Home Assistant's frontend sends this as `lifespan`.
@@ -108,6 +108,10 @@ impl Plugin for HomeAssistantToken {
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str> {
         Jwt::from(value).expiry().map(|_| ())
+    }
+
+    fn requests(&self, _: Action) -> &'static [&'static str] {
+        &[]
     }
 
     fn expires(&self, value: &Value) -> Option<Date> {

@@ -5,7 +5,7 @@ use age_core::format::FileKey;
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as BASE64};
 use sauce::format::{
     Facts, InputVersion, Issuer, Key, Name, Opener, ReadError, Reader, Value, WriteError, look,
-    read, write,
+    read, value_bound, write,
 };
 
 const NAME: &str = "kanidm/oauth2/freshrss";
@@ -196,17 +196,24 @@ fn a_file_with_an_issuer_is_format_2_and_opens_under_no_other_number() {
 }
 
 #[test]
-fn a_value_longer_than_its_bound_is_refused() {
-    let readers = [reader("admin", &Identity::generate())];
+fn a_value_longer_than_its_bound_takes_the_step_that_holds_it_up_to_the_largest() {
+    let admin = Identity::generate();
+    let readers = [reader("admin", &admin)];
+    let long = vec![b'a'; 300];
+    let text = write_for(&long, 252, &facts(None), &readers);
+    assert_eq!(value_bound(&text).unwrap(), 1020);
+    let (value, _) = read(&text, &name(NAME), Opener::Age(&admin)).unwrap();
+    assert_eq!(value.expose(), long);
+
     let written = write(
         &name(NAME),
-        &Value::from(b"123456".to_vec()),
+        &Value::from(vec![b'a'; 65_533]),
         &facts(None),
-        5,
+        252,
         &readers,
         |_, _| unreachable!("the value is refused first"),
     );
-    assert!(matches!(written, Err(WriteError::TooLong(5))));
+    assert!(matches!(written, Err(WriteError::TooLong)));
 }
 
 #[test]

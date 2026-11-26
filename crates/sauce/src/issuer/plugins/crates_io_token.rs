@@ -5,7 +5,7 @@ use std::{borrow::Borrow, num::NonZero};
 use serde::Deserialize;
 
 use crate::format::{Name, Value};
-use crate::issuer::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::issuer::{Action, Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
 
 const NEW_TOKEN: &str = "https://crates.io/settings/tokens/new";
 
@@ -163,6 +163,10 @@ impl Plugin for CratesIoToken {
             }
             _ => Err("is not a crates.io token; it is cio and 32 letters or digits"),
         }
+    }
+
+    fn requests(&self, _: Action) -> &'static [&'static str] {
+        &[]
     }
 }
 

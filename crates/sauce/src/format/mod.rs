@@ -40,8 +40,8 @@ pub enum Opener<'a> {
 pub enum WriteError {
     #[error("the bound of {0} bytes is larger than the largest step holds")]
     Bound(usize),
-    #[error("the value is longer than its bound of {0} bytes")]
-    TooLong(usize),
+    #[error("the value is longer than the largest step holds")]
+    TooLong,
     #[error("the facts do not fit in the largest step")]
     Facts,
     #[error("the facts have both a generator and an issuer, and a file has one of them or neither")]
@@ -119,7 +119,7 @@ impl Reader {
     }
 }
 
-/// Pad to the declared bound's step so ciphertext length does not reveal the value's length.
+/// Pad to the step of the declared bound so ciphertext length does not reveal the value's length, or to the step that holds a longer value.
 pub fn write(
     name: &Name,
     value: &Value,
@@ -128,10 +128,8 @@ pub fn write(
     readers: &[Reader],
     mut pgp: impl FnMut(&str, &FileKey) -> io::Result<Vec<u8>>,
 ) -> Result<String, WriteError> {
-    let value_step = Step::holding(bound).ok_or(WriteError::Bound(bound))?;
-    if value.expose().len() > bound {
-        return Err(WriteError::TooLong(bound));
-    }
+    Step::holding(bound).ok_or(WriteError::Bound(bound))?;
+    let value_step = Step::holding(bound.max(value.expose().len())).ok_or(WriteError::TooLong)?;
     if facts.generator.is_some() && facts.issuer.is_some() {
         return Err(WriteError::Origin);
     }
@@ -280,7 +278,9 @@ pub fn value_bound(text: &str) -> Result<usize, ParseError> {
         .saturating_sub(seal::TAG_BYTES + seal::LENGTH_BYTES))
 }
 
-pub fn has_step(text: &str, bound: usize) -> Result<bool, ParseError> {
-    let file = File::parse(text)?;
-    Ok(Step::holding(bound).is_some_and(|step| file.value.len() == step.sealed_length()))
+/// Whether a value of `length` bytes takes a larger step than `bound` gives, which shows in the size of the file.
+#[must_use]
+pub fn grows_step(bound: usize, length: usize) -> bool {
+    let size = |length| Step::holding(length).map_or(usize::MAX, Step::sealed_length);
+    size(length) > size(bound)
 }

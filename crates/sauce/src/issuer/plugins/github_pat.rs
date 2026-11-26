@@ -6,7 +6,8 @@ use serde::Deserialize;
 
 use crate::format::{Date, Name, Value};
 use crate::issuer::{
-    Brand, Check, Declaration, DeclarationError, Description, Inputs, Plugin, RequestError, http,
+    Action, Brand, Check, Declaration, DeclarationError, Description, Inputs, Plugin, RequestError,
+    http,
 };
 
 const HOST: &str = "api.github.com";
@@ -310,6 +311,13 @@ impl Plugin for GithubPat {
                 "is a classic GitHub token; this declaration needs a fine-grained token, which starts with github_pat_",
             ),
             _ => Err("is not a fine-grained GitHub token; it starts with github_pat_"),
+        }
+    }
+
+    fn requests(&self, action: Action) -> &'static [&'static str] {
+        match action {
+            Action::Check => &["token check"],
+            Action::CheckUrl | Action::Make | Action::Redeem => &[],
         }
     }
 

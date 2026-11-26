@@ -25,16 +25,16 @@ use sauce::{
     issuer,
     manifest::{
         FolderError, Machines, RuleError, Secret,
-        recipe::{Recipe, RecipeError},
+        recipe::{LARGEST, Recipe, RecipeError},
     },
     progress::Step,
     publish::{self, PublishError, Update},
 };
 use zeroize::Zeroizing;
 
-use crate::command::{
-    rotate::Pattern,
-    set::{self, SetError},
+use crate::{
+    command::{rotate::Pattern, set},
+    terminal::say::{self, Mark, Say},
 };
 use buffer::{Buffer, Entry, Found, LeftOut, Problem, Saved};
 
@@ -108,6 +108,8 @@ pub enum EditError {
     NotText(#[source] std::str::Utf8Error),
     #[error("the buffer still has errors, and nothing was written")]
     Unresolved,
+    #[error("cannot ask on the terminal: {0}")]
+    Prompt(#[source] io::Error),
     #[error("{0} is at the last version that a file can count")]
     Version(Name),
     #[error(transparent)]
@@ -169,6 +171,13 @@ struct Review<'a> {
     opened: &'a [Opened<'a>],
     names: &'a [&'a Name],
     secrets: &'a BTreeMap<Name, Secret<'a>>,
+}
+
+/// Problems keep the buffer open, and warnings ask before the write.
+struct Checked<'a> {
+    changed: Vec<(&'a Opened<'a>, Zeroizing<String>)>,
+    problems: Vec<Problem>,
+    warnings: Vec<Problem>,
 }
 
 impl Folder {
@@ -446,7 +455,7 @@ impl<'a> Opened<'a> {
     ) -> Result<Edited, EditError> {
         let name = self.name;
         let value = Value::from(value.as_bytes().to_vec());
-        let certificate = certificate::expires(value.expose(), self.bound);
+        let certificate = certificate::expires(value.expose());
         let facts = match &self.stored {
             Some(stored) => Facts {
                 version: stored
@@ -628,28 +637,48 @@ impl<'a> Review<'a> {
             let bytes = session.run(shown.as_str().as_bytes())?;
             let text = std::str::from_utf8(&bytes).map_err(EditError::NotText)?;
             let saved = Saved::new(text);
-            let body = match &body_before {
-                None => text,
-                Some(before)
-                    if saved.without_comments() == Saved::new(before).without_comments() =>
-                {
-                    return Err(EditError::Unresolved);
-                }
-                Some(_) => saved.without_problems(errors_before),
+            if body_before.as_ref().is_some_and(|before| {
+                saved.without_comments() == Saved::new(before).without_comments()
+            }) {
+                return Err(EditError::Unresolved);
+            }
+            let body = if errors_before == 0 {
+                text
+            } else {
+                saved.without_problems(errors_before)
             };
-            let problems = match self.check(body) {
-                Ok(changed) => return Ok(changed),
-                Err(problems) => problems,
-            };
-            errors_before = problems.len();
+            let Checked {
+                changed,
+                mut problems,
+                warnings,
+            } = self.check(body);
+            if problems.is_empty() && (warnings.is_empty() || self.save_anyway(&warnings)?) {
+                return Ok(changed);
+            }
             body_before = Some(Zeroizing::new(body.to_owned()));
+            problems.extend(warnings);
+            problems.sort_by_key(|problem| problem.line);
+            errors_before = problems.len();
             shown = Buffer::reopened(problems, body);
         }
     }
 
-    fn check(&self, text: &str) -> Result<Vec<(&'a Opened<'a>, Zeroizing<String>)>, Vec<Problem>> {
+    /// Prints the warnings, and with no terminal saves with no question.
+    fn save_anyway(&self, warnings: &[Problem]) -> Result<bool, EditError> {
+        let err = Say::new(self.secrets).err;
+        for warning in warnings {
+            eprintln!("{} {warning}", err.mark(Mark::Warning));
+        }
+        if !say::terminal() {
+            return Ok(true);
+        }
+        say::ask(&err, "Save it anyway?", false).map_err(EditError::Prompt)
+    }
+
+    fn check(&self, text: &str) -> Checked<'a> {
         let (found, mut problems) = Saved::new(text).parse(self.names);
         let mut changed = Vec::new();
+        let mut warnings = Vec::new();
         for Found { name, value, line } in found {
             let opened = self
                 .opened
@@ -669,31 +698,27 @@ impl<'a> Review<'a> {
             if stored == Some(value.as_str()) {
                 continue;
             }
-            if value.len() > opened.bound {
+            if value.len() > LARGEST {
                 problems.push(Problem::at(
                     line,
-                    format!("{name} exceeds max {} B", opened.bound),
+                    format!("{name} is longer than the {LARGEST} bytes that a file holds"),
                 ));
                 continue;
             }
-            if let Err(error) =
-                set::check_value(self.secrets, &name, &Value::from(value.as_bytes().to_vec()))
-            {
-                let problem = match error {
-                    SetError::Prefix { prefix, .. } => format!("{name} must start with {prefix}"),
-                    SetError::Shape { problem, .. } => format!("{name} {problem}"),
-                    error => error.to_string(),
-                };
-                problems.push(Problem::at(line, problem));
+            let checked = Value::from(value.as_bytes().to_vec());
+            if let Err(problem) = derive::inspect(self.secrets, &name, &checked) {
+                problems.push(Problem::at(line, format!("{name} {problem}")));
                 continue;
+            }
+            if let Some(problem) = set::unusual(self.secrets, &name, &checked) {
+                warnings.push(Problem::at(line, format!("{name} {problem}")));
             }
             changed.push((opened, value));
         }
-        if problems.is_empty() {
-            Ok(changed)
-        } else {
-            problems.sort_by_key(|problem| problem.line);
-            Err(problems)
+        Checked {
+            changed,
+            problems,
+            warnings,
         }
     }
 }

@@ -130,8 +130,9 @@ pub fn resolve(
                     plugin: plugin.r#type(),
                     source,
                 })?;
-            let bound = secret.definition.bound(None);
-            if let Some(longest) = plugin.longest().filter(|longest| *longest > bound) {
+            if let Some(bound) = secret.definition.max_length
+                && let Some(longest) = plugin.longest().filter(|longest| *longest > bound)
+            {
                 return Err(IssuerError::Bound {
                     name: name.clone(),
                     plugin: plugin.r#type(),

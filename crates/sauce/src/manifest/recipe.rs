@@ -9,7 +9,7 @@ use crate::manifest::{Definition, Generator, Once};
 const ED25519_BYTES: usize = 387;
 
 /// 4 bytes short of the largest step in `docs/spec/format.md`.
-pub(crate) const LARGEST: usize = 65_532;
+pub const LARGEST: usize = 65_532;
 
 static ENCODINGS: [Encoding; 5] = [
     Encoding {
@@ -186,6 +186,54 @@ impl Recipe {
         }
     }
 
+    /// Says how a value differs from what the recipe makes, in words that never quote the value.
+    pub fn inspect(&self, value: &[u8]) -> Result<(), String> {
+        let (Self::Text { prefix, .. } | Self::Bytes { prefix, .. }) = self else {
+            return Ok(());
+        };
+        let Some(rest) = value.strip_prefix(prefix.as_bytes()) else {
+            return Err(format!(
+                "does not start with {prefix:?}, the prefix of its declaration"
+            ));
+        };
+        match self {
+            Self::Text {
+                encoding, min, max, ..
+            } => {
+                if !rest.iter().all(|byte| encoding.alphabet.contains(byte)) {
+                    return Err(format!(
+                        "has a character that {} does not make",
+                        encoding.name
+                    ));
+                }
+                if value.len() < *min {
+                    return Err(format!(
+                        "is shorter than the {min} bytes that its declaration makes"
+                    ));
+                }
+                if value.len() > *max {
+                    return Err(format!(
+                        "is longer than the {max} bytes that its declaration makes"
+                    ));
+                }
+                Ok(())
+            }
+            Self::Bytes {
+                encoding, count, ..
+            } => {
+                if encoding.holds(rest, *count) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "is not {count} bytes in {}, as its declaration makes",
+                        encoding.name
+                    ))
+                }
+            }
+            Self::Ed25519 => Ok(()),
+        }
+    }
+
     fn generator(generator: &Generator) -> Option<Self> {
         match generator {
             Generator {
@@ -290,6 +338,30 @@ impl Encoding {
         }
         text.resize(prefix.len() + self.length(bytes.len()), b'=');
         text
+    }
+
+    /// Whether `text` is the one spelling that `encode` gives for `count` bytes, so misplaced padding and stray low bits do not pass.
+    fn holds(&self, text: &[u8], count: usize) -> bool {
+        if text.len() != self.length(count) {
+            return false;
+        }
+        let bits = self.bits();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(count));
+        let mut buffer = 0_usize;
+        let mut held = 0;
+        for letter in text.iter().take(count.saturating_mul(8).div_ceil(bits)) {
+            let Some(index) = self.alphabet.iter().position(|known| known == letter) else {
+                return false;
+            };
+            buffer = (buffer << bits) | index;
+            held += bits;
+            if held >= 8 {
+                held -= 8;
+                bytes
+                    .push(u8::try_from((buffer >> held) & 0xff).expect("a masked byte fits in u8"));
+            }
+        }
+        bytes.len() == count && *Zeroizing::new(self.encode(b"", &bytes)) == text
     }
 }
 
@@ -432,6 +504,56 @@ mod tests {
         assert!(
             recipe(r#"{ "encoding": "alphanum", "min": 4, "max": 5, "prefix": "tk_" }"#).is_some()
         );
+    }
+
+    #[test]
+    fn inspect_takes_every_made_value_and_names_what_differs() {
+        for encoding in &ENCODINGS {
+            let name = encoding.name;
+            let mut declarations = vec![format!(
+                r#"{{ "encoding": "{name}", "min": 6, "max": 9, "prefix": "tk_" }}"#
+            )];
+            if encoding.decodes() {
+                declarations.push(format!(
+                    r#"{{ "encoding": "{name}", "bytes": 7, "prefix": "tk_" }}"#
+                ));
+            }
+            for declaration in declarations {
+                let recipe = recipe(&declaration).unwrap();
+                for _ in 0..50 {
+                    assert_eq!(
+                        recipe.inspect(recipe.make().value.expose()),
+                        Ok(()),
+                        "{declaration}"
+                    );
+                }
+            }
+        }
+
+        let token =
+            recipe(r#"{ "encoding": "hex", "min": 8, "max": 10, "prefix": "tk_" }"#).unwrap();
+        let problem = |value: &str| token.inspect(value.as_bytes()).unwrap_err();
+        assert!(problem("ab12cd34").contains("\"tk_\""));
+        assert!(problem("tk_ab12XY").contains("hex"));
+        assert!(problem("tk_ab12").contains("shorter"));
+        assert!(problem("tk_ab12cd34").contains("longer"));
+
+        let padded = recipe(r#"{ "encoding": "base64", "bytes": 1 }"#).unwrap();
+        let unpadded = recipe(r#"{ "encoding": "base64url", "bytes": 1 }"#).unwrap();
+        for (recipe, value, takes) in [
+            (&padded, "QQ==", true),
+            (&padded, "====", false),
+            (&padded, "QR==", false),
+            (&padded, "Q=Q=", false),
+            (&padded, "QQ=", false),
+            (&unpadded, "QQ", true),
+            (&unpadded, "QR", false),
+            (&unpadded, "QQ==", false),
+        ] {
+            assert_eq!(recipe.inspect(value.as_bytes()).is_ok(), takes, "{value}");
+        }
+        let text = recipe(r#"{ "encoding": "base64", "min": 4, "max": 4 }"#).unwrap();
+        assert!(text.inspect(b"ab=c").unwrap_err().contains("base64"));
     }
 
     #[test]

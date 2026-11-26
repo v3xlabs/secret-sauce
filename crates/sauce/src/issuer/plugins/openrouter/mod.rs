@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::format::{Date, Name, Value};
 use crate::issuer::{
-    Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs, Link,
-    Made, NoReference, Plan, Plugin, Redeemed, RequestError, Role, http::agent,
+    Action, Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey, Inputs,
+    Link, Made, NoReference, Plan, Plugin, Redeemed, RequestError, Role, http::agent,
     timestamp::Timestamp,
 };
 use api::{Api, BASE, HOST, KEY_HEX, KEY_PREFIX, KeyHash, LONGEST_KEY, Verifier};
@@ -67,6 +67,15 @@ impl Plugin for OpenRouterKey {
                 Ok(())
             }
             _ => Err("is not an OpenRouter key; it is sk-or-v1- and 64 lowercase hex characters"),
+        }
+    }
+
+    fn requests(&self, action: Action) -> &'static [&'static str] {
+        match action {
+            Action::Check => &["key check"],
+            Action::Make => &["create"],
+            Action::Redeem => &["code exchange", "expiry read"],
+            Action::CheckUrl => &[],
         }
     }
 

@@ -9,6 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex, MutexGuard},
     thread,
+    time::{Duration, Instant},
 };
 
 use age::{secrecy::ExposeSecret as _, x25519::Identity};
@@ -157,6 +158,61 @@ impl Checkout {
             String::from_utf8_lossy(&output.stdout),
             stderr(&output)
         )
+    }
+
+    /// Runs sauce on a terminal through `script`, answers each question once it shows, and stops at `until`.
+    fn terminal(&self, args: &[&str], answers: &[&str], until: &str) -> String {
+        let line = [env!("CARGO_BIN_EXE_sauce")]
+            .iter()
+            .chain(args)
+            .chain(&["--manifest", "manifests.json"])
+            .map(|word| format!("'{word}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut child = Command::new("script")
+            .args(["-qec", &line, "/dev/null"])
+            .current_dir(&self.root.0)
+            .env("SAUCE_IDENTITY", self.root.join("admin.key"))
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("script of util-linux");
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let mut stdout = child.stdout.take().expect("a piped stdout");
+        let reader = Arc::clone(&shown);
+        thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = stdout.read(&mut chunk) {
+                reader
+                    .lock()
+                    .expect("a reader")
+                    .extend_from_slice(&chunk[..read]);
+            }
+        });
+        let text = || String::from_utf8_lossy(&shown.lock().expect("a reader")).into_owned();
+        let questions = |text: &str| text.matches("[Y/n]").count() + text.matches("[y/N]").count();
+        let wait = |done: &dyn Fn(&str) -> bool| {
+            let start = Instant::now();
+            while !done(&text()) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "sauce stopped at:\n{}",
+                    text()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut stdin = child.stdin.take().expect("a piped stdin");
+        for (asked, answer) in answers.iter().enumerate() {
+            wait(&|text| questions(text) > asked);
+            writeln!(stdin, "{answer}").expect("script reads its stdin");
+        }
+        wait(&|text| text.contains(until));
+        drop(child.kill());
+        drop(child.wait());
+        text()
     }
 
     fn fact(&self, fact: &str) -> String {
@@ -553,5 +609,47 @@ fn an_edit_of_the_address_and_the_token_keeps_no_token_id_and_no_address() {
         refused.contains("mattermost/url is at v2, and the token kept no address"),
         "{refused}"
     );
+    assert_eq!(checkout.server().requests.len(), sent);
+}
+
+#[test]
+fn a_create_asks_once_for_every_request_and_a_no_sends_none() {
+    let checkout = Checkout::new();
+    let sent = checkout.server().requests.len();
+
+    let declined = checkout.terminal(&["set", TOKEN], &["n"], "Paste token for");
+    assert!(
+        declined.contains("? It sends 3 requests: version, owner lookup, create. [Y/n]"),
+        "{declined}"
+    );
+    assert_eq!(declined.matches("[Y/n]").count(), 1, "{declined}");
+    assert_eq!(checkout.server().requests.len(), sent);
+
+    checkout.terminal(&["set", TOKEN], &["y"], "Saved");
+    let requests = checkout.server().requests[sent..].to_vec();
+    assert_eq!(
+        requests,
+        [
+            "GET /api/v4/system/ping",
+            "GET /api/v4/users/username/notes",
+            CREATE
+        ],
+    );
+}
+
+#[test]
+fn a_warned_credential_shows_in_the_question_and_a_no_sends_none() {
+    let checkout = Checkout::new();
+    checkout.set("mattermost/admin-token", "Not A Token");
+    let sent = checkout.server().requests.len();
+
+    let shown = checkout.terminal(&["set", TOKEN], &["n"], "Paste token for");
+    let warning = shown
+        .find("! the value of mattermost/admin-token is not a Mattermost token")
+        .expect("the warning of the credential");
+    let question = shown
+        .find("It sends 3 requests")
+        .expect("the question of the create");
+    assert!(warning < question, "{shown}");
     assert_eq!(checkout.server().requests.len(), sent);
 }

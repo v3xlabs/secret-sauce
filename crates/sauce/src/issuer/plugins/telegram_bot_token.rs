@@ -2,7 +2,7 @@
 
 use crate::format::{Name, Value};
 
-use crate::issuer::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::issuer::{Action, Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
 
 /// `ClientManager::send` in telegram-bot-api answers 401 to a longer token before it looks for the bot.
 const LONGEST_TOKEN: usize = 80;
@@ -84,6 +84,10 @@ impl Plugin for TelegramBotToken {
                 "is not a Telegram bot token; it is the ID of the bot, a colon and a secret, in at most 80 bytes",
             )
         }
+    }
+
+    fn requests(&self, _: Action) -> &'static [&'static str] {
+        &[]
     }
 }
 

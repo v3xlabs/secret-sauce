@@ -14,12 +14,17 @@ use sauce::{
     derive,
     format::{self, Date, Facts, Name, Value},
     identity::gpg,
-    issuer::input,
-    manifest::{Machines, RuleError, Secret, recipe::Recipe},
+    issuer,
+    manifest::{
+        Definition, Machines, RuleError, Secret,
+        recipe::{LARGEST, Recipe},
+    },
     progress, publish,
 };
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use zeroize::Zeroizing;
+
+use crate::command::set;
 
 const LARGEST_MAPPING: usize = 1024 * 1024;
 
@@ -239,6 +244,7 @@ impl<'a> Step<'a> {
         root: &Path,
         values: &mut [(String, serde_json::Value)],
         dry_run: bool,
+        warnings: &mut Vec<String>,
     ) -> Step<'a> {
         let secret = &secrets[name];
         let mut found = values.iter_mut().filter(|(other, _)| other == key);
@@ -268,15 +274,9 @@ impl<'a> Step<'a> {
             Ok(recipe) => secret.definition.bound(recipe.as_ref()),
             Err(error) => return Step::Refuse(format!("{key:?}: secret {name}: {error}")),
         };
-        if value.expose().len() > bound {
+        if value.expose().len() > LARGEST {
             return Step::Refuse(format!(
-                "{key:?}: the value is longer than the bound of {name}, {bound} bytes"
-            ));
-        }
-        let prefix = secret.definition.prefix();
-        if !value.expose().starts_with(prefix.as_bytes()) {
-            return Step::Refuse(format!(
-                "{key:?}: the value of {name} must start with {prefix:?}, the prefix of its declaration"
+                "{key:?}: the value of {name} is longer than the {LARGEST} bytes that a file holds"
             ));
         }
         let path = match secret.path(name, root) {
@@ -296,23 +296,30 @@ impl<'a> Step<'a> {
                 return Step::Refuse(format!("{key:?}: cannot read {}: {error}", path.display()));
             }
         }
-        if secret.definition.issuer.is_some() {
-            return Step::Refuse(format!(
-                "{key:?}: {name} has an issuer; run `sauce set {name}` to enter its token"
-            ));
+        for derived in derive::hashing(secrets, name) {
+            let hashes = match secrets[derived].path(derived, root) {
+                Ok(path) => fs::symlink_metadata(&path),
+                Err(error) => return Step::Refuse(format!("{key:?}: {error}")),
+            };
+            match hashes {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => {
+                    return Step::Refuse(format!(
+                        "{key:?}: {derived} hashes {name}; run `sauce set {name}` so that sauce writes {derived} with it"
+                    ));
+                }
+            }
+        }
+        if let Err(problem) = derive::inspect(secrets, name, &value) {
+            return Step::Refuse(format!("{key:?}: the value of {name} {problem}"));
+        }
+        if let Some(problem) = set::unusual(secrets, name, &value) {
+            warnings.push(format!("warning: {key:?}: the value of {name} {problem}"));
         }
         if secret.definition.derive.is_some() {
-            return Step::Refuse(format!(
-                "{key:?}: {name} is derived, and sauce writes it when one of its passwords changes"
+            warnings.push(format!(
+                "warning: {key:?}: {name} is derived, and sauce generate or the next change of a password that it reads writes it again"
             ));
-        }
-        if let Some(derived) = derive::hashing(secrets, name).next() {
-            return Step::Refuse(format!(
-                "{key:?}: {derived} hashes {name}; run `sauce set {name}` so that sauce writes {derived} with it"
-            ));
-        }
-        if let Err(problem) = input::inspect(secrets, name, &value) {
-            return Step::Refuse(format!("{key:?}: the value of {name} {problem}"));
         }
         if dry_run {
             return match format::validate_readers(&secret.readers) {
@@ -320,16 +327,7 @@ impl<'a> Step<'a> {
                 Err(error) => Step::Refuse(format!("{key:?}: cannot encrypt {name}: {error}")),
             };
         }
-        let facts = Facts {
-            version: 1,
-            set: Date::today(),
-            issued: None,
-            expires: certificate::expires(value.expose(), bound).and_then(Certificate::date),
-            generator: None,
-            issuer: None,
-            formerly: Vec::new(),
-            revoke: false,
-        };
+        let facts = facts(secret.definition, &value);
         match format::write(name, &value, &facts, bound, &secret.readers, gpg::wrap) {
             Ok(text) => Step::Import {
                 key,
@@ -411,6 +409,7 @@ pub fn import(
     let mut steps = Vec::with_capacity(pairs.len());
     let mut keys = HashSet::with_capacity(pairs.len());
     let mut names = HashSet::with_capacity(pairs.len());
+    let mut warnings = Vec::new();
     for (key, target) in &pairs {
         let step = if keys.insert(key) {
             match target
@@ -423,7 +422,15 @@ pub fn import(
                 Some((name, _)) if !names.insert(name) => {
                     Step::Refuse(format!("{key:?}: an earlier sops key also maps to {name}"))
                 }
-                Some((name, _)) => Step::new(key, name, &secrets, root, &mut values, dry_run),
+                Some((name, _)) => Step::new(
+                    key,
+                    name,
+                    &secrets,
+                    root,
+                    &mut values,
+                    dry_run,
+                    &mut warnings,
+                ),
             }
         } else {
             Step::Refuse(format!("{key:?}: the mapping names this sops key twice"))
@@ -433,6 +440,10 @@ pub fn import(
     drop(working);
     // serde_json filled the pairs and nobody wipes them, so they leave memory now.
     drop(values);
+
+    for warning in &warnings {
+        eprintln!("{warning}");
+    }
 
     let refused: Vec<_> = steps
         .iter()
@@ -448,4 +459,37 @@ pub fn import(
         return Err(ImportError::Refused(refused.len()));
     }
     Steps(steps).publish(dry_run)
+}
+
+/// The facts of a value from sops, which has no provider record, as a token set by hand.
+fn facts(definition: &Definition, value: &Value) -> Facts {
+    let certificate = certificate::expires(value.expose()).and_then(Certificate::date);
+    let (expires, issuer) = match &definition.issuer {
+        Some(declaration) => {
+            let plugin =
+                issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
+            (
+                plugin
+                    .expires(value)
+                    .or(certificate)
+                    .or_else(|| Date::today().after(declaration.days?.get())),
+                Some(
+                    declaration
+                        .record(None)
+                        .expect("a record with no ref has no ref to refuse"),
+                ),
+            )
+        }
+        None => (certificate, None),
+    };
+    Facts {
+        version: 1,
+        set: Date::today(),
+        issued: None,
+        expires,
+        generator: None,
+        issuer,
+        formerly: Vec::new(),
+        revoke: false,
+    }
 }

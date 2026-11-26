@@ -97,10 +97,11 @@ Before encryption, `value` and `facts` are each padded with zero bytes to one si
 The steps are 256 bytes, 1 KiB, 4 KiB, 8 KiB, 16 KiB, 32 KiB and 64 KiB.
 The padded bytes start with the length of the content, so the largest secret is 4 bytes short of 64 KiB.
 
-The step of `value` follows the bound that you declared, not the secret itself.
-The bound is `maxLength` when you declared it, else the longest value that the `generator` or `once` can make, prefix included, else 252 bytes.
+The step of `value` follows the bound that you declared, not the secret itself, as long as the value fits it.
+The declared bound is `maxLength` when you declared it, else the longest value that the `generator` or `once` can make, prefix included, else the sum of the lines of a `derive`.
+A secret with none of these declares no bound, and its value takes the smallest step that holds it, so a value of up to 252 bytes takes the 256-byte step.
 A declared `maxLength` is never shorter than the longest value of its generator.
-`sauce` takes the smallest step that holds the bound, and it refuses a secret that is longer than its bound.
+`sauce` takes the smallest step that holds the bound, or the value when it is longer than its declared bound, and only a value longer than the largest step holds, 65,532 bytes, is refused.
 
 The step of `facts` is the smallest step that holds the former names, the inputs and every other fact at its longest.
 A file of format 1 counts `generator`, and a file of format 2 counts `issuer` at a type of 32 characters and a `ref` of 64, because the format number shows which of the two a file can hold.
@@ -108,6 +109,7 @@ So the step stays the same when an optional fact comes or goes.
 It is 256 bytes for a file of format 1 and 1 KiB for a file of format 2, unless the former names or the inputs are many or long.
 
 From the size of `value`, a reader of the repository learns its step, and so only the range of the bound you declared.
+A value that you saved over its declared bound shows a larger size than you declared only when it takes a larger step than the bound, and one that fits the same step shows nothing more.
 An API key, a password, a phone number, a port and a boolean all take the 256-byte step, and their `value` fields have the same length.
 A private key or a certificate takes a larger step, and its size shows that it is large.
 The size of `facts` shows nothing, except that a secret has many or long former names, which git history shows anyway.

@@ -221,6 +221,15 @@ pub fn terminal() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
+/// Names every request of an action, so the question that asks first covers them all.
+pub fn sends(requests: &[&str]) -> String {
+    let count = match requests.len() {
+        1 => String::from("1 request"),
+        count => format!("{count} requests"),
+    };
+    format!("It sends {count}: {}.", requests.join(", "))
+}
+
 pub fn error(error: &dyn Error) {
     let palette = Palette::stderr();
     let text = error.to_string();

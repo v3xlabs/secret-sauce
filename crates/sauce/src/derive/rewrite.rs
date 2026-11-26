@@ -168,9 +168,11 @@ impl<'a> Derived<'a> {
         admin: &Admin,
     ) -> Result<Option<Update<'_>>, RewriteError> {
         let scheme = self.derive.scheme;
+        // A file with no digest came from `sauce set` or `sauce import`, so its lines get no `verify`, whose cost they choose.
         let old = self
             .stored
             .as_ref()
+            .filter(|stored| stored.facts.generator.is_some())
             .map(|stored| Lines::parse(stored.value.expose()))
             .unwrap_or_default();
         for (password, value) in written {

@@ -71,6 +71,15 @@ pub struct Credential {
     pub page: Option<&'static str>,
 }
 
+/// A provider action that `sauce set` asks about once on a terminal before its first request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Check,
+    CheckUrl,
+    Make,
+    Redeem,
+}
+
 pub trait Plugin: Sync {
     fn r#type(&self) -> &'static str;
 
@@ -88,6 +97,9 @@ pub trait Plugin: Sync {
     ) -> Result<Description, DeclarationError>;
 
     fn inspect(&self, value: &Value) -> Result<(), &'static str>;
+
+    /// Names every request of `action`, in the order that the plugin sends them, so one question covers them all.
+    fn requests(&self, action: Action) -> &'static [&'static str];
 
     fn expires(&self, _: &Value) -> Option<Date> {
         None

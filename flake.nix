@@ -612,6 +612,18 @@
                 files > before
                 sauce generate $flags
                 files | cmp before -
+
+                sed 's|^luc:\$2b\$10\$|luc:$2b$31$|' htpasswd > raw
+                sauce set radicale/htpasswd $flags < raw 2> out
+                grep -x '! radicale/htpasswd is derived, and sauce generate or the next change of a password that it reads writes it again' out
+                timeout 60 sauce generate $flags
+                sauce get radicale/htpasswd --print $flags > htpasswd
+                python - <<'EOF'
+                import bcrypt
+                lines = dict(line.split(":", 1) for line in open("htpasswd").read().splitlines())
+                assert lines["luc"].startswith("$2b$10$"), lines["luc"][:7]
+                assert bcrypt.checkpw(b"correct horse", lines["luc"].encode())
+                EOF
                 touch $out
               '';
           list =
@@ -839,19 +851,20 @@
                 fi
                 grep -F SOPS_AGE_KEY_CMD error
 
-                if head -c 253 /dev/zero | tr '\0' a | sauce set ddclient/api-token $flags; then
-                  exit 1
-                fi
+                export SAUCE_IDENTITY=$keys/admin.key
+                stored() { grep '^value: ' example/secrets/ddclient/api-token.sauce.yaml | cut -d' ' -f2 | base64 -d | wc -c; }
+                head -c 253 /dev/zero | tr '\0' a | sauce set ddclient/api-token $flags 2> error
+                test ! -s error
+                [[ $(stored) -eq 1040 ]]
                 longFlags="--manifest ${longManifests}"
-                if head -c 4097 /dev/zero | tr '\0' a | sauce set ddclient/api-token $longFlags 2> error; then
-                  exit 1
-                fi
-                grep -F '4096' error
-                head -c 4096 /dev/zero | tr '\0' a | sauce set ddclient/api-token $longFlags
-                [[ $(grep '^value: ' example/secrets/ddclient/api-token.sauce.yaml | cut -d' ' -f2 | base64 -d | wc -c) -eq 8208 ]]
+                head -c 4097 /dev/zero | tr '\0' a | sauce set ddclient/api-token $longFlags 2> error
+                grep -x '! the value of ddclient/api-token is longer than its bound of 4096 bytes; raise maxLength in its declaration to declare it' error
+                [[ $(stored) -eq 8208 ]]
+                head -c 4096 /dev/zero | tr '\0' a | sauce set ddclient/api-token $longFlags 2> error
+                test ! -s error
+                [[ $(stored) -eq 8208 ]]
 
                 certs=${certificates}
-                export SAUCE_IDENTITY=$keys/admin.key
                 show() { facts=$(sauce get ddclient/api-token $longFlags); grep -q '^version: ' <<< "$facts"; }
                 fact() { grep '^expires:' <<< "$facts" || true; }
                 expect() { show; [[ $(fact) == "$1" ]]; }
@@ -942,19 +955,34 @@
                 cat out
                 grep -F 'has no random characters or bytes' out
 
-                printf tk_manual | sauce set ntfy/token $flags
-                [[ $(value ntfy/token) == tk_manual ]]
-                if printf manual | sauce set ntfy/token $flags > out 2>&1; then
+                printf tk_manualmanualmanualmanualmanual1 | sauce set ntfy/token $flags 2> out
+                cat out
+                test ! -s out
+                [[ $(value ntfy/token) == tk_manualmanualmanualmanualmanual1 ]]
+                printf manual | sauce set ntfy/token $flags 2> out
+                cat out
+                grep -x '! the value of ntfy/token does not start with "tk_", the prefix of its declaration' out
+                [[ $(value ntfy/token) == manual ]]
+                printf tk_short | sauce set ntfy/token $flags 2> out
+                grep -x '! the value of ntfy/token is shorter than the 32 bytes that its declaration makes' out
+                printf 'tk_%s' "$(head -c 300 /dev/zero | tr '\0' a)" > long
+                sauce set ntfy/token $flags < long 2> out
+                cat out
+                grep -x '! the value of ntfy/token is longer than its bound of 34 bytes, so its file shows a larger size than declared; raise maxLength in its declaration to declare it' out
+                [[ $(value ntfy/token) == "$(cat long)" ]]
+                [[ $(stored token) -eq 1040 ]]
+                head -c 65533 /dev/zero | tr '\0' a > huge
+                if sauce set ntfy/token $flags < huge > out 2>&1; then
                   exit 1
                 fi
                 cat out
-                grep -x 'error: the value of ntfy/token must start with "tk_", the prefix of its declaration' out
-                [[ $(value ntfy/token) == tk_manual ]]
+                grep -x 'error: the value of ntfy/token is longer than the 65532 bytes that a file holds' out
+                [[ $(value ntfy/token) == "$(cat long)" ]]
 
                 on_ramfs() { ${inRuntime} "$@"; }
-                echo 'sed -i "s|^ntfy/token: .*|ntfy/token: tk_edited|" "$1"' > good-editor
+                echo 'sed -i "s|^ntfy/token: .*|ntfy/token: tk_editededitededitededitededited|" "$1"' > good-editor
                 on_ramfs env EDITOR="sh $PWD/good-editor" sauce edit ntfy/token $flags
-                [[ $(value ntfy/token) == tk_edited ]]
+                [[ $(value ntfy/token) == tk_editededitededitededitededited ]]
                 cat > bad-editor <<EOF
                 if grep -qF '# sauce: fix the errors above' "\$1"; then
                   cp "\$1" $PWD/seen
@@ -962,13 +990,20 @@
                   sed -i 's|^ntfy/token: .*|ntfy/token: edited|' "\$1"
                 fi
                 EOF
-                if on_ramfs env EDITOR="sh $PWD/bad-editor" sauce edit ntfy/token $flags > out 2>&1; then
+                if on_ramfs script -qec "env NO_COLOR=1 EDITOR='sh $PWD/bad-editor' sauce edit ntfy/token $flags" /dev/null <<< n > out; then
                   exit 1
                 fi
-                cat out
-                head -n 2 seen | grep -Ex '# error: line [0-9]+: ntfy/token must start with tk_|# sauce: fix the errors above, or quit to cancel' | wc -l | grep -x 2
+                tr -d '\r' < out
+                grep -F 'Save it anyway? [y/N]' out
+                head -n 2 seen | grep -Ex '# error: line [0-9]+: ntfy/token does not start with "tk_", the prefix of its declaration|# sauce: fix the errors above, or quit to cancel' | wc -l | grep -x 2
                 grep -F 'the buffer still has errors, and nothing was written' out
-                [[ $(value ntfy/token) == tk_edited ]]
+                [[ $(value ntfy/token) == tk_editededitededitededitededited ]]
+                on_ramfs script -qec "env EDITOR='sh $PWD/bad-editor' sauce edit ntfy/token $flags" /dev/null <<< y > out
+                [[ $(value ntfy/token) == edited ]]
+                on_ramfs env EDITOR="sh $PWD/good-editor" sauce edit ntfy/token $flags
+                on_ramfs env EDITOR="sh $PWD/bad-editor" sauce edit ntfy/token $flags 2> out
+                grep -Ex '! line [0-9]+: ntfy/token does not start with "tk_", the prefix of its declaration' out
+                [[ $(value ntfy/token) == edited ]]
 
                 age-keygen -o "$TMPDIR/sops.key" 2> /dev/null
                 export SOPS_AGE_KEY_FILE="$TMPDIR/sops.key"
@@ -976,12 +1011,11 @@
                 sops encrypt --age "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" --input-type yaml --output-type yaml plain.yaml > plain.sops.yaml
                 rm plain.yaml example/secrets/ntfy/token.sauce.yaml
                 printf '{ "bad": "ntfy/token" }\n' > bad.json
-                if sauce import plain.sops.yaml bad.json $flags > out 2>&1; then
-                  exit 1
-                fi
+                sauce import plain.sops.yaml bad.json $flags 2> out
                 cat out
-                grep -x 'refuse "bad": the value of ntfy/token must start with "tk_", the prefix of its declaration' out
-                test ! -e example/secrets/ntfy/token.sauce.yaml
+                grep -x 'warning: "bad": the value of ntfy/token does not start with "tk_", the prefix of its declaration' out
+                [[ $(value ntfy/token) == imported ]]
+                rm example/secrets/ntfy/token.sauce.yaml
                 printf '{ "good": "ntfy/token" }\n' > good.json
                 sauce import plain.sops.yaml good.json $flags
                 [[ $(value ntfy/token) == tk_imported ]]
@@ -1433,20 +1467,11 @@
                 [[ $(value ddclient/keep) == other-value ]]
 
                 pat="--manifest ${issuerManifests pat}"
-                printf github_pat_first | sauce set github/pat --no-network --expires 2030-01-02 $pat
-                cat > issued <<EOF
-                if grep -qF '# sauce: fix the errors above' "\$1"; then
-                  cp "\$1" $PWD/seen
-                  sed -i 's|^github/pat: ghp_abcdef$|github/pat: github_pat_second|' "\$1"
-                else
-                  cp "\$1" $PWD/first
-                  sed -i 's|^github/pat: github_pat_first$|github/pat: ghp_abcdef|' "\$1"
-                fi
-                EOF
-                on_ramfs env EDITOR="sh $PWD/issued" sauce edit github/pat $pat | grep -x 'edited github/pat, version 2'
-                grep -A1 -Fx '# github-pat  expires 2030-01-02  notes' first | grep -x 'github/pat: github_pat_first'
-                head -n 1 seen | grep -Ex '# error: line [0-9]+: github/pat is a classic GitHub token; .*'
-                [[ $(sauce get github/pat --print $pat) == github_pat_second ]]
+                printf github_pat_first | sauce set github/pat --expires 2030-01-02 $pat
+                echo 'sed -i "s|^github/pat: github_pat_first$|github/pat: ghp_abcdef|" "$1"' > issued
+                on_ramfs env EDITOR="sh $PWD/issued" sauce edit github/pat $pat 2> out | grep -x 'edited github/pat, version 2'
+                grep -Ex '! line [0-9]+: github/pat is a classic GitHub token; .*' out
+                [[ $(sauce get github/pat --print $pat) == ghp_abcdef ]]
                 sauce get github/pat $pat > facts
                 grep -x 'made by: sauce set, for the github-pat issuer' facts
                 grep -x "expires: $(date -u -d '+90 days' +%F)" facts
@@ -1476,8 +1501,9 @@
                 sauce generate $flags | grep -F 'sauce set github/pat'
                 sauce list $flags 2> /dev/null | grep -E '^github/pat +notes +github-pat '
 
-                script -qec "sauce set github/pat --no-network $flags" /dev/null <<< "$token" > hint
-                if grep -F 'api.github.com' hint; then exit 1; fi
+                script -qec "sauce set github/pat $flags" /dev/null <<< "$token"$'\n'n > hint
+                grep -F 'Check github/pat at api.github.com? It sends 1 request: token check. [Y/n]' hint
+                if grep -F '→ Checking' hint; then exit 1; fi
                 head -n 1 $file | grep -x 'sauce: 2'
                 sauce get github/pat $flags > facts
                 grep -x "expires: $(date -u -d '+90 days' +%F)" facts
@@ -1485,7 +1511,7 @@
                 [[ $(sauce get github/pat --print $flags) == "$token" ]]
 
                 files > before
-                if script -qec "sauce set github/pat $flags" /dev/null <<< "$token" > sent; then exit 1; fi
+                if script -qec "sauce set github/pat $flags" /dev/null <<< "$token"$'\n' > sent; then exit 1; fi
                 grep -F '→ Checking' sent
                 diff before <(files)
 
@@ -1494,8 +1520,9 @@
                 if sauce check 'hedgedoc/*' --yes $flags; then exit 1; fi
                 diff before <(files)
 
-                if printf ghp_abcdef | sauce set github/pat $flags; then exit 1; fi
-                diff before <(files)
+                printf ghp_abcdef | sauce set github/pat $flags 2> out
+                grep -x '! the value of github/pat is a classic GitHub token; this declaration needs a fine-grained token, which starts with github_pat_' out
+                [[ $(sauce get github/pat --print $flags) == ghp_abcdef ]]
                 printf %s "$token" | sauce set github/pat --expires 2030-01-02 $flags
                 sauce get github/pat $flags | grep -x 'expires: 2030-01-02'
 
@@ -1532,8 +1559,21 @@
                 hass="$(printf '{"alg":"HS256","typ":"JWT"}' | b64).$(printf '{"iss":"5d6f2a","iat":1764000000,"exp":2079360000}' | b64).$(head -c 32 /dev/zero | tr '\0' x | b64)"
                 files > before
                 if printf %s "$hass" | sauce set homeassistant/token $ha; then exit 1; fi
-                if script -qec "sauce set homeassistant/token $ha" /dev/null <<< 'http://home.example.org' > /dev/null; then exit 1; fi
                 diff before <(files)
+                printf http://home.example.org | sauce set homeassistant/url $ha 2> out
+                grep -F '! the value of homeassistant/url ' out
+                if printf %s "$hass" | sauce set homeassistant/token $ha 2> out; then exit 1; fi
+                grep -F 'error: homeassistant/token uses homeassistant/url as its ' out
+                rm example/secrets/homeassistant/url.sauce.yaml
+                diff before <(files)
+
+                jq '{ notes: (.notes | .secrets |= with_entries(select(.key | startswith("home")))) }' ${homeAssistantManifests} > walk.json
+                printf http://bad.example.org | sauce set home-assistant/url --manifest $PWD/walk.json 2> /dev/null
+                script -qec "sauce generate --manifest $PWD/walk.json" /dev/null <<< $'y\nn' | tr -d '\r' > walked
+                cat walked
+                grep -F '○ Skipped home-assistant/token' walked
+                grep -F 'Set up homeassistant/token? [Y/n]' walked
+                rm example/secrets/home-assistant/url.sauce.yaml
                 printf https://home.example.org:8123 | sauce set homeassistant/url $ha
                 printf %s "$hass" | sauce set homeassistant/token $ha
                 sauce get homeassistant/token $ha | grep -x 'expires: 2035-11-22'
@@ -1657,6 +1697,7 @@
                   pkgs.age
                   pkgs.jq
                   pkgs.sops
+                  pkgs.util-linux
                 ];
               }
               ''
@@ -1801,17 +1842,17 @@
                 sops encrypt --age "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" --input-type yaml --output-type yaml plain.yaml > bound.sops.yaml
                 rm plain.yaml
                 printf '{ "longer": "hedgedoc/db-password" }\n' > longer.json
-                if sauce import bound.sops.yaml longer.json $boundFlags > out 2>&1; then
-                  exit 1
-                fi
+                sauce import bound.sops.yaml longer.json $boundFlags 2> out
                 cat out
-                grep -x 'refuse "longer": the value is longer than the bound of hedgedoc/db-password, 64 bytes' out
+                grep -x 'warning: "longer": the value of hedgedoc/db-password is longer than its bound of 64 bytes; raise maxLength in its declaration to declare it' out
+                [[ $(grep '^value: ' example/secrets/hedgedoc/db-password.sauce.yaml | cut -d' ' -f2 | base64 -d | wc -c) -eq 272 ]]
+                [[ $(sauce get hedgedoc/db-password --print $boundFlags --identity $admin) == "''${fits}b" ]]
+                rm example/secrets/hedgedoc/db-password.sauce.yaml
                 printf '{ "fits": "hedgedoc/db-password" }\n' > fits.json
                 sauce import bound.sops.yaml fits.json $boundFlags
                 [[ $(sauce get hedgedoc/db-password --print $boundFlags --identity $admin) == "$fits" ]]
-                if printf '%sc' "$fits" | sauce set hedgedoc/db-password $boundFlags --identity $admin; then
-                  exit 1
-                fi
+                printf '%sc' "$fits" | sauce set hedgedoc/db-password $boundFlags --identity $admin 2> out
+                grep -x '! the value of hedgedoc/db-password is longer than its bound of 64 bytes; raise maxLength in its declaration to declare it' out
                 printf '%s' "$fits" | tr b c | sauce set hedgedoc/db-password $boundFlags --identity $admin
                 [[ $(sauce get hedgedoc/db-password --print $boundFlags --identity $admin) == "$(printf '%s' "$fits" | tr b c)" ]]
                 sauce rotate hedgedoc/db-password $boundFlags --identity $admin
@@ -1832,18 +1873,23 @@
                 value=$(sauce get hedgedoc/db-password --print $wideFlags --identity $admin)
                 sauce generate $flags --identity $admin < /dev/null > out
                 cat out
-                grep -x '✓ Re-encrypted hedgedoc/db-password' out
-                [[ $(stored) -eq 272 ]]
+                if grep -F 'Re-encrypted hedgedoc/db-password' out; then exit 1; fi
+                [[ $(stored) -eq 1040 ]]
                 [[ $(sauce get hedgedoc/db-password --print $flags --identity $admin) == "$value" ]]
 
-                head -c 200 /dev/zero | tr '\0' d | sauce set hedgedoc/db-password $wideFlags --identity $admin
-                sum=$(sha256sum < $file)
-                if sauce generate $flags --identity $admin < /dev/null > out 2>&1; then
-                  exit 1
-                fi
-                cat out
-                grep -xF 'error: hedgedoc/db-password has a value longer than its bound of 48 bytes, so sauce generate does not encrypt it again; give it a shorter value with `sauce set hedgedoc/db-password`, or raise its maxLength' out
-                [[ $(sha256sum < $file) == "$sum" ]]
+                rm $file
+                sauce generate $flags --identity $admin < /dev/null
+                [[ $(stored) -eq 272 ]]
+                sauce generate $wideFlags --identity $admin < /dev/null > out
+                grep -x '✓ Re-encrypted hedgedoc/db-password' out
+                [[ $(stored) -eq 1040 ]]
+
+                age-keygen -o "$TMPDIR/second.key" 2> /dev/null
+                second=$(age-keygen -y "$TMPDIR/second.key")
+                jq --arg key "$second" '.notes.adminRecipients.age += [$key]' ${manifests} > readers.json
+                script -qec "sauce generate --manifest $PWD/readers.json --identity $admin" /dev/null <<< $'y\nn\nn\nn\nn\nn\nn\nn\nn\nn' > out
+                grep -F "$second" $file
+                [[ $(stored) -eq 1040 ]]
 
                 jq '.notes.secrets."hedgedoc/db-password".maxLength = 47' ${manifests} > short.json
                 if sauce generate --dry-run --manifest short.json < /dev/null > out 2>&1; then
@@ -1861,13 +1907,13 @@
                 grep -x 'error: notes: sauce.adminRecipients.age and sauce.adminRecipients.pgp are both empty, and every secret needs the key of an admin' out
                 test ! -e example/secrets/ddclient/api-token.sauce.yaml
 
-                longFlags="--manifest ${longManifests}"
+                (( $(wc -c < ${certificates}/first.pem) > 252 ))
                 { printf 'certificate: |\n'; sed 's/^/  /' ${certificates}/first.pem; } > plain.yaml
                 sops encrypt --age "$(age-keygen -y "$SOPS_AGE_KEY_FILE")" --input-type yaml --output-type yaml plain.yaml > cert.sops.yaml
                 rm plain.yaml
                 printf '{ "certificate": "ddclient/api-token" }\n' > cert.json
-                sauce import cert.sops.yaml cert.json $longFlags
-                [[ $(sauce get ddclient/api-token $longFlags --identity $admin | grep '^expires:') == 'expires: 2031-03-04' ]]
+                sauce import cert.sops.yaml cert.json $flags
+                [[ $(sauce get ddclient/api-token $flags --identity $admin | grep '^expires:') == 'expires: 2031-03-04' ]]
                 touch $out
               '';
           symlink =

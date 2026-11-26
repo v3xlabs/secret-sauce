@@ -5,7 +5,7 @@ use std::{borrow::Borrow, fmt::Write as _, num::NonZeroU16};
 use serde::Deserialize;
 
 use crate::format::{Name, Value};
-use crate::issuer::{Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
+use crate::issuer::{Action, Brand, Declaration, DeclarationError, Description, Inputs, Plugin};
 
 /// npm's cap on write access since its token changes of 2025-09-29.
 const LONGEST_WRITE_DAYS: u16 = 90;
@@ -202,6 +202,10 @@ impl Plugin for NpmToken {
             Some(rest) if !rest.is_empty() && rest.iter().all(u8::is_ascii_alphanumeric) => Ok(()),
             _ => Err("is not a granular npm token; it starts with npm_"),
         }
+    }
+
+    fn requests(&self, _: Action) -> &'static [&'static str] {
+        &[]
     }
 }
 

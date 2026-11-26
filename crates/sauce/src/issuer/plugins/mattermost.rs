@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::format::{Date, Name, Value};
 use crate::issuer::{
-    Address, Brand, Check, Credential, Declaration, DeclarationError, Description, InputKey,
-    Inputs, Made, Plugin, RequestError, Role, SecretSetting, UrlCheck,
+    Action, Address, Brand, Check, Credential, Declaration, DeclarationError, Description,
+    InputKey, Inputs, Made, Plugin, RequestError, Role, SecretSetting, UrlCheck,
     http::{self, Fault, agent, bearer},
     timestamp::UnixSecond,
 };
@@ -188,6 +188,15 @@ impl Plugin for MattermostToken {
         match std::str::from_utf8(value.expose()).ok().and_then(Id::new) {
             Some(_) => Ok(()),
             None => Err("is not a Mattermost token; it is 26 characters of `a-z` and `0-9`"),
+        }
+    }
+
+    fn requests(&self, action: Action) -> &'static [&'static str] {
+        match action {
+            Action::Check => &["token check"],
+            Action::CheckUrl => &["ping"],
+            Action::Make => &["version", "owner lookup", "create"],
+            Action::Redeem => &[],
         }
     }
 
