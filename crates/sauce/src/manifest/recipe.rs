@@ -549,14 +549,19 @@ mod tests {
     fn inspect_takes_every_made_value_and_names_what_differs() {
         for encoding in &ENCODINGS {
             let name = encoding.name;
-            let mut declarations = vec![format!(
-                r#"{{ "encoding": "{name}", "min": 6, "max": 9, "prefix": "tk_" }}"#
-            )];
-            if encoding.decodes() {
-                declarations.push(format!(
-                    r#"{{ "encoding": "{name}", "bytes": 7, "prefix": "tk_" }}"#
-                ));
-            }
+            let declarations = if encoding.raw() {
+                vec![format!(r#"{{ "encoding": "{name}", "bytes": 7 }}"#)]
+            } else {
+                let mut declarations = vec![format!(
+                    r#"{{ "encoding": "{name}", "min": 6, "max": 9, "prefix": "tk_" }}"#
+                )];
+                if encoding.decodes() {
+                    declarations.push(format!(
+                        r#"{{ "encoding": "{name}", "bytes": 7, "prefix": "tk_" }}"#
+                    ));
+                }
+                declarations
+            };
             for declaration in declarations {
                 let recipe = recipe(&declaration).unwrap();
                 for _ in 0..50 {
