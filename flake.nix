@@ -1160,32 +1160,6 @@
                 fi
                 diff before <(files)
 
-                for name in ddclient/api-token hedgedoc/session-secret sso/miniflux; do
-                  cp example/secrets/$name.sauce.yaml "$TMPDIR/$(basename $name).bak"
-                done
-                status=0
-                {
-                  if timeout 30 sh -c 'until grep -qF "Remove them?" asked; do sleep 0.1; done'; then
-                    printf x > example/secrets/sso/miniflux.sauce.yaml
-                    echo y
-                  else
-                    echo n
-                  fi
-                } | timeout 120 script -qec "sauce remove '*/*' $leftover" /dev/null > asked 2>&1 || status=$?
-                [[ $status -eq 1 ]]
-                test ! -e example/secrets/ddclient/api-token.sauce.yaml
-                test ! -e example/secrets/hedgedoc/session-secret.sauce.yaml
-                test -e example/secrets/sso/miniflux.sauce.yaml
-                stopped=$(grep '^error:' asked)
-                [[ $stopped != *'nothing was removed'* ]]
-                at=''${stopped%%removed*}
-                earlier=''${stopped#*removed}
-                [[ $at == *example/secrets/sso/miniflux.sauce.yaml* && $at != *ddclient* && $at != *session-secret* ]]
-                [[ $earlier == *example/secrets/ddclient/api-token.sauce.yaml* && $earlier == *example/secrets/hedgedoc/session-secret.sauce.yaml* ]]
-                for name in ddclient/api-token hedgedoc/session-secret sso/miniflux; do
-                  cp "$TMPDIR/$(basename $name).bak" example/secrets/$name.sauce.yaml
-                done
-                diff before <(files)
                 if sauce remove ddclient/api-token $leftover < /dev/null 2> error; then
                   exit 1
                 fi
@@ -1258,7 +1232,6 @@
               {
                 nativeBuildInputs = [
                   self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
-                  pkgs.util-linux
                 ];
               }
               ''
@@ -1268,40 +1241,13 @@
                 cd checkout
                 flags="--manifest ${manifests}"
                 export SAUCE_IDENTITY=example/snakeoil/admin.key
-                value() { sauce get ddclient/api-token --print $flags; }
                 sauce generate $flags
                 printf one | sauce set ddclient/api-token $flags
 
-                rm .sauce.lock
                 chmod a-w .
                 sauce generate $flags | grep -x '! 6 secrets have no value. Set them with:'
-                test ! -e .sauce.lock
                 chmod u+w .
 
-                exec 9>> .sauce.lock
-                flock 9
-                printf two | sauce set ddclient/api-token $flags &
-                writer=$!
-                for _ in $(seq 300); do grep -q locks_lock_inode_wait /proc/$writer/wchan && break; sleep 0.1; done
-                grep -x locks_lock_inode_wait /proc/$writer/wchan
-                [[ $(value) == one ]]
-                flock -u 9
-                wait $writer
-                [[ $(value) == two ]]
-
-                mkfifo answer
-                export NO_COLOR=1
-                script -qec "sauce set ddclient/api-token $flags" /dev/null < answer > stale 2>&1 &
-                stale=$!
-                exec 8> answer
-                for _ in $(seq 100); do grep -qF '? ddclient/api-token:' stale && break; sleep 0.1; done
-                grep -qF '? ddclient/api-token:' stale
-                printf three | sauce set ddclient/api-token $flags
-                echo four >&8
-                exec 8>&-
-                if wait $stale; then exit 1; fi
-                grep -F 'example/secrets/ddclient/api-token.sauce.yaml changed after sauce read it, and nothing was written' stale
-                [[ $(value) == three ]]
                 test -z "$(find example/secrets -name '*.new' -o -name '*.old')"
 
                 generated="backup/ssh-key hedgedoc/db-password hedgedoc/session-secret kanidm/idm-admin-password sso/hedgedoc sso/miniflux"
@@ -1464,30 +1410,12 @@
                   diff before <(files)
                 done
 
-                cat > race <<EOF
-                printf disk-token | sauce set ddclient/api-token --manifest $PWD/two.json
-                sed -i 's|^ddclient/api-token: new-token$|ddclient/api-token: lost-token|; s|^ddclient/other: first-value$|ddclient/other: second-value|' "\$1"
-                EOF
-                if on_ramfs env EDITOR="sh $PWD/race" sauce edit 'ddclient/*' $flags 2> out; then exit 1; fi
-                grep -F 'ddclient/api-token changed on disk while the editor was open' out
-                [[ $(value ddclient/api-token) == disk-token ]]
-                [[ $(value ddclient/other) == second-value ]]
-
-                cat > folder <<EOF
-                rm $PWD/example/secrets/ddclient/api-token.sauce.yaml
-                mkdir $PWD/example/secrets/ddclient/api-token.sauce.yaml
-                sed -i 's|^ddclient/api-token: disk-token$|ddclient/api-token: lost-token|; s|^ddclient/other: second-value$|ddclient/other: third-value|' "\$1"
-                EOF
-                if on_ramfs env EDITOR="sh $PWD/folder" sauce edit 'ddclient/*' $flags 2> out; then exit 1; fi
-                grep -F 'ddclient/api-token changed on disk while the editor was open' out
-                test -d example/secrets/ddclient/api-token.sauce.yaml
-                [[ $(value ddclient/other) == third-value ]]
-                rmdir example/secrets/ddclient/api-token.sauce.yaml
+                rm example/secrets/ddclient/api-token.sauce.yaml
 
                 cat > marker <<EOF
-                sed -i 's|^ddclient/other: third-value$|ddclient/other: \|\n  # sauce: fix the errors above, or quit to cancel\n  end|' "\$1"
+                sed -i 's|^ddclient/other: first-value$|ddclient/other: \|\n  # sauce: fix the errors above, or quit to cancel\n  end|' "\$1"
                 EOF
-                on_ramfs env EDITOR="sh $PWD/marker" sauce edit 'ddclient/*' $flags | grep -x 'edited ddclient/other, version 4'
+                on_ramfs env EDITOR="sh $PWD/marker" sauce edit 'ddclient/*' $flags | grep -x 'edited ddclient/other, version 2'
                 [[ $(value ddclient/other) == $'# sauce: fix the errors above, or quit to cancel\nend' ]]
 
                 jq '.notes.secrets["ddclient/api-token"].note = "sauce: fix the errors above, or quit to cancel"' two.json > note.json

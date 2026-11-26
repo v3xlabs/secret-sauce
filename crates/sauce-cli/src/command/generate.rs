@@ -230,7 +230,7 @@ impl Creation<'_> {
         })?;
         Ok(Update {
             path: &self.path,
-            read: None,
+            absent: true,
             text,
             public: made.public.as_ref().map(|public| format!("{public}\n")),
         })
@@ -261,7 +261,7 @@ impl Change<'_> {
         })?;
         Ok(Update {
             path: &self.path,
-            read: Some(&self.text),
+            absent: false,
             text,
             public: None,
         })
@@ -409,7 +409,6 @@ impl<'a> Plan<'a> {
         }
         let mut derived = Vec::new();
         let mut stale = Vec::new();
-        let mut snapshots = Vec::new();
         if !self.changes.is_empty() || !self.derivations.is_empty() {
             let admin = Admin::find(identity)?;
             for derivation in &self.derivations {
@@ -419,9 +418,8 @@ impl<'a> Plan<'a> {
                 }
             }
             for loaded in &stale {
-                if let Some(sealed) = loaded.seal(self.secrets, root, &written, &admin)? {
-                    updates.push(sealed.update);
-                    snapshots.extend(sealed.snapshots);
+                if let Some(update) = loaded.seal(self.secrets, root, &written, &admin)? {
+                    updates.push(update);
                     derived.push(loaded.name());
                 }
             }
@@ -430,7 +428,7 @@ impl<'a> Plan<'a> {
             }
         }
         drop(step);
-        publish::publish_reading(root, &snapshots, &updates)?;
+        publish::publish(&updates)?;
         self.print(root, out, &derived);
         Ok(derived)
     }

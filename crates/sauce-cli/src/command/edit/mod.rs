@@ -114,11 +114,6 @@ pub enum EditError {
     Encrypt(#[from] format::WriteError),
     #[error(transparent)]
     Publish(#[from] PublishError),
-    #[error(
-        "{} changed on disk while the editor was open, so that edit is lost, and the other changed secrets were written",
-        .0.iter().map(Name::as_str).collect::<Vec<_>>().join(", ")
-    )]
-    ChangedOnDisk(Vec<Name>),
     #[error(transparent)]
     Identity(#[from] IdentityError),
     #[error(transparent)]
@@ -148,7 +143,6 @@ struct Opened<'a> {
 }
 
 struct Stored {
-    text: String,
     value: Zeroizing<String>,
     facts: Facts,
 }
@@ -387,7 +381,6 @@ impl<'a> Opened<'a> {
                         continue;
                     };
                     Some(Stored {
-                        text,
                         value: Zeroizing::new(value.to_owned()),
                         facts,
                     })
@@ -450,7 +443,7 @@ impl<'a> Opened<'a> {
         value: &str,
         secrets: &BTreeMap<Name, Secret<'_>>,
         admin: Option<&Admin>,
-    ) -> Result<Option<Edited>, EditError> {
+    ) -> Result<Edited, EditError> {
         let name = self.name;
         let value = Value::from(value.as_bytes().to_vec());
         let certificate = certificate::expires(value.expose(), self.bound);
@@ -506,7 +499,7 @@ impl<'a> Opened<'a> {
         let _step = Step::show(format!("Encrypting {name}…"));
         let mut updates = vec![Update {
             path: &self.path,
-            read: self.stored.as_ref().map(|stored| stored.text.as_str()),
+            absent: self.stored.is_none(),
             text: format::write(
                 name,
                 &value,
@@ -518,12 +511,10 @@ impl<'a> Opened<'a> {
             public: None,
         }];
         let mut versions = Vec::with_capacity(derived.len());
-        let mut snapshots = Vec::new();
         if let Some(admin) = admin {
             for derived in &derived {
-                if let Some(sealed) = derived.seal(secrets, root, &[(name, &value)], admin)? {
-                    updates.push(sealed.update);
-                    snapshots.extend(sealed.snapshots);
+                if let Some(update) = derived.seal(secrets, root, &[(name, &value)], admin)? {
+                    updates.push(update);
                     versions.push((
                         derived.name().clone(),
                         derived
@@ -533,24 +524,11 @@ impl<'a> Opened<'a> {
                 }
             }
         }
-        match publish::publish_reading(root, &snapshots, &updates) {
-            Ok(()) => Ok(Some(Edited {
-                version: facts.version,
-                derived: versions,
-            })),
-            Err(PublishError::Changed { .. }) => Ok(None),
-            Err(PublishError::Read { source, .. })
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::InvalidData
-                        | io::ErrorKind::FileTooLarge
-                        | io::ErrorKind::IsADirectory
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
+        publish::publish(&updates)?;
+        Ok(Edited {
+            version: facts.version,
+            derived: versions,
+        })
     }
 }
 
@@ -800,23 +778,14 @@ pub fn edit(
     } else {
         None
     };
-    let mut lost = Vec::new();
     for (opened, value) in changed {
-        match opened.save(root, &value, &secrets, admin.as_ref())? {
-            Some(edited) => {
-                println!("edited {}, version {}", opened.name, edited.version);
-                for (name, version) in edited.derived {
-                    println!("derived {name}, version {version}");
-                }
-            }
-            None => lost.push(opened.name.clone()),
+        let edited = opened.save(root, &value, &secrets, admin.as_ref())?;
+        println!("edited {}, version {}", opened.name, edited.version);
+        for (name, version) in edited.derived {
+            println!("derived {name}, version {version}");
         }
     }
-    if lost.is_empty() {
-        Ok(())
-    } else {
-        Err(EditError::ChangedOnDisk(lost))
-    }
+    Ok(())
 }
 
 #[cfg(test)]

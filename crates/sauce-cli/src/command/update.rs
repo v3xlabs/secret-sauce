@@ -12,7 +12,7 @@ use sauce::{
     },
     manifest::{FolderError, Machines, RuleError, Secret},
     progress::Step,
-    publish::{self, Lock, PublishError, Update},
+    publish::{self, PublishError, Update},
 };
 
 use crate::terminal::{
@@ -123,7 +123,6 @@ pub enum UpdateError {
 struct Opened<'a> {
     name: Name,
     secret: &'a Secret<'a>,
-    root: &'a Path,
     path: PathBuf,
     text: String,
     value: Value,
@@ -197,14 +196,14 @@ impl Opened<'_> {
         )?)
     }
 
-    fn write(&self, lock: &Lock, facts: &Facts) -> Result<(), UpdateError> {
+    fn write(&self, facts: &Facts) -> Result<(), UpdateError> {
         let update = Update {
             path: &self.path,
-            read: Some(&self.text),
+            absent: false,
             text: self.seal(facts)?,
             public: None,
         };
-        lock.publish(&[update])?;
+        publish::publish(&[update])?;
         Ok(())
     }
 
@@ -249,9 +248,7 @@ impl Opened<'_> {
                 reference: reference.to_owned(),
                 source,
             })?;
-        // The check and the trial seal run under the lock before the request, so only the write can fail after the provider accepted.
-        let lock = publish::lock(self.root)?;
-        lock.check(&self.path, Some(&self.text))?;
+        // The trial seal runs before the request, so only the write can fail after the provider accepted.
         self.seal(&Facts {
             issuer: Some(issuer.clone()),
             ..self.facts.clone()
@@ -277,7 +274,7 @@ impl Opened<'_> {
             issuer: Some(issuer),
             ..self.facts.clone()
         };
-        self.write(&lock, &facts)
+        self.write(&facts)
             .map_err(|source| UpdateError::Unrecorded {
                 name: name.clone(),
                 host: host.clone(),
@@ -329,13 +326,10 @@ impl Opened<'_> {
         let issuer = declaration
             .record(None)
             .expect("a record with no ref has no ref to refuse");
-        self.write(
-            &publish::lock(self.root)?,
-            &Facts {
-                issuer: Some(issuer),
-                ..self.facts.clone()
-            },
-        )?;
+        self.write(&Facts {
+            issuer: Some(issuer),
+            ..self.facts.clone()
+        })?;
         println!(
             "{} Recorded the declaration of {}",
             out.mark(Mark::Done),
@@ -382,7 +376,6 @@ pub fn update(
     let opened = Opened {
         name,
         secret,
-        root,
         path,
         text,
         value,

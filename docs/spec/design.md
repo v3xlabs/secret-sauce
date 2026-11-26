@@ -326,9 +326,7 @@ When one fails, the secrets that `sauce` listed as imported keep their file, and
 
 `sauce generate`, `rotate`, `set`, `edit` and `import` refuse a secret when a folder between the root of the flake and its `.sauce.yaml` file is a symbolic link, because the write would land where the link points.
 
-`sauce generate`, `rotate`, `set`, `edit`, `expire`, `import` and `remove` take a lock on the file `.sauce.lock` in the folder of the flake before they put files in place or delete one, so one `sauce` writes at a time.
-`sauce` makes that file when it is missing and never removes it, so add `.sauce.lock` to the `.gitignore` of your repository.
-With the lock held, each checks that every file still holds the text that it read, and writes nothing when another writer changed one.
+`sauce` takes no lock, so overlapping commands can overwrite each other, and git is the record.
 A key pair and its `.pub` file change together, and when one rename fails, `sauce` puts back every file that it already replaced.
 
 ## Derived secrets
@@ -362,7 +360,6 @@ Every command that reads the manifests refuses a password with an issuer, a key 
 `sauce` writes the derived secret in the same write as each password that it reads, with `sauce set`, `sauce edit`, `sauce rotate` and `sauce generate`, so git never holds a password and a hash that disagree.
 It hashes only the passwords that changed, and keeps the line of every other user byte for byte, because a new salt changes the file when no password changed.
 A password set again with the same bytes keeps its line, because `sauce` checks the old line against the value first, so the derived secret keeps its file.
-With the lock held, the write also checks that each password that it read for the derived secret and did not write still holds the text that it read, or is still absent, so a password that another writer changed in between stops the write.
 A kept line is a value that a former reader knows, so the derived secret keeps `revoke` when it had it or when a reader left, as an encryption again of the same value does, and only a file with no kept line clears it.
 A user gets a line when its password gets a value.
 `sauce generate` makes the derived secret when one of its passwords has a value and it has no file.
@@ -935,10 +932,8 @@ It never quotes the text of the buffer, so a value that you typed in the wrong p
 No message on the terminal quotes a value.
 You leave with no write when the editor exits with an error, or when you save a buffer with errors and change nothing below its error lines since the round before.
 
-`sauce` writes the changed secrets one at a time, each with the lock and the check of "Making and changing secrets".
-When a secret changed on disk while the editor was open, `sauce` refuses that secret only, writes the others, names it and exits nonzero.
+`sauce` writes the changed secrets one at a time.
 Each secret is one file with a `version` of its own, and a write of several files is not one transaction.
-The edit of that one secret is lost.
 
 ## What ends up in git
 

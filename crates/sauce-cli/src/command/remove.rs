@@ -11,9 +11,7 @@ use sauce::{
         FolderError, Machines, RuleError, Secret, checked_path,
         files::{declared_files, sauce_files},
     },
-    publish::{self, PublishError},
 };
-use sha2::{Digest as _, Sha256};
 
 use crate::command::rotate::Pattern;
 
@@ -39,8 +37,6 @@ pub enum RemoveError {
         #[source]
         source: io::Error,
     },
-    #[error("{0} is not the file that sauce listed")]
-    Changed(Name),
     #[error(
         "sauce stopped at {at}: {cause}; {}",
         if removed.is_empty() {
@@ -63,15 +59,12 @@ pub enum RemoveError {
         #[source]
         source: io::Error,
     },
-    #[error(transparent)]
-    Lock(#[from] PublishError),
 }
 
 struct Leftover {
     name: Name,
     path: PathBuf,
     shown: String,
-    listed_digest: [u8; 32],
 }
 
 impl Leftover {
@@ -105,7 +98,6 @@ impl Leftover {
                 path: checked_path(&name, file, root)?,
                 shown: file.display().to_string(),
                 name,
-                listed_digest: Sha256::digest(&text).into(),
             });
         }
         leftovers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
@@ -134,14 +126,6 @@ impl Leftover {
     }
 
     fn delete(&self, root: &Path) -> Result<(), RemoveError> {
-        let _lock = publish::lock(root)?;
-        checked_path(&self.name, self.file(root), root)?;
-        let same = fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.is_file())
-            && format::load(&self.path)
-                .is_ok_and(|text| <[u8; 32]>::from(Sha256::digest(text)) == self.listed_digest);
-        if !same {
-            return Err(RemoveError::Changed(self.name.clone()));
-        }
         checked_path(&self.name, self.file(root), root)?;
         // A folder swapped after the last check is the limit that `checked_path` names.
         fs::remove_file(&self.path).map_err(|source| RemoveError::Remove {

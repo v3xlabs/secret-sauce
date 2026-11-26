@@ -9,7 +9,7 @@ use sauce::{
     certificate::{self, Certificate},
     derive::{
         self,
-        rewrite::{Derived, RewriteError, Sealed},
+        rewrite::{Derived, RewriteError},
     },
     format::{
         self, Date, Facts, InputVersion, IssuerReferenceError, Name, NameError, Reader, Value,
@@ -24,7 +24,7 @@ use sauce::{
         recipe::{Recipe, RecipeError},
     },
     progress::Step,
-    publish::{self, Lock, PublishError, Update},
+    publish::{self, PublishError, Update},
 };
 
 use crate::terminal::{
@@ -265,14 +265,11 @@ struct Token {
     expires: Option<Date>,
     reference: Option<String>,
     found: Option<String>,
-    /// Taken before the provider made the token, and held until its file is written.
-    lock: Option<Lock>,
 }
 
 struct Target<'a> {
-    root: &'a Path,
     path: &'a Path,
-    read: Option<&'a str>,
+    absent: bool,
 }
 
 impl Token {
@@ -283,7 +280,6 @@ impl Token {
             expires: None,
             reference: None,
             found: None,
-            lock: None,
         }
     }
 
@@ -312,7 +308,6 @@ impl From<Made> for Token {
             expires: made.expires,
             reference: Some(made.reference),
             found: None,
-            lock: None,
         }
     }
 }
@@ -326,45 +321,25 @@ impl From<Redeemed> for Token {
             expires: redeemed.expires.ok().flatten(),
             reference: redeemed.reference,
             found: None,
-            lock: None,
         }
     }
 }
 
 impl<'a> Target<'a> {
-    fn new(root: &'a Path, path: &'a Path, read: Option<&'a str>) -> Self {
-        Self { root, path, read }
+    fn new(path: &'a Path, absent: bool) -> Self {
+        Self { path, absent }
     }
 
-    fn lock(&self) -> Result<Lock, SetError> {
-        let lock = publish::lock(self.root)?;
-        lock.check(self.path, self.read)?;
-        Ok(lock)
-    }
-
-    fn save(
-        &self,
-        lock: Option<Lock>,
-        text: String,
-        derived: Vec<Sealed<'_>>,
-    ) -> Result<(), SetError> {
-        let lock = match lock {
-            Some(lock) => lock,
-            None => publish::lock(self.root)?,
-        };
+    fn save(&self, text: String, derived: Vec<Update<'_>>) -> Result<(), SetError> {
         let mut updates = Vec::with_capacity(derived.len() + 1);
         updates.push(Update {
             path: self.path,
-            read: self.read,
+            absent: self.absent,
             text,
             public: None,
         });
-        let mut snapshots = Vec::new();
-        for sealed in derived {
-            updates.push(sealed.update);
-            snapshots.extend(sealed.snapshots);
-        }
-        lock.publish_reading(&snapshots, &updates)?;
+        updates.extend(derived);
+        publish::publish(&updates)?;
         Ok(())
     }
 }
@@ -432,8 +407,8 @@ impl<'a> Run<'a> {
             self.header(name, issuer, references);
         }
         let inputs = self.inputs(references);
-        let target = Target::new(self.root, &path, read.as_deref());
-        let token = self.token(name, issuer, bound, &inputs, required_by, &target)?;
+        let target = Target::new(&path, read.is_none());
+        let token = self.token(name, issuer, bound, &inputs, required_by)?;
         let made = token.made(issuer.map(|(plugin, _)| plugin), &inputs);
         let value = token.value;
         let found = token.found;
@@ -488,7 +463,7 @@ impl<'a> Run<'a> {
         let text = format::write(name, &value, &facts, bound, &secret.readers, gpg::wrap)
             .map_err(|source| unrecorded(source.into()))?;
         let (sealed, shown) = self.seal(&derived, name, &value).map_err(unrecorded)?;
-        target.save(token.lock, text, sealed).map_err(unrecorded)?;
+        target.save(text, sealed).map_err(unrecorded)?;
         drop(step);
         self.saved(name, &facts, found);
         self.wrote(name, &shown);
@@ -516,7 +491,7 @@ impl<'a> Run<'a> {
         derived: &'d [Derived<'a>],
         name: &Name,
         value: &Value,
-    ) -> Result<(Vec<Sealed<'d>>, Vec<&'d Derived<'a>>), SetError> {
+    ) -> Result<(Vec<Update<'d>>, Vec<&'d Derived<'a>>), SetError> {
         let mut sealed = Vec::with_capacity(derived.len());
         let mut shown = Vec::with_capacity(derived.len());
         let Some(admin) = &self.admin else {
@@ -644,7 +619,6 @@ impl<'a> Run<'a> {
         bound: usize,
         inputs: &Inputs<'_>,
         required_by: Option<&Name>,
-        target: &Target<'_>,
     ) -> Result<Token, SetError> {
         let Some((plugin, declaration)) = issuer else {
             let value = self.read(name, bound, required_by)?;
@@ -661,7 +635,7 @@ impl<'a> Run<'a> {
         };
         if self.network
             && self.terminal
-            && let Some(token) = self.offer(name, plugin, declaration, inputs, target)?
+            && let Some(token) = self.offer(name, plugin, declaration, inputs)?
         {
             self.inspect(name, &token.value).map_err(|source| {
                 source.with_orphan(name, token.made(Some(plugin), inputs).as_ref())
@@ -796,7 +770,6 @@ impl<'a> Run<'a> {
                     expires,
                     reference,
                     found: None,
-                    lock: None,
                 })
             }
             Ok(Check::Refused) => {
@@ -822,23 +795,15 @@ impl<'a> Run<'a> {
         plugin: &dyn Plugin,
         declaration: &Declaration,
         inputs: &Inputs<'_>,
-        target: &Target<'_>,
     ) -> Result<Option<Token>, SetError> {
         if plugin.credential().is_some()
-            && let Some((made, lock)) =
-                self.offer_make(name, plugin, declaration, inputs, target)?
+            && let Some(made) = self.offer_make(name, plugin, declaration, inputs)?
         {
-            return Ok(Some(Token {
-                lock: Some(lock),
-                ..made.into()
-            }));
+            return Ok(Some(made.into()));
         }
         Ok(self
-            .offer_link(name, plugin, declaration, inputs, target)?
-            .map(|(redeemed, lock)| Token {
-                lock: Some(lock),
-                ..redeemed.into()
-            }))
+            .offer_link(name, plugin, declaration, inputs)?
+            .map(Token::from))
     }
 
     fn offer_make(
@@ -847,8 +812,7 @@ impl<'a> Run<'a> {
         plugin: &dyn Plugin,
         declaration: &Declaration,
         inputs: &Inputs<'_>,
-        target: &Target<'_>,
-    ) -> Result<Option<(Made, Lock)>, SetError> {
+    ) -> Result<Option<Made>, SetError> {
         let host = plugin
             .host(inputs)
             .expect("a plugin with a credential has a host");
@@ -870,7 +834,6 @@ impl<'a> Run<'a> {
             asked = credential;
             &asked
         };
-        let lock = target.lock()?;
         let request = Request::start(
             err,
             format!(
@@ -881,7 +844,7 @@ impl<'a> Run<'a> {
         );
         request
             .end(plugin.make(credential, name, declaration, inputs))
-            .map(|made| Some((made, lock)))
+            .map(Some)
             .map_err(|source| {
                 let pasted = credential::declared(plugin, inputs)
                     .is_none()
@@ -907,8 +870,7 @@ impl<'a> Run<'a> {
         plugin: &dyn Plugin,
         declaration: &Declaration,
         inputs: &Inputs<'_>,
-        target: &Target<'_>,
-    ) -> Result<Option<(Redeemed, Lock)>, SetError> {
+    ) -> Result<Option<Redeemed>, SetError> {
         if !plugin.links() {
             return Ok(None);
         }
@@ -944,7 +906,6 @@ impl<'a> Run<'a> {
             return Ok(None);
         };
         let code = Value::from(code.expose().trim_ascii().to_vec());
-        let lock = target.lock()?;
         let request = Request::start(
             err,
             format!(
@@ -966,7 +927,7 @@ impl<'a> Run<'a> {
                 err.name(name.as_str())
             );
         }
-        Ok(Some((redeemed, lock)))
+        Ok(Some(redeemed))
     }
 
     fn inspect(&self, name: &Name, value: &Value) -> Result<(), SetError> {

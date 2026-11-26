@@ -15,7 +15,7 @@ use sauce::{
     },
     manifest::{FolderError, ReadManifests, RuleError, Secret},
     progress::Step,
-    publish::{self, Lock, PublishError},
+    publish,
 };
 
 use crate::terminal::{
@@ -110,8 +110,6 @@ pub enum RevokeError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
-    #[error(transparent)]
-    Publish(#[from] PublishError),
 }
 
 impl RevokeError {
@@ -155,12 +153,6 @@ impl SecretFile {
         }
     }
 
-    fn lock(&self, root: &Path) -> Result<Lock, RevokeError> {
-        let lock = publish::lock(root)?;
-        lock.check(&self.path, Some(&self.text))?;
-        Ok(lock)
-    }
-
     fn stage(&self, value: &Value, facts: Facts) -> Result<PathBuf, RevokeError> {
         let facts = Facts {
             issuer: facts.issuer.map(Issuer::without_reference),
@@ -180,17 +172,14 @@ impl SecretFile {
         publish::stage(&self.path, new.as_bytes()).map_err(|error| unwritable(error.to_string()))
     }
 
-    fn install(&self, lock: &Lock, staged: &Path) -> Result<(), RevokeError> {
-        let forget = |problem: String| {
+    fn install(&self, staged: &Path) -> Result<(), RevokeError> {
+        fs::rename(staged, &self.path).map_err(|error| {
             RevokeError::Forget {
                 name: self.name.clone(),
-                problem,
+                problem: error.to_string(),
             }
             .discard(staged)
-        };
-        lock.check(&self.path, Some(&self.text))
-            .map_err(|error| forget(error.to_string()))?;
-        fs::rename(staged, &self.path).map_err(|error| forget(error.to_string()))
+        })
     }
 
     fn earlier(&self, current: &Value, admin: &Admin) -> Result<Facts, RevokeError> {
@@ -379,7 +368,6 @@ pub fn revoke(
             return Ok(());
         }
     };
-    let lock = file.lock(root)?;
     // The record with no `ref` is ready before the request, which cannot be undone.
     let staged = (!previous).then(|| file.stage(&value, now)).transpose()?;
     let request = Request::start(
@@ -401,7 +389,7 @@ pub fn revoke(
         });
     }
     if let Some(staged) = staged {
-        file.install(&lock, &staged)?;
+        file.install(&staged)?;
     }
     file.report(&say.out, previous);
     Ok(())

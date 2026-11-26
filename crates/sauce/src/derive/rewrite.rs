@@ -9,7 +9,7 @@ use crate::{
     identity::{Admin, OpenError, gpg},
     manifest::{FolderError, Secret},
     progress::Step,
-    publish::{Snapshot, Update},
+    publish::Update,
 };
 
 use super::{Derive, Lines};
@@ -58,7 +58,6 @@ pub struct Derived<'a> {
 }
 
 struct Stored {
-    text: String,
     readers: Vec<Reader>,
     value: Value,
     facts: Facts,
@@ -108,7 +107,6 @@ impl<'a> Derived<'a> {
                 // `open` authenticates the readers of the file, so an admin wrote this list.
                 let (_, readers) = format::look(&text).expect("`open` parsed the same text");
                 Some(Stored {
-                    text,
                     readers,
                     value,
                     facts,
@@ -168,7 +166,7 @@ impl<'a> Derived<'a> {
         root: &Path,
         written: &[(&Name, &Value)],
         admin: &Admin,
-    ) -> Result<Option<Sealed<'_>>, RewriteError> {
+    ) -> Result<Option<Update<'_>>, RewriteError> {
         let scheme = self.derive.scheme;
         let old = self
             .stored
@@ -182,7 +180,6 @@ impl<'a> Derived<'a> {
         }
         let current = self.is_current();
         let mut lines = Lines::default();
-        let mut snapshots = Vec::new();
         for (user, password) in &self.derive.htpasswd {
             let password = password
                 .parse::<Name>()
@@ -195,8 +192,8 @@ impl<'a> Derived<'a> {
                     _ => scheme.hash(value.expose()),
                 }
             } else {
-                let snapshot = snapshot(&secrets[&password], &password, root)?;
-                let hash = match (&snapshot.text, kept) {
+                let text = read_password(&secrets[&password], &password, root)?;
+                let hash = match (&text, kept) {
                     (None, _) => None,
                     (Some(_), Some(hash)) if current => Some(hash.clone()),
                     (Some(text), kept) => {
@@ -207,7 +204,6 @@ impl<'a> Derived<'a> {
                         })
                     }
                 };
-                snapshots.push(snapshot);
                 let Some(hash) = hash else {
                     continue;
                 };
@@ -238,14 +234,11 @@ impl<'a> Derived<'a> {
             name: self.name.clone(),
             source: Box::new(source),
         })?;
-        Ok(Some(Sealed {
-            update: Update {
-                path: &self.path,
-                read: self.stored.as_ref().map(|stored| stored.text.as_str()),
-                text,
-                public: None,
-            },
-            snapshots,
+        Ok(Some(Update {
+            path: &self.path,
+            absent: self.stored.is_none(),
+            text,
+            public: None,
         }))
     }
 
@@ -302,18 +295,15 @@ impl<'a> Derived<'a> {
     }
 }
 
-/// The new file of a derived secret, and the passwords that it read and did not write, which the publish checks with the lock held.
-pub struct Sealed<'a> {
-    pub update: Update<'a>,
-    pub snapshots: Vec<Snapshot>,
-}
-
-fn snapshot(secret: &Secret<'_>, name: &Name, root: &Path) -> Result<Snapshot, RewriteError> {
+fn read_password(
+    secret: &Secret<'_>,
+    name: &Name,
+    root: &Path,
+) -> Result<Option<String>, RewriteError> {
     let path = secret.path(name, root)?;
-    let text = match format::load(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => return Err(RewriteError::Read { path, source }),
-    };
-    Ok(Snapshot { path, text })
+    match format::load(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(RewriteError::Read { path, source }),
+    }
 }

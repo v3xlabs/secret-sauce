@@ -117,11 +117,11 @@ pub fn expire(
     let step = Step::show(format!("Encrypting {name}…"));
     let update = Update {
         path: &path,
-        read: Some(&text),
+        absent: false,
         text: format::write(&name, &value, &facts, bound, &secret.readers, gpg::wrap)?,
         public: None,
     };
-    publish::publish(root, &[update])?;
+    publish::publish(&[update])?;
     drop(step);
     match expires {
         Some(date) => println!("{name} expires on {date}"),

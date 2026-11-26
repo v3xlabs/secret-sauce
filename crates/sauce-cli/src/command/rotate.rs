@@ -17,7 +17,7 @@ use sauce::{
         FolderError, Machines, RuleError, Secret,
         recipe::{Recipe, RecipeError},
     },
-    publish::{self, Lock, PublishError, Snapshot, Update},
+    publish::{self, PublishError, Update},
 };
 
 use crate::terminal::{
@@ -113,8 +113,6 @@ pub enum RotateError {
         #[source]
         source: io::Error,
     },
-    #[error("{0} changed while sauce rotate ran")]
-    Changed(Name),
     #[error("{0} is at the last version that a file can count")]
     Version(Name),
     #[error("cannot ask: {0}")]
@@ -378,7 +376,6 @@ impl<'a> Rotation<'a> {
     }
 
     fn preflight(&self, old: &Old) -> Result<(), RotateError> {
-        self.unchanged()?;
         // Staging fails here, before a provider ends the old value.
         let write = |source| RotateError::Write {
             path: self.path.clone(),
@@ -415,24 +412,10 @@ impl<'a> Rotation<'a> {
         })?;
         Ok(Update {
             path: &self.path,
-            read: Some(&self.text),
+            absent: false,
             text,
             public: renewal.public.as_ref().map(|public| format!("{public}\n")),
         })
-    }
-
-    fn lock(&self, root: &Path) -> Result<Lock, RotateError> {
-        let lock = publish::lock(root)?;
-        lock.check(&self.path, Some(&self.text))?;
-        Ok(lock)
-    }
-
-    fn unchanged(&self) -> Result<(), RotateError> {
-        if format::load(&self.path).ok().as_deref() == Some(self.text.as_str()) {
-            Ok(())
-        } else {
-            Err(RotateError::Changed(self.name.clone()))
-        }
     }
 
     fn bound(&self) -> usize {
@@ -677,17 +660,8 @@ impl Plan<'_> {
             .zip(&renewals)
             .map(|(rotation, renewal)| rotation.update(renewal))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut snapshots = Vec::new();
-        let sealed = seal(
-            &derived,
-            secrets,
-            root,
-            &written,
-            admin,
-            &mut updates,
-            &mut snapshots,
-        )?;
-        publish::publish_reading(root, &snapshots, &updates)?;
+        let sealed = seal(&derived, secrets, root, &written, admin, &mut updates)?;
+        publish::publish(&updates)?;
         for (rotation, renewal) in self.rotations.iter().zip(&renewals) {
             rotation.report(&say.out, renewal);
         }
@@ -718,7 +692,6 @@ impl Plan<'_> {
             let renewal = rotation
                 .roll(&old.facts, opened, &say.err)
                 .and_then(|roll| {
-                    let lock = rotation.lock(root)?;
                     let renewal = rotation.renew(
                         old,
                         opened,
@@ -730,18 +703,8 @@ impl Plan<'_> {
                     let written = [(rotation.name, &renewal.value)];
                     let derived = derived_of(secrets, root, &written, admin)?;
                     let mut updates = vec![rotation.update(&renewal)?];
-                    let mut snapshots = Vec::new();
-                    let sealed = seal(
-                        &derived,
-                        secrets,
-                        root,
-                        &written,
-                        admin,
-                        &mut updates,
-                        &mut snapshots,
-                    )?;
-                    lock.publish_reading(&snapshots, &updates)?;
-                    drop(lock);
+                    let sealed = seal(&derived, secrets, root, &written, admin, &mut updates)?;
+                    publish::publish(&updates)?;
                     rotation.report(&say.out, &renewal);
                     for derived in sealed {
                         say.out.derived(derived);
@@ -895,7 +858,7 @@ fn derived_of<'a>(
     Ok(Derived::of(secrets, &names, root, admin)?)
 }
 
-/// Adds the file of each derived secret to `updates` and the passwords that it read to `snapshots`, and gives the secrets that it adds.
+/// Adds the file of each derived secret to `updates`, and gives the secrets that it adds.
 fn seal<'d>(
     derived: &'d [Derived<'d>],
     secrets: &BTreeMap<Name, Secret<'_>>,
@@ -903,13 +866,11 @@ fn seal<'d>(
     written: &[(&Name, &Value)],
     admin: &Admin,
     updates: &mut Vec<Update<'d>>,
-    snapshots: &mut Vec<Snapshot>,
 ) -> Result<Vec<&'d Derived<'d>>, RotateError> {
     let mut sealed = Vec::new();
     for derived in derived {
         if let Some(update) = derived.seal(secrets, root, written, admin)? {
-            updates.push(update.update);
-            snapshots.extend(update.snapshots);
+            updates.push(update);
             sealed.push(derived);
         }
     }

@@ -67,8 +67,6 @@ pub enum ImportError {
         #[source]
         source: io::Error,
     },
-    #[error(transparent)]
-    Lock(#[from] publish::PublishError),
     #[error(
         "cannot put {} in place: {source}, and only the secrets that sauce listed as imported got a .sauce.yaml file",
         path.display()
@@ -132,18 +130,7 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for PairsVisitor<V> {
 }
 
 impl Steps<'_> {
-    /// Prints after the lock is released, so a reader of stdout that waits for another `sauce` cannot deadlock.
-    fn publish(self, root: &Path, dry_run: bool) -> Result<(), ImportError> {
-        let writes = !dry_run
-            && self
-                .0
-                .iter()
-                .any(|step| matches!(step, Step::Import { .. }));
-        let lock = if writes {
-            Some(publish::lock(root)?)
-        } else {
-            None
-        };
+    fn publish(self, dry_run: bool) -> Result<(), ImportError> {
         let mut staged = if dry_run { Vec::new() } else { self.stage()? }.into_iter();
         let mut lines = Vec::new();
         let mut warnings = Vec::new();
@@ -195,7 +182,6 @@ impl Steps<'_> {
             };
             lines.push(line);
         }
-        drop(lock);
 
         for warning in warnings {
             eprintln!("{warning}");
@@ -461,5 +447,5 @@ pub fn import(
         }
         return Err(ImportError::Refused(refused.len()));
     }
-    Steps(steps).publish(root, dry_run)
+    Steps(steps).publish(dry_run)
 }

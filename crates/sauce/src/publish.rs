@@ -1,17 +1,12 @@
 use std::{
     ffi::CString,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write as _},
     os::unix::{ffi::OsStrExt as _, fs::symlink},
     path::{Path, PathBuf},
 };
 
 use rand::{RngCore as _, rngs::OsRng};
-
-use crate::format;
-
-/// Never unlinked: a new file at this name would let a second writer in.
-const LOCK_FILE: &str = ".sauce.lock";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
@@ -21,20 +16,6 @@ pub enum PublishError {
         #[source]
         source: io::Error,
     },
-    #[error("cannot open the lock file {} for writing and lock it: {source}; sauce writes a checkout as one user at a time", path.display())]
-    Lock {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("cannot read {}: {source}", path.display())]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("{} changed after sauce read it, and nothing was written", path.display())]
-    Changed { path: PathBuf },
     #[error(
         "cannot write {}: {source}, and sauce could not put back {}",
         path.display(),
@@ -50,21 +31,10 @@ pub enum PublishError {
 
 pub struct Update<'a> {
     pub path: &'a Path,
-    /// `None` when there was no file, so the write fails if one appeared since.
-    pub read: Option<&'a str>,
+    /// `true` when there was no file, so the write fails if one is there.
+    pub absent: bool,
     pub text: String,
     pub public: Option<String>,
-}
-
-/// A file that a write reads and does not change, such as a password of a derived secret.
-pub struct Snapshot {
-    pub path: PathBuf,
-    /// `None` when there was no file.
-    pub text: Option<String>,
-}
-
-pub struct Lock {
-    _file: File,
 }
 
 struct Staged {
@@ -81,72 +51,6 @@ enum Swapped {
 enum Old {
     File(Vec<u8>),
     Link(PathBuf),
-}
-
-impl Lock {
-    pub fn check(&self, path: &Path, read: Option<&str>) -> Result<(), PublishError> {
-        let found = match format::load(path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => {
-                return Err(PublishError::Read {
-                    path: path.to_owned(),
-                    source,
-                });
-            }
-        };
-        if found.as_deref() == read {
-            Ok(())
-        } else {
-            Err(PublishError::Changed {
-                path: path.to_owned(),
-            })
-        }
-    }
-
-    pub fn publish(&self, updates: &[Update<'_>]) -> Result<(), PublishError> {
-        for update in updates {
-            self.check(update.path, update.read)?;
-        }
-        let mut staged = Vec::with_capacity(updates.len());
-        let files = updates.iter().flat_map(|update| {
-            let public = update
-                .public
-                .as_deref()
-                .map(|text| (public_path(update.path), text, false));
-            public.into_iter().chain([(
-                update.path.to_owned(),
-                update.text.as_str(),
-                update.read.is_none(),
-            )])
-        });
-        for (path, text, absent) in files {
-            match stage(&path, text.as_bytes()) {
-                Ok(temporary) => staged.push(Staged {
-                    temporary,
-                    path,
-                    absent,
-                }),
-                Err(source) => {
-                    remove(staged.into_iter().map(|file| file.temporary));
-                    return Err(PublishError::Write { path, source });
-                }
-            }
-        }
-        Staged::replace_all(staged)
-    }
-
-    /// Refuses when another writer changed a file in `snapshots` since it was read, as for the files of `updates`.
-    pub fn publish_reading(
-        &self,
-        snapshots: &[Snapshot],
-        updates: &[Update<'_>],
-    ) -> Result<(), PublishError> {
-        for snapshot in snapshots {
-            self.check(&snapshot.path, snapshot.text.as_deref())?;
-        }
-        self.publish(updates)
-    }
 }
 
 impl Staged {
@@ -241,35 +145,31 @@ impl Swapped {
     }
 }
 
-pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> {
-    if updates.is_empty() {
-        return Ok(());
+pub fn publish(updates: &[Update<'_>]) -> Result<(), PublishError> {
+    let mut staged = Vec::with_capacity(updates.len());
+    let files = updates.iter().flat_map(|update| {
+        let public = update
+            .public
+            .as_deref()
+            .map(|text| (public_path(update.path), text, false));
+        public
+            .into_iter()
+            .chain([(update.path.to_owned(), update.text.as_str(), update.absent)])
+    });
+    for (path, text, absent) in files {
+        match stage(&path, text.as_bytes()) {
+            Ok(temporary) => staged.push(Staged {
+                temporary,
+                path,
+                absent,
+            }),
+            Err(source) => {
+                remove(staged.into_iter().map(|file| file.temporary));
+                return Err(PublishError::Write { path, source });
+            }
+        }
     }
-    lock(root)?.publish(updates)
-}
-
-pub fn publish_reading(
-    root: &Path,
-    snapshots: &[Snapshot],
-    updates: &[Update<'_>],
-) -> Result<(), PublishError> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    lock(root)?.publish_reading(snapshots, updates)
-}
-
-pub fn lock(root: &Path) -> Result<Lock, PublishError> {
-    let path = root.join(LOCK_FILE);
-    // Opened for writing: `flock` on NFS is a write lock that a read-only descriptor cannot take.
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .and_then(|file| file.lock().map(|()| Lock { _file: file }))
-        .map_err(|source| PublishError::Lock { path, source })
+    Staged::replace_all(staged)
 }
 
 #[must_use]
@@ -318,7 +218,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{PublishError, Snapshot, Staged, Update, publish_reading, stage};
+    use super::{Staged, stage};
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -380,58 +280,6 @@ mod tests {
         fs::remove_file(&staged_private).unwrap();
         assert!(Staged::replace_all(staged).is_err());
         assert_eq!(names(&folder), ["key.sauce.yaml"]);
-        fs::remove_dir_all(folder).unwrap();
-    }
-
-    #[test]
-    fn a_password_changed_after_its_hash_was_made_stops_the_publish() {
-        let folder = folder("snapshot");
-        let (password, missing, derived) = (
-            folder.join("luc.sauce.yaml"),
-            folder.join("bob.sauce.yaml"),
-            folder.join("htpasswd.sauce.yaml"),
-        );
-        fs::write(&password, "old password\n").unwrap();
-        let snapshots = [
-            Snapshot {
-                path: password.clone(),
-                text: Some(String::from("old password\n")),
-            },
-            Snapshot {
-                path: missing.clone(),
-                text: None,
-            },
-        ];
-        let update = || Update {
-            path: &derived,
-            read: None,
-            text: String::from("hash of the old password\n"),
-            public: None,
-        };
-
-        fs::write(&password, "new password\n").unwrap();
-        let changed = publish_reading(&folder, &snapshots, &[update()]);
-        assert!(
-            matches!(&changed, Err(PublishError::Changed { path }) if *path == password),
-            "{changed:?}"
-        );
-        assert!(!derived.exists());
-
-        fs::write(&password, "old password\n").unwrap();
-        fs::write(&missing, "a password that appeared\n").unwrap();
-        let appeared = publish_reading(&folder, &snapshots, &[update()]);
-        assert!(
-            matches!(&appeared, Err(PublishError::Changed { path }) if *path == missing),
-            "{appeared:?}"
-        );
-        assert!(!derived.exists());
-
-        fs::remove_file(&missing).unwrap();
-        publish_reading(&folder, &snapshots, &[update()]).unwrap();
-        assert_eq!(
-            fs::read_to_string(&derived).unwrap(),
-            "hash of the old password\n"
-        );
         fs::remove_dir_all(folder).unwrap();
     }
 }

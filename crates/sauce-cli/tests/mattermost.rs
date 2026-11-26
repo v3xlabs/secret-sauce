@@ -440,18 +440,6 @@ fn revoke_ends_the_token_and_the_next_rotation_makes_a_new_one() {
 fn a_change_that_cannot_be_written_never_reaches_the_server() {
     let checkout = Checkout::new();
     checkout.passes(&["rotate", TOKEN]);
-    let changes = checkout.sent("POST");
-
-    let lock = checkout.root.join(".sauce.lock");
-    drop(fs::remove_file(&lock));
-    fs::create_dir(&lock).expect("a writable checkout");
-    for command in ["rotate", "revoke"] {
-        let refused = checkout.fails("manifests.json", &[command, TOKEN]);
-        assert!(refused.contains(".sauce.lock"), "{command}: {refused}");
-    }
-    fs::remove_dir(&lock).expect("a writable checkout");
-    assert_eq!(checkout.sent("POST"), changes);
-
     let before = checkout.files();
     let file = checkout
         .root
