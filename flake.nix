@@ -138,6 +138,16 @@
               }).config.sauce.manifest
             else manifest name) exampleFlake.nixosConfigurations)
           );
+          deriveManifests = notesManifests {
+            sauce.secrets = {
+              "radicale/luc" = { };
+              "radicale/gen".generator = { encoding = "alphanum"; min = 32; max = 32; };
+              "radicale/htpasswd".derive = {
+                scheme = "bcrypt";
+                htpasswd = { luc = "radicale/luc"; gen = "radicale/gen"; };
+              };
+            };
+          };
           certificates =
             pkgs.runCommand "certificates"
               { nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.cryptography ])) ]; }
@@ -567,6 +577,43 @@
             test "$(copies)" -eq 1
             touch $out
           '';
+          derive =
+            pkgs.runCommand "sauce-derive"
+              {
+                nativeBuildInputs = [
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
+                  (pkgs.python3.withPackages (ps: [ ps.bcrypt ]))
+                ];
+              }
+              ''
+                cd "$TMPDIR"
+                mkdir checkout
+                cp -r ${self}/example checkout/
+                chmod -R u+w checkout
+                cd checkout
+                export SAUCE_IDENTITY=example/snakeoil/admin.key
+                flags="--manifest ${deriveManifests}"
+                sauce generate $flags
+                printf 'correct horse' | sauce set radicale/luc $flags | tee set
+                grep -x '✓ Derived radicale/htpasswd (v2)' set
+                sauce get radicale/htpasswd --print $flags > htpasswd
+                sauce get radicale/gen --print $flags > gen
+                # pyca/bcrypt, which Radicale calls, wraps the bcrypt crate that sauce hashes with.
+                python - <<'EOF'
+                import bcrypt
+                lines = dict(line.split(":", 1) for line in open("htpasswd").read().splitlines())
+                assert sorted(lines) == ["gen", "luc"], sorted(lines)
+                assert lines["luc"].startswith("$2b$10$")
+                assert bcrypt.checkpw(b"correct horse", lines["luc"].encode())
+                assert not bcrypt.checkpw(b"correct horsf", lines["luc"].encode())
+                assert bcrypt.checkpw(open("gen", "rb").read(), lines["gen"].encode())
+                EOF
+                files() { find . -name '*.sauce.yaml' -print0 | sort -z | xargs -0 sha256sum; }
+                files > before
+                sauce generate $flags
+                files | cmp before -
+                touch $out
+              '';
           list =
             pkgs.runCommand "sauce-list"
               {

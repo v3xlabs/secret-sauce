@@ -11,6 +11,7 @@ use std::{
 
 use sauce::{
     certificate::{self, Certificate},
+    derive,
     format::{self, Date, Facts, Name, Value},
     identity::gpg,
     issuer::input,
@@ -312,6 +313,16 @@ impl<'a> Step<'a> {
         if secret.definition.issuer.is_some() {
             return Step::Refuse(format!(
                 "{key:?}: {name} has an issuer; run `sauce set {name}` to enter its token"
+            ));
+        }
+        if secret.definition.derive.is_some() {
+            return Step::Refuse(format!(
+                "{key:?}: {name} is derived, and sauce writes it when one of its passwords changes"
+            ));
+        }
+        if let Some(derived) = derive::hashing(secrets, name).next() {
+            return Step::Refuse(format!(
+                "{key:?}: {derived} hashes {name}; run `sauce set {name}` so that sauce writes {derived} with it"
             ));
         }
         if let Err(problem) = input::inspect(secrets, name, &value) {

@@ -6,6 +6,7 @@ use std::{
 };
 
 use sauce::{
+    derive::rewrite::{Derived, RewriteError},
     format::{self, Date, Facts, Issuer, IssuerReferenceError, Name, NameError, Value},
     identity::{Admin, IdentityError, OpenError, gpg},
     issuer::{
@@ -16,7 +17,7 @@ use sauce::{
         FolderError, Machines, RuleError, Secret,
         recipe::{Recipe, RecipeError},
     },
-    publish::{self, Lock, PublishError, Update},
+    publish::{self, Lock, PublishError, Snapshot, Update},
 };
 
 use crate::terminal::{
@@ -41,6 +42,10 @@ pub enum RotateError {
     Once(Name),
     #[error("{0} has no generator, and `sauce set {0}` gives it a new value")]
     NoGenerator(Name),
+    #[error(
+        "{name} is derived, and sauce writes it when one of its passwords changes\nhint: run sauce set {password}"
+    )]
+    Derived { name: Name, password: String },
     #[error("cannot rotate {name} by API; {type} is made by hand\nhint: run sauce set {name}")]
     NoCredential { name: Name, r#type: &'static str },
     #[error("no credential for {0}, and no terminal to ask for one")]
@@ -132,6 +137,8 @@ pub enum RotateError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
+    #[error(transparent)]
+    Rewrite(#[from] RewriteError),
 }
 
 impl RotateError {
@@ -220,6 +227,12 @@ impl<'a> Rotation<'a> {
         if secret.definition.once.is_some() {
             return Err(RotateError::Once(name.clone()));
         }
+        if let Some(derive) = &secret.definition.derive {
+            return Err(RotateError::Derived {
+                name: name.clone(),
+                password: derive.passwords().next().unwrap_or_default().to_owned(),
+            });
+        }
         let source = if let Some(declaration) = &secret.definition.issuer {
             let plugin =
                 issuer::find(&declaration.r#type).expect("the manifest check found the plugin");
@@ -285,6 +298,7 @@ impl<'a> Rotation<'a> {
                     }
                     Err(RotateError::Once(_)) => "it is `once`",
                     Err(RotateError::NoGenerator(_)) => "it has no generator",
+                    Err(RotateError::Derived { .. }) => "it is derived",
                     Err(RotateError::NoCredential { .. }) => "it is made by hand",
                     Err(RotateError::Missing(_)) => "it has no file",
                     Err(error) => return Err(error),
@@ -639,20 +653,46 @@ impl Plan<'_> {
         Ok(Some(credentials))
     }
 
-    fn recipes(self, say: &Say, root: &Path) -> Result<(), RotateError> {
+    fn recipes(
+        self,
+        say: &Say,
+        root: &Path,
+        secrets: &BTreeMap<Name, Secret<'_>>,
+        admin: &Admin,
+    ) -> Result<(), RotateError> {
         let mut renewals = Vec::with_capacity(self.rotations.len());
         for ((rotation, opened), old) in self.rotations.iter().zip(&self.opened).zip(self.olds) {
             renewals.push(rotation.renew(old, opened, &[], None, &mut None, &say.err)?);
         }
-        let updates = self
+        let written: Vec<(&Name, &Value)> = self
+            .rotations
+            .iter()
+            .zip(&renewals)
+            .map(|(rotation, renewal)| (rotation.name, &renewal.value))
+            .collect();
+        let derived = derived_of(secrets, root, &written, admin)?;
+        let mut updates = self
             .rotations
             .iter()
             .zip(&renewals)
             .map(|(rotation, renewal)| rotation.update(renewal))
             .collect::<Result<Vec<_>, _>>()?;
-        publish::publish(root, &updates)?;
+        let mut snapshots = Vec::new();
+        let sealed = seal(
+            &derived,
+            secrets,
+            root,
+            &written,
+            admin,
+            &mut updates,
+            &mut snapshots,
+        )?;
+        publish::publish_reading(root, &snapshots, &updates)?;
         for (rotation, renewal) in self.rotations.iter().zip(&renewals) {
             rotation.report(&say.out, renewal);
+        }
+        for derived in sealed {
+            say.out.derived(derived);
         }
         Ok(())
     }
@@ -663,6 +703,8 @@ impl Plan<'_> {
         say: &Say,
         root: &Path,
         credentials: &[(String, Value)],
+        secrets: &BTreeMap<Name, Secret<'_>>,
+        admin: &Admin,
     ) -> Result<(), RotateError> {
         let mut saved = Vec::new();
         for (index, ((rotation, opened), old)) in self
@@ -685,12 +727,29 @@ impl Plan<'_> {
                         &mut token,
                         &say.err,
                     )?;
-                    lock.publish(&[rotation.update(&renewal)?])?;
-                    Ok(renewal)
+                    let written = [(rotation.name, &renewal.value)];
+                    let derived = derived_of(secrets, root, &written, admin)?;
+                    let mut updates = vec![rotation.update(&renewal)?];
+                    let mut snapshots = Vec::new();
+                    let sealed = seal(
+                        &derived,
+                        secrets,
+                        root,
+                        &written,
+                        admin,
+                        &mut updates,
+                        &mut snapshots,
+                    )?;
+                    lock.publish_reading(&snapshots, &updates)?;
+                    drop(lock);
+                    rotation.report(&say.out, &renewal);
+                    for derived in sealed {
+                        say.out.derived(derived);
+                    }
+                    Ok(())
                 });
             match renewal {
-                Ok(renewal) => {
-                    rotation.report(&say.out, &renewal);
+                Ok(()) => {
                     saved.push(rotation.name);
                 }
                 // The provider may have taken the request, ending the old value or making a token.
@@ -820,8 +879,39 @@ pub fn rotate(
         .all(|rotation| matches!(rotation.source, Source::Recipe(_)))
     {
         return plan
-            .recipes(&say, root)
+            .recipes(&say, root, &secrets, &admin)
             .map_err(|source| RotateError::Unchanged(Box::new(source)));
     }
-    plan.one_by_one(&say, root, &credentials)
+    plan.one_by_one(&say, root, &credentials, &secrets, &admin)
+}
+
+fn derived_of<'a>(
+    secrets: &'a BTreeMap<Name, Secret<'a>>,
+    root: &Path,
+    written: &[(&Name, &Value)],
+    admin: &Admin,
+) -> Result<Vec<Derived<'a>>, RotateError> {
+    let names: Vec<&Name> = written.iter().map(|(name, _)| *name).collect();
+    Ok(Derived::of(secrets, &names, root, admin)?)
+}
+
+/// Adds the file of each derived secret to `updates` and the passwords that it read to `snapshots`, and gives the secrets that it adds.
+fn seal<'d>(
+    derived: &'d [Derived<'d>],
+    secrets: &BTreeMap<Name, Secret<'_>>,
+    root: &Path,
+    written: &[(&Name, &Value)],
+    admin: &Admin,
+    updates: &mut Vec<Update<'d>>,
+    snapshots: &mut Vec<Snapshot>,
+) -> Result<Vec<&'d Derived<'d>>, RotateError> {
+    let mut sealed = Vec::new();
+    for derived in derived {
+        if let Some(update) = derived.seal(secrets, root, written, admin)? {
+            updates.push(update.update);
+            snapshots.extend(update.snapshots);
+            sealed.push(derived);
+        }
+    }
+    Ok(sealed)
 }

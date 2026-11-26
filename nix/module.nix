@@ -49,6 +49,19 @@ let
     };
   };
 
+  derive = types.submodule {
+    options = {
+      scheme = mkOption {
+        type = types.enum [ "bcrypt" ];
+        description = "The hash of each password. `bcrypt` writes `$2b$` hashes, as `htpasswd -B` does, and takes a password of at most 72 bytes.";
+      };
+      htpasswd = mkOption {
+        type = types.attrsOf types.str;
+        description = "The secret that holds the password of each user, by user name. `sauce` writes a `user:hash` line for each user whose password has a value, in the same write as the password. A user is visible ASCII with no `:`, and does not start with `#`.";
+      };
+    };
+  };
+
   delivery = own: path: {
     owner = mkOption {
       type = types.str;
@@ -91,6 +104,7 @@ let
         generator = optional generator "How `sauce` makes the value, and makes it again on `sauce rotate`.";
         once = optional once "How `sauce` makes the value one time.";
         issuer = optional issuer "The provider that issues the value, and what the token needs. A set `{ secret = \"<name>\"; }` anywhere inside refers to another secret, `sauce` refuses one at a key where the plugin reads none, and `sauce set` asks first for one that has no value.";
+        derive = optional derive "How `sauce` makes the value from other secrets, which it writes again in the same write as each of them.";
         maxLength = optional (types.ints.between 1 65532) "The maximum length in bytes of the value, which sets its padding step. With `generator` or `once` it must hold the longest value that they make.";
         note = optional types.str "Text that `sauce` shows next to the secret.";
         file = optional types.path "The `.sauce.yaml` file of the secret.";
@@ -213,6 +227,7 @@ let
       "maxLength"
       "note"
       "file"
+      "derive"
     ];
 
   manifestOf =
@@ -220,6 +235,13 @@ let
     let
       recipe = if secret.generator != null then secret.generator else secret.once;
       longest = if recipe == null then null else longestOf recipe;
+      # Equals `Derive::bound` in `crates/sauce/src/derive/mod.rs`, with 60 bytes for a bcrypt hash.
+      derived = lib.foldl' (sum: user: sum + lib.stringLength user + 62) 0 (
+        lib.attrNames secret.derive.htpasswd
+      );
+      badUsers = lib.filter (user: builtins.match "[!\"$-9;-~][!-9;-~]*" user == null) (
+        lib.attrNames secret.derive.htpasswd
+      );
     in
     if secret.generator != null && secret.once != null then
       throw "sauce.secrets.\"${name}\" sets both generator and once, and a secret can have one of them or neither."
@@ -227,10 +249,21 @@ let
       throw "sauce.secrets.\"${name}\" sets issuer and ${
         if secret.generator != null then "generator" else "once"
       }, and a value that a provider issues is not one that sauce makes."
+    else if secret.derive != null && (recipe != null || secret.issuer != null) then
+      throw "sauce.secrets.\"${name}\" sets derive and also generator, once or issuer, and sauce writes a derived value from its passwords."
+    else if secret.derive != null && secret.derive.htpasswd == { } then
+      throw "sauce.secrets.\"${name}\" derives an htpasswd file with no user."
+    else if secret.derive != null && badUsers != [ ] then
+      throw "sauce.secrets.\"${name}\" has the htpasswd user ${builtins.toJSON (lib.head badUsers)}, and a user is visible ASCII with no `:` that does not start with `#`."
     else if recipe != null && recipe.min != null && prefixLength recipe >= recipe.min then
       throw "sauce.secrets.\"${name}\" has a prefix of ${toString (prefixLength recipe)} bytes and a min of ${toString recipe.min}, and min and max count the prefix, so no random characters are left."
     else if secret.maxLength != null && longest != null && longest > secret.maxLength then
       throw "sauce.secrets.\"${name}\" makes values of up to ${toString longest} bytes, more than its maxLength of ${toString secret.maxLength}."
+    else if secret.derive != null && secret.maxLength != null && derived > secret.maxLength then
+      throw "sauce.secrets.\"${name}\" makes values of up to ${toString derived} bytes, more than its maxLength of ${toString secret.maxLength}."
+    # `LARGEST` in `crates/sauce/src/manifest/recipe.rs`.
+    else if secret.derive != null && derived > 65532 then
+      throw "sauce.secrets.\"${name}\" makes values of up to ${toString derived} bytes, more than the 65532 bytes that a file holds."
     else
       present {
         file = fileOf name secret;
@@ -241,7 +274,7 @@ let
             null
           else
             lib.filterAttrs (key: value: key != "days" || value != null) secret.issuer;
-        inherit (secret) maxLength note;
+        inherit (secret) derive maxLength note;
       };
 
   forUsers = lib.filterAttrs (_: secret: secret.neededForUsers) cfg.secrets;

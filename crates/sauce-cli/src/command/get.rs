@@ -80,9 +80,9 @@ pub fn get(
     let text = match format::load(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let error = match (&secret.definition.generator, &secret.definition.once) {
-                (None, None) => GetError::MissingManual(name),
-                _ => GetError::MissingGenerated(name),
+            let error = match secret.definition.declaration() {
+                None => GetError::MissingManual(name),
+                Some(_) => GetError::MissingGenerated(name),
             };
             return Err(error);
         }
@@ -194,7 +194,14 @@ fn write_facts(
     }
     writeln!(out, "\nTo use the value: sauce get {name} --copy")?;
     let generator = secret.definition.generator.as_ref();
-    if generator.is_some_and(|generator| generator.keypair.is_some()) {
+    if let Some(derive) = &secret.definition.derive {
+        let passwords: Vec<&str> = derive.passwords().collect();
+        writeln!(
+            out,
+            "sauce writes it when one of its passwords changes: {}",
+            passwords.join(", ")
+        )?;
+    } else if generator.is_some_and(|generator| generator.keypair.is_some()) {
         writeln!(out, "To replace it: sauce rotate {name}")?;
     } else if secret.definition.issuer.is_some() {
         writeln!(out, "To replace it: sauce set {name}")?;

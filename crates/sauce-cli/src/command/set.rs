@@ -7,6 +7,10 @@ use std::{
 
 use sauce::{
     certificate::{self, Certificate},
+    derive::{
+        self,
+        rewrite::{Derived, RewriteError, Sealed},
+    },
     format::{
         self, Date, Facts, InputVersion, IssuerReferenceError, Name, NameError, Reader, Value,
     },
@@ -52,6 +56,10 @@ pub enum SetError {
     },
     #[error("{0} is a key pair, and sauce generate makes it with its public key")]
     KeyPair(Name),
+    #[error(
+        "{name} is derived, and sauce writes it when one of its passwords changes\nhint: run sauce set {password}"
+    )]
+    Derived { name: Name, password: String },
     #[error("secret {name}: {source}")]
     Recipe {
         name: Name,
@@ -137,6 +145,8 @@ pub enum SetError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
+    #[error(transparent)]
+    Rewrite(#[from] RewriteError),
 }
 
 #[derive(Debug)]
@@ -332,18 +342,29 @@ impl<'a> Target<'a> {
         Ok(lock)
     }
 
-    fn save(&self, lock: Option<Lock>, text: String) -> Result<(), SetError> {
+    fn save(
+        &self,
+        lock: Option<Lock>,
+        text: String,
+        derived: Vec<Sealed<'_>>,
+    ) -> Result<(), SetError> {
         let lock = match lock {
             Some(lock) => lock,
             None => publish::lock(self.root)?,
         };
-        let update = Update {
+        let mut updates = Vec::with_capacity(derived.len() + 1);
+        updates.push(Update {
             path: self.path,
             read: self.read,
             text,
             public: None,
-        };
-        lock.publish(&[update])?;
+        });
+        let mut snapshots = Vec::new();
+        for sealed in derived {
+            updates.push(sealed.update);
+            snapshots.extend(sealed.snapshots);
+        }
+        lock.publish_reading(&snapshots, &updates)?;
         Ok(())
     }
 }
@@ -361,7 +382,7 @@ struct Run<'a> {
     written: &'a mut Vec<String>,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn write(
         &mut self,
         name: &Name,
@@ -369,6 +390,7 @@ impl Run<'_> {
         required_by: Option<&Name>,
         header: bool,
     ) -> Result<(), SetError> {
+        let derived = self.derived(name)?;
         let secrets = self.secrets;
         let secret = &secrets[name];
         let issuer = secret.definition.issuer.as_ref().map(|declaration| {
@@ -465,13 +487,57 @@ impl Run<'_> {
         let step = Step::show(format!("Encrypting {name}…"));
         let text = format::write(name, &value, &facts, bound, &secret.readers, gpg::wrap)
             .map_err(|source| unrecorded(source.into()))?;
-        target.save(token.lock, text).map_err(unrecorded)?;
+        let (sealed, shown) = self.seal(&derived, name, &value).map_err(unrecorded)?;
+        target.save(token.lock, text, sealed).map_err(unrecorded)?;
         drop(step);
         self.saved(name, &facts, found);
+        self.wrote(name, &shown);
         self.known.insert(name.clone(), (value, facts.version));
-        self.written
-            .push(secret.definition.file.display().to_string());
         Ok(())
+    }
+
+    /// Opens the derived secrets that hash `name` before its value is asked for.
+    fn derived(&mut self, name: &Name) -> Result<Vec<Derived<'a>>, SetError> {
+        let (secrets, root) = (self.secrets, self.root);
+        if let Some(derive) = &secrets[name].definition.derive {
+            return Err(SetError::Derived {
+                name: name.clone(),
+                password: derive.passwords().next().unwrap_or_default().to_owned(),
+            });
+        }
+        if derive::hashing(secrets, name).next().is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(Derived::of(secrets, &[name], root, self.admin()?)?)
+    }
+
+    fn seal<'d>(
+        &self,
+        derived: &'d [Derived<'a>],
+        name: &Name,
+        value: &Value,
+    ) -> Result<(Vec<Sealed<'d>>, Vec<&'d Derived<'a>>), SetError> {
+        let mut sealed = Vec::with_capacity(derived.len());
+        let mut shown = Vec::with_capacity(derived.len());
+        let Some(admin) = &self.admin else {
+            return Ok((sealed, shown));
+        };
+        for derived in derived {
+            if let Some(update) = derived.seal(self.secrets, self.root, &[(name, value)], admin)? {
+                sealed.push(update);
+                shown.push(derived);
+            }
+        }
+        Ok((sealed, shown))
+    }
+
+    fn wrote(&mut self, name: &Name, derived: &[&Derived<'_>]) {
+        let file = |name: &Name| self.secrets[name].definition.file.display().to_string();
+        self.written.push(file(name));
+        for derived in derived {
+            self.say.out.derived(derived);
+            self.written.push(file(derived.name()));
+        }
     }
 
     fn saved(&self, name: &Name, facts: &Facts, found: Option<String>) {
@@ -1021,6 +1087,7 @@ pub fn check_value(
         problem,
     };
     input::inspect(secrets, name, value).map_err(shape)?;
+    derive::inspect(secrets, name, value).map_err(shape)?;
     if let Some(declaration) = &definition.issuer {
         let plugin =
             issuer::find(&declaration.r#type).expect("the manifest check found the plugin");

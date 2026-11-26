@@ -5,12 +5,13 @@ use std::{
 };
 
 use sauce::{
-    format::{self, Date, Facts, Name, Reader},
+    derive::rewrite::{Derived, RewriteError},
+    format::{self, Date, Facts, Name, Reader, Value},
     identity::{Admin, IdentityError, OpenError, gpg},
     issuer::{self, Inputs, Role},
     manifest::{
         FolderError, Machines, RuleError, Secret,
-        recipe::{Recipe, RecipeError},
+        recipe::{Made, Recipe, RecipeError},
     },
     progress,
     publish::{self, PublishError, Update, public_path},
@@ -75,6 +76,8 @@ pub enum GenerateError {
     #[error(transparent)]
     Open(#[from] OpenError),
     #[error(transparent)]
+    Rewrite(#[from] RewriteError),
+    #[error(transparent)]
     Set(#[from] Box<SetError>),
     #[error("{source}\nSaved {} before it stopped.", .written.join(" and "))]
     Stopped {
@@ -106,16 +109,27 @@ struct Creation<'a> {
     recipe: Recipe,
 }
 
+/// A derived secret that `sauce generate` writes, or opens to compare with its declaration.
+struct Derivation<'a> {
+    name: &'a Name,
+    secret: &'a Secret<'a>,
+    exists: bool,
+    created: bool,
+}
+
 struct Plan<'a> {
     secrets: &'a BTreeMap<Name, Secret<'a>>,
     creations: Vec<Creation<'a>>,
     changes: Vec<Change<'a>>,
+    derivations: Vec<Derivation<'a>>,
     unset: Vec<&'a Name>,
 }
 
 struct Summary<'a> {
     created: usize,
     reencrypted: usize,
+    derived: usize,
+    unchecked: usize,
     saved: usize,
     unset: &'a [&'a Name],
 }
@@ -191,8 +205,7 @@ impl Creation<'_> {
         }
     }
 
-    fn update(&self) -> Result<Update<'_>, GenerateError> {
-        let made = self.recipe.make();
+    fn update(&self, made: &Made) -> Result<Update<'_>, GenerateError> {
         let facts = Facts {
             version: 1,
             set: Date::today(),
@@ -219,7 +232,7 @@ impl Creation<'_> {
             path: &self.path,
             read: None,
             text,
-            public: made.public.map(|public| public + "\n"),
+            public: made.public.as_ref().map(|public| format!("{public}\n")),
         })
     }
 }
@@ -272,29 +285,103 @@ impl<'a> Plan<'a> {
                     recipe,
                 }),
                 Step::Change(change) => changes.push(change),
+                Step::Set if secret.definition.derive.is_some() => {}
                 Step::Set => unset.push(name),
                 Step::None => {}
             }
         }
-        Ok(Self {
+        let mut plan = Self {
             secrets,
             creations,
             changes,
+            derivations: Vec::new(),
             unset,
-        })
+        };
+        plan.derivations = plan.derivations(root)?;
+        Ok(plan)
     }
 
-    fn print(&self, root: &Path, out: &Paint) {
+    /// Every derived secret with a file, which `sauce generate` opens to compare with its declaration, and each one without a file that a password can make.
+    fn derivations(&self, root: &Path) -> Result<Vec<Derivation<'a>>, GenerateError> {
+        let mut derivations = Vec::new();
+        for (name, secret) in self.secrets {
+            let Some(derive) = &secret.definition.derive else {
+                continue;
+            };
+            let exists = self.has_file(name, root)?;
+            let created = self
+                .creations
+                .iter()
+                .any(|creation| derive.reads(creation.name));
+            let mut makes = exists || created;
+            for password in derive.passwords() {
+                if makes {
+                    break;
+                }
+                let password = password
+                    .parse::<Name>()
+                    .expect("the manifest check parsed every password");
+                makes = self.has_file(&password, root)?;
+            }
+            if makes {
+                derivations.push(Derivation {
+                    name,
+                    secret,
+                    exists,
+                    created,
+                });
+            }
+        }
+        Ok(derivations)
+    }
+
+    fn print(&self, root: &Path, out: &Paint, derived: &[&Name]) {
         for creation in &self.creations {
             creation.print(root, out);
         }
-        for change in &self.changes {
+        for change in self.re_encryptions(derived) {
             println!(
                 "{} Re-encrypted {}",
                 out.mark(Mark::Done),
                 out.name(change.name.as_str())
             );
         }
+        for name in derived {
+            println!(
+                "{} Derived {}",
+                out.mark(Mark::Done),
+                out.name(name.as_str())
+            );
+        }
+    }
+
+    /// A derived secret takes its new readers from the write of its value, so it is never also re-encrypted.
+    fn re_encryptions(&self, derived: &[&Name]) -> impl Iterator<Item = &Change<'a>> {
+        self.changes
+            .iter()
+            .filter(move |change| !derived.contains(&change.name))
+    }
+
+    fn reencrypted(&self, derived: &[&Name]) -> usize {
+        self.re_encryptions(derived).count()
+    }
+
+    /// The derived secrets that the plan writes, as far as it knows without opening them.
+    fn derived_unopened(&self) -> Vec<&'a Name> {
+        self.derivations
+            .iter()
+            .filter(|derivation| !derivation.exists || derivation.created)
+            .map(|derivation| derivation.name)
+            .collect()
+    }
+
+    /// The derived secrets with a file that only an opening shows to be stale, which a dry run never does.
+    fn unchecked(&self) -> Vec<&'a Name> {
+        self.derivations
+            .iter()
+            .filter(|derivation| derivation.exists && !derivation.created)
+            .map(|derivation| derivation.name)
+            .collect()
     }
 
     fn apply(
@@ -302,22 +389,50 @@ impl<'a> Plan<'a> {
         root: &Path,
         identity: Option<&Path>,
         out: &Paint,
-    ) -> Result<(), GenerateError> {
-        let step = progress::Step::secrets("Encrypting", self.creations.len() + self.changes.len());
-        let mut updates = Vec::with_capacity(self.creations.len() + self.changes.len());
-        for creation in &self.creations {
-            updates.push(creation.update()?);
+    ) -> Result<Vec<&'a Name>, GenerateError> {
+        let count = self.creations.len() + self.changes.len() + self.derivations.len();
+        let step = progress::Step::secrets("Encrypting", count);
+        let made: Vec<Made> = self
+            .creations
+            .iter()
+            .map(|creation| creation.recipe.make())
+            .collect();
+        let written: Vec<(&Name, &Value)> = self
+            .creations
+            .iter()
+            .zip(&made)
+            .map(|(creation, made)| (creation.name, &made.value))
+            .collect();
+        let mut updates = Vec::with_capacity(count);
+        for (creation, made) in self.creations.iter().zip(&made) {
+            updates.push(creation.update(made)?);
         }
-        if !self.changes.is_empty() {
+        let mut derived = Vec::new();
+        let mut stale = Vec::new();
+        let mut snapshots = Vec::new();
+        if !self.changes.is_empty() || !self.derivations.is_empty() {
             let admin = Admin::find(identity)?;
-            for change in &self.changes {
+            for derivation in &self.derivations {
+                let loaded = Derived::load(derivation.name, derivation.secret, root, &admin)?;
+                if !derivation.exists || derivation.created || !loaded.is_current() {
+                    stale.push(loaded);
+                }
+            }
+            for loaded in &stale {
+                if let Some(sealed) = loaded.seal(self.secrets, root, &written, &admin)? {
+                    updates.push(sealed.update);
+                    snapshots.extend(sealed.snapshots);
+                    derived.push(loaded.name());
+                }
+            }
+            for change in self.re_encryptions(&derived) {
                 updates.push(change.update(&admin)?);
             }
         }
         drop(step);
-        publish::publish(root, &updates)?;
-        self.print(root, out);
-        Ok(())
+        publish::publish_reading(root, &snapshots, &updates)?;
+        self.print(root, out, &derived);
+        Ok(derived)
     }
 
     fn has_file(&self, name: &Name, root: &Path) -> Result<bool, GenerateError> {
@@ -424,6 +539,8 @@ impl Summary<'_> {
         let counts: Vec<String> = [
             (self.created, "created"),
             (self.reencrypted, "re-encrypted"),
+            (self.derived, "derived"),
+            (self.unchecked, "unchecked"),
             (self.saved, "saved"),
         ]
         .into_iter()
@@ -462,8 +579,8 @@ pub fn generate(
     let plan = Plan::new(&secrets, root)?;
     let say = Say::new(&secrets);
     let created = plan.creations.len();
-    let reencrypted = plan.changes.len();
     if dry_run {
+        let derived = plan.derived_unopened();
         let readers = plan
             .creations
             .iter()
@@ -472,6 +589,11 @@ pub fn generate(
                 plan.changes
                     .iter()
                     .map(|change| (change.name, change.readers)),
+            )
+            .chain(
+                derived
+                    .iter()
+                    .map(|name| (*name, secrets[*name].readers.as_slice())),
             );
         for (name, readers) in readers {
             format::validate_readers(readers).map_err(|source| GenerateError::Encrypt {
@@ -480,10 +602,20 @@ pub fn generate(
             })?;
         }
         println!("Dry run. No files will be written.");
-        plan.print(root, &say.out);
+        plan.print(root, &say.out, &derived);
+        let unchecked = plan.unchecked();
+        for name in &unchecked {
+            println!(
+                "{} Unchecked {}: a dry run does not open it to compare its declaration",
+                say.out.mark(Mark::Skipped),
+                say.out.name(name.as_str())
+            );
+        }
         Summary {
             created,
-            reencrypted,
+            reencrypted: plan.reencrypted(&derived),
+            derived: derived.len(),
+            unchecked: unchecked.len(),
             saved: 0,
             unset: &plan.unset,
         }
@@ -508,14 +640,16 @@ pub fn generate(
             return Err(GenerateError::NotConfirmed);
         }
     }
+    let derived = plan.apply(root, identity, &say.out)?;
     let written = plan
         .creations
         .iter()
         .map(|creation| creation.name)
-        .chain(plan.changes.iter().map(|change| change.name))
+        .chain(plan.re_encryptions(&derived).map(|change| change.name))
+        .chain(derived.iter().copied())
         .map(|name| secrets[name].definition.file.display().to_string())
         .collect();
-    plan.apply(root, identity, &say.out)?;
+    let reencrypted = plan.reencrypted(&derived);
     let before = plan.unset.len();
     let unset = if say::terminal() {
         plan.walk(machines, root, identity, written, &say)?
@@ -525,6 +659,8 @@ pub fn generate(
     Summary {
         created,
         reencrypted,
+        derived: derived.len(),
+        unchecked: 0,
         saved: before - unset.len(),
         unset: &unset,
     }

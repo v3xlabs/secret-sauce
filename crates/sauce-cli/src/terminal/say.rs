@@ -8,6 +8,7 @@ use std::{
 };
 
 use sauce::{
+    derive::rewrite::Derived,
     format::Name,
     issuer::{Declaration, Inputs, Plugin, RequestError},
     manifest::Secret,
@@ -131,6 +132,18 @@ impl Paint {
 
     pub fn cancelled(&self) {
         println!("{} Cancelled. Nothing was sent.", self.mark(Mark::Skipped));
+    }
+
+    pub fn derived(&self, derived: &Derived<'_>) {
+        let version = derived
+            .version()
+            .expect("a sealed derived secret has a next version");
+        println!(
+            "{} Derived {} {}",
+            self.mark(Mark::Done),
+            self.name(derived.name().as_str()),
+            self.dim(format!("(v{version})"))
+        );
     }
 }
 

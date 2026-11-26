@@ -31,7 +31,7 @@ sauce.secrets."kanidm/oauth2/freshrss" = {
 };
 ```
 
-There are three kinds of secret.
+There are four kinds of secret.
 
 A secret with a `generator` is one that `sauce` can make, and make again later.
 Passwords between your own services, session keys and OAuth client secrets are this kind.
@@ -95,6 +95,8 @@ sauce.secrets."github/pat" = { };
 ```
 
 When a provider issues the value, `issuer` says which provider and what the token needs, as "Issuers" says.
+
+A secret with `derive` is made from other secrets, such as an htpasswd file from the passwords of its users, as "Derived secrets" says.
 
 For a larger value, declare its maximum length in bytes.
 The bound selects the padding step, and `sauce` refuses a longer value.
@@ -328,6 +330,55 @@ When one fails, the secrets that `sauce` listed as imported keep their file, and
 `sauce` makes that file when it is missing and never removes it, so add `.sauce.lock` to the `.gitignore` of your repository.
 With the lock held, each checks that every file still holds the text that it read, and writes nothing when another writer changed one.
 A key pair and its `.pub` file change together, and when one rename fails, `sauce` puts back every file that it already replaced.
+
+## Derived secrets
+
+Some services keep only a hash of each password, such as Radicale with an htpasswd file.
+A secret with `derive` holds those hashes, and `sauce` makes them from the secrets that hold the passwords.
+
+```nix
+sauce.secrets."radicale/luc" = { };
+sauce.secrets."radicale/htpasswd" = {
+  owner = "radicale";
+  derive = {
+    scheme = "bcrypt";
+    htpasswd = { luc = "radicale/luc"; };
+  };
+};
+```
+
+`htpasswd` gives the secret that holds the password of each user.
+The value is one `user:hash` line for each user whose password has a value, in the order of the user names.
+A user is visible ASCII with no `:`, and does not start with `#`, because Radicale splits a line at its first `:` and skips a line that starts with `#`.
+`scheme` names the hash, and `bcrypt` is the only one now.
+`$y$` crypt and argon2id can come later as other values of `scheme`, with no other change to the declaration or to the file format.
+
+`bcrypt` writes `$2b$` hashes at cost 10 with the `bcrypt` crate, as `htpasswd -nBC 10` does.
+Radicale checks the hash at each request, so a higher cost slows each sync.
+bcrypt reads only the first 72 bytes of a password, so `sauce` refuses a password that is longer, and one with a NUL byte.
+A password is a secret that you bring yourself, or one with a `generator` or `once`.
+Every command that reads the manifests refuses a password with an issuer, a key pair, a derived secret, and a generator that makes values longer than 72 bytes.
+
+`sauce` writes the derived secret in the same write as each password that it reads, with `sauce set`, `sauce edit`, `sauce rotate` and `sauce generate`, so git never holds a password and a hash that disagree.
+It hashes only the passwords that changed, and keeps the line of every other user byte for byte, because a new salt changes the file when no password changed.
+A password set again with the same bytes keeps its line, because `sauce` checks the old line against the value first, so the derived secret keeps its file.
+With the lock held, the write also checks that each password that it read for the derived secret and did not write still holds the text that it read, or is still absent, so a password that another writer changed in between stops the write.
+A kept line is a value that a former reader knows, so the derived secret keeps `revoke` when it had it or when a reader left, as an encryption again of the same value does, and only a file with no kept line clears it.
+A user gets a line when its password gets a value.
+`sauce generate` makes the derived secret when one of its passwords has a value and it has no file.
+It also opens each derived secret with the key of an admin, and compares the declaration in its facts with the declaration of now.
+After a change, it checks each line that it keeps against its password, writes a line for a new user, and drops the line of a user that the declaration no longer has.
+With no change it writes nothing, so a second `sauce generate` changes no file.
+`sauce generate --dry-run` opens no file, so it lists each derived secret with a file and no new password as `○ Unchecked`, and never says that no file changes.
+
+The bound is the sum of the lines, each one the user, a `:`, 60 bytes of hash and a newline.
+So the padding step follows the users of the declaration, and never the passwords.
+A `maxLength` must hold that sum.
+
+`sauce set`, `sauce edit` and `sauce rotate` of the derived secret stop with an error that names a password.
+`sauce rotate` of a pattern skips it, and `sauce edit` of a pattern leaves it out of the buffer.
+`sauce import` refuses the derived secret and each password that it reads, because `sauce set` writes them together.
+`sauce list` shows `bcrypt htpasswd` in MADE BY, and `sauce status` names a derived secret whose declaration changed, and one whose file `sauce set` wrote before it had `derive`, with `sauce generate` as the fix.
 
 ## Issuers
 
@@ -1056,6 +1107,9 @@ The old version is still in git, which is why `sauce exposure` exists.
 
 A secret shared by two hosts changes on each host when that host is deployed.
 Between the two deploys they disagree.
+
+A password that a derived secret reads is a secret of its own, so each machine that declares it can read it.
+Declare it only on a machine that may read it, or accept that the server that checks the hash also holds the password, as it already sees it at each login.
 
 With typed values, a template that reads an item that the list or the map does not have fails the switch on the machine, not the build, and the current secrets stay.
 The manifest does not know which items a template reads, so `sauce` cannot find this earlier.

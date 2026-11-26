@@ -4,6 +4,7 @@
 )]
 
 pub mod certificate;
+pub mod derive;
 pub mod format;
 pub mod identity;
 pub mod issuer;

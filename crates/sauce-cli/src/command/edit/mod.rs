@@ -16,6 +16,10 @@ use std::{
 
 use sauce::{
     certificate::{self, Certificate},
+    derive::{
+        self,
+        rewrite::{Derived, RewriteError},
+    },
     format::{self, Date, Facts, Name, NameError, Value},
     identity::{Admin, IdentityError, OpenError, gpg},
     issuer,
@@ -56,6 +60,10 @@ pub enum EditError {
     Everything,
     #[error("{0} is a key pair, and `sauce rotate {0}` makes a new one with its public key")]
     KeyPair(Name),
+    #[error(
+        "{name} is derived, and sauce writes it when one of its passwords changes; run `sauce set {password}`"
+    )]
+    Derived { name: Name, password: String },
     #[error("secret {name}: {source}")]
     Recipe {
         name: Name,
@@ -115,6 +123,8 @@ pub enum EditError {
     Identity(#[from] IdentityError),
     #[error(transparent)]
     Open(#[from] OpenError),
+    #[error(transparent)]
+    Rewrite(#[from] RewriteError),
 }
 
 struct Folder {
@@ -141,6 +151,11 @@ struct Stored {
     text: String,
     value: Zeroizing<String>,
     facts: Facts,
+}
+
+struct Edited {
+    version: u32,
+    derived: Vec<(Name, u32)>,
 }
 
 struct Planned<'a> {
@@ -429,7 +444,13 @@ impl<'a> Opened<'a> {
         cells.join("  ")
     }
 
-    fn save(&self, root: &Path, value: &str) -> Result<Option<u32>, EditError> {
+    fn save(
+        &self,
+        root: &Path,
+        value: &str,
+        secrets: &BTreeMap<Name, Secret<'_>>,
+        admin: Option<&Admin>,
+    ) -> Result<Option<Edited>, EditError> {
         let name = self.name;
         let value = Value::from(value.as_bytes().to_vec());
         let certificate = certificate::expires(value.expose(), self.bound);
@@ -478,8 +499,12 @@ impl<'a> Opened<'a> {
             }
             None => facts,
         };
+        let derived = match admin {
+            Some(admin) => Derived::of(secrets, &[name], root, admin)?,
+            None => Vec::new(),
+        };
         let _step = Step::show(format!("Encrypting {name}…"));
-        let update = Update {
+        let mut updates = vec![Update {
             path: &self.path,
             read: self.stored.as_ref().map(|stored| stored.text.as_str()),
             text: format::write(
@@ -491,9 +516,28 @@ impl<'a> Opened<'a> {
                 gpg::wrap,
             )?,
             public: None,
-        };
-        match publish::publish(root, &[update]) {
-            Ok(()) => Ok(Some(facts.version)),
+        }];
+        let mut versions = Vec::with_capacity(derived.len());
+        let mut snapshots = Vec::new();
+        if let Some(admin) = admin {
+            for derived in &derived {
+                if let Some(sealed) = derived.seal(secrets, root, &[(name, &value)], admin)? {
+                    updates.push(sealed.update);
+                    snapshots.extend(sealed.snapshots);
+                    versions.push((
+                        derived.name().clone(),
+                        derived
+                            .version()
+                            .expect("a sealed derived secret has a next version"),
+                    ));
+                }
+            }
+        }
+        match publish::publish_reading(root, &snapshots, &updates) {
+            Ok(()) => Ok(Some(Edited {
+                version: facts.version,
+                derived: versions,
+            })),
             Err(PublishError::Changed { .. }) => Ok(None),
             Err(PublishError::Read { source, .. })
                 if matches!(
@@ -517,6 +561,20 @@ impl<'a> Plan<'a> {
         root: &Path,
         exact: bool,
     ) -> Result<Self, EditError> {
+        if let Some(derive) = &secret.definition.derive {
+            let password = derive.passwords().next().unwrap_or_default();
+            if exact {
+                return Err(EditError::Derived {
+                    name: name.clone(),
+                    password: password.to_owned(),
+                });
+            }
+            return Ok(Self::LeaveOut(LeftOut::new(
+                name,
+                "derived",
+                &format!("sauce set {password}"),
+            )));
+        }
         let recipe = Recipe::new(secret.definition).map_err(|source| EditError::Recipe {
             name: name.clone(),
             source,
@@ -734,10 +792,23 @@ pub fn edit(
         println!("No value changed.");
         return Ok(());
     }
+    let admin = if changed
+        .iter()
+        .any(|(opened, _)| derive::hashing(&secrets, opened.name).next().is_some())
+    {
+        Some(Admin::find(identity)?)
+    } else {
+        None
+    };
     let mut lost = Vec::new();
     for (opened, value) in changed {
-        match opened.save(root, &value)? {
-            Some(version) => println!("edited {}, version {version}", opened.name),
+        match opened.save(root, &value, &secrets, admin.as_ref())? {
+            Some(edited) => {
+                println!("edited {}, version {}", opened.name, edited.version);
+                for (name, version) in edited.derived {
+                    println!("derived {name}, version {version}");
+                }
+            }
             None => lost.push(opened.name.clone()),
         }
     }

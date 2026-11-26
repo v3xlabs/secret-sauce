@@ -331,16 +331,25 @@ impl<'a> Evaluator<'a> {
             problems.extend(expiry.problem(name, secret));
             expiry
         });
-        if facts
-            .generator
-            .is_some_and(|digest| Some(digest) != secret.definition.digest())
-        {
-            let fix = secret
-                .definition
+        // A derived file needs its digest, so one that `sauce set` wrote before the secret had `derive` is stale too.
+        let stale = if secret.definition.derive.is_some() {
+            facts.generator != secret.definition.digest()
+        } else {
+            facts
                 .generator
-                .is_some()
-                .then(|| format!("sauce rotate {name}"));
-            problems.push(Problem::warning("generator changed", fix));
+                .is_some_and(|digest| Some(digest) != secret.definition.digest())
+        };
+        if stale {
+            let problem = match (&secret.definition.generator, &secret.definition.derive) {
+                (Some(_), _) => {
+                    Problem::warning("generator changed", Some(format!("sauce rotate {name}")))
+                }
+                (None, Some(_)) => {
+                    Problem::warning("declaration changed", Some(String::from("sauce generate")))
+                }
+                (None, None) => Problem::warning("generator changed", None),
+            };
+            problems.push(problem);
         }
         problems.extend(Problem::declaration(
             name,
@@ -353,8 +362,10 @@ impl<'a> Evaluator<'a> {
         if facts.revoke {
             let fix = match (&secret.definition.generator, &secret.definition.once) {
                 (Some(_), _) => Some(format!("sauce rotate {name}")),
-                (None, None) => Some(format!("sauce set {name}")),
-                (None, Some(_)) => None,
+                (None, None) if secret.definition.derive.is_none() => {
+                    Some(format!("sauce set {name}"))
+                }
+                (None, _) => None,
             };
             problems.push(Problem::warning("marked revoke", fix));
         }
@@ -422,16 +433,15 @@ pub fn status(
         let text = match format::load(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let problem =
-                    if secret.definition.generator.is_some() || secret.definition.once.is_some() {
-                        Problem::warning("no file", Some(String::from("sauce generate")))
-                    } else {
-                        Problem {
-                            mark: Mark::Skipped,
-                            what: String::from("unset"),
-                            fix: Some(format!("sauce set {name}")),
-                        }
-                    };
+                let problem = if secret.definition.declaration().is_some() {
+                    Problem::warning("no file", Some(String::from("sauce generate")))
+                } else {
+                    Problem {
+                        mark: Mark::Skipped,
+                        what: String::from("unset"),
+                        fix: Some(format!("sauce set {name}")),
+                    }
+                };
                 rows.push(Row {
                     name: name.to_string(),
                     problem,

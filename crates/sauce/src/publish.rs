@@ -56,6 +56,13 @@ pub struct Update<'a> {
     pub public: Option<String>,
 }
 
+/// A file that a write reads and does not change, such as a password of a derived secret.
+pub struct Snapshot {
+    pub path: PathBuf,
+    /// `None` when there was no file.
+    pub text: Option<String>,
+}
+
 pub struct Lock {
     _file: File,
 }
@@ -127,6 +134,18 @@ impl Lock {
             }
         }
         Staged::replace_all(staged)
+    }
+
+    /// Refuses when another writer changed a file in `snapshots` since it was read, as for the files of `updates`.
+    pub fn publish_reading(
+        &self,
+        snapshots: &[Snapshot],
+        updates: &[Update<'_>],
+    ) -> Result<(), PublishError> {
+        for snapshot in snapshots {
+            self.check(&snapshot.path, snapshot.text.as_deref())?;
+        }
+        self.publish(updates)
     }
 }
 
@@ -229,6 +248,17 @@ pub fn publish(root: &Path, updates: &[Update<'_>]) -> Result<(), PublishError> 
     lock(root)?.publish(updates)
 }
 
+pub fn publish_reading(
+    root: &Path,
+    snapshots: &[Snapshot],
+    updates: &[Update<'_>],
+) -> Result<(), PublishError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    lock(root)?.publish_reading(snapshots, updates)
+}
+
 pub fn lock(root: &Path) -> Result<Lock, PublishError> {
     let path = root.join(LOCK_FILE);
     // Opened for writing: `flock` on NFS is a write lock that a read-only descriptor cannot take.
@@ -288,7 +318,7 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{Staged, stage};
+    use super::{PublishError, Snapshot, Staged, Update, publish_reading, stage};
 
     fn folder(name: &str) -> PathBuf {
         let folder =
@@ -350,6 +380,58 @@ mod tests {
         fs::remove_file(&staged_private).unwrap();
         assert!(Staged::replace_all(staged).is_err());
         assert_eq!(names(&folder), ["key.sauce.yaml"]);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_password_changed_after_its_hash_was_made_stops_the_publish() {
+        let folder = folder("snapshot");
+        let (password, missing, derived) = (
+            folder.join("luc.sauce.yaml"),
+            folder.join("bob.sauce.yaml"),
+            folder.join("htpasswd.sauce.yaml"),
+        );
+        fs::write(&password, "old password\n").unwrap();
+        let snapshots = [
+            Snapshot {
+                path: password.clone(),
+                text: Some(String::from("old password\n")),
+            },
+            Snapshot {
+                path: missing.clone(),
+                text: None,
+            },
+        ];
+        let update = || Update {
+            path: &derived,
+            read: None,
+            text: String::from("hash of the old password\n"),
+            public: None,
+        };
+
+        fs::write(&password, "new password\n").unwrap();
+        let changed = publish_reading(&folder, &snapshots, &[update()]);
+        assert!(
+            matches!(&changed, Err(PublishError::Changed { path }) if *path == password),
+            "{changed:?}"
+        );
+        assert!(!derived.exists());
+
+        fs::write(&password, "old password\n").unwrap();
+        fs::write(&missing, "a password that appeared\n").unwrap();
+        let appeared = publish_reading(&folder, &snapshots, &[update()]);
+        assert!(
+            matches!(&appeared, Err(PublishError::Changed { path }) if *path == missing),
+            "{appeared:?}"
+        );
+        assert!(!derived.exists());
+
+        fs::remove_file(&missing).unwrap();
+        publish_reading(&folder, &snapshots, &[update()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&derived).unwrap(),
+            "hash of the old password\n"
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 }

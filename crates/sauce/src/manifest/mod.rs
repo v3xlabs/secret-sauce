@@ -14,6 +14,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use crate::derive::{self, Derive, DeriveError};
 use crate::format::{self, Key, Name, Reader};
 use crate::issuer::{self, Declaration, Input, IssuerError};
 use crate::progress::Step;
@@ -106,8 +107,14 @@ pub enum RuleError {
     },
     #[error("secret {0} has issuer and also generator or once; a secret can have only one of them")]
     IssuerWithRecipe(Name),
+    #[error(
+        "secret {0} has derive and also generator, once or issuer; sauce writes a derived value from its passwords"
+    )]
+    DeriveWithOrigin(Name),
     #[error(transparent)]
     Issuer(#[from] IssuerError),
+    #[error(transparent)]
+    Derive(#[from] DeriveError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,6 +135,7 @@ pub struct Definition {
     pub generator: Option<Generator>,
     pub once: Option<Once>,
     pub issuer: Option<Declaration>,
+    pub derive: Option<Derive>,
     #[serde(rename = "maxLength")]
     pub max_length: Option<usize>,
     pub note: Option<String>,
@@ -245,7 +253,7 @@ impl Definition {
         match (&self.generator, &self.once) {
             (Some(generator), _) => Some(generator.to_string()),
             (None, Some(once)) => Some(once.to_string()),
-            (None, None) => None,
+            (None, None) => self.derive.as_ref().map(ToString::to_string),
         }
     }
 
@@ -263,6 +271,9 @@ impl Definition {
     pub fn made_by(&self) -> String {
         if let Some(issuer) = &self.issuer {
             return issuer.r#type.clone();
+        }
+        if let Some(derive) = &self.derive {
+            return derive.made_by();
         }
         let prefix = if self.once.is_some() { "once " } else { "" };
         match (&self.generator, &self.once) {
@@ -338,7 +349,11 @@ impl Definition {
     #[must_use]
     pub fn bound(&self, recipe: Option<&Recipe>) -> usize {
         self.max_length
-            .unwrap_or_else(|| recipe.map_or(SET_BOUND, Recipe::bound))
+            .unwrap_or_else(|| match (recipe, &self.derive) {
+                (Some(recipe), _) => recipe.bound(),
+                (None, Some(derive)) => derive.bound(),
+                (None, None) => SET_BOUND,
+            })
     }
 
     fn check(&self, name: &Name) -> Result<(), RuleError> {
@@ -359,6 +374,11 @@ impl Definition {
         if self.issuer.is_some() && (self.generator.is_some() || self.once.is_some()) {
             return Err(RuleError::IssuerWithRecipe(name.clone()));
         }
+        if self.derive.is_some()
+            && (self.generator.is_some() || self.once.is_some() || self.issuer.is_some())
+        {
+            return Err(RuleError::DeriveWithOrigin(name.clone()));
+        }
         Ok(())
     }
 
@@ -368,6 +388,7 @@ impl Definition {
             ("generator", self.generator != other.generator),
             ("once", self.once != other.once),
             ("issuer", self.issuer != other.issuer),
+            ("derive", self.derive != other.derive),
             ("maxLength", self.max_length != other.max_length),
             ("note", self.note != other.note),
         ]
@@ -588,40 +609,7 @@ impl Machines {
         for secret in secrets.values_mut() {
             secret.add_readers(&self.0, &mut recipients)?;
         }
-        let mut files = BTreeMap::new();
-        for (name, secret) in &secrets {
-            let file = &secret.definition.file;
-            // --manifest can give any path, unlike the Nix module.
-            if file
-                .as_os_str()
-                .as_encoded_bytes()
-                .split(|byte| *byte == b'/')
-                .any(|part| matches!(part, b"" | b"." | b".."))
-            {
-                return Err(RuleError::FileOutside {
-                    name: name.clone(),
-                    file: file.clone(),
-                });
-            }
-            if let Some(other) = files.insert(file.as_path(), name) {
-                return Err(RuleError::SameFile {
-                    names: [other.clone(), name.clone()],
-                    file: file.clone(),
-                });
-            }
-        }
-        for (file, name) in &files {
-            if let Some((folder, other)) = file
-                .ancestors()
-                .skip(1)
-                .find_map(|folder| files.get_key_value(folder))
-            {
-                return Err(RuleError::FileIsFolder {
-                    names: [(*other).clone(), (*name).clone()],
-                    file: folder.to_path_buf(),
-                });
-            }
-        }
+        check_files(&secrets)?;
         for (rank, (name, inputs)) in issuer::resolve(&secrets, partial)?.into_iter().enumerate() {
             let secret = secrets
                 .get_mut(&name)
@@ -629,6 +617,7 @@ impl Machines {
             secret.inputs = inputs;
             secret.rank = rank;
         }
+        derive::check(&secrets, partial)?;
         Ok(secrets)
     }
 }
@@ -721,6 +710,44 @@ pub fn checked_path(name: &Name, file: &Path, root: &Path) -> Result<PathBuf, Fo
         }
     }
     Ok(root.join(file))
+}
+
+fn check_files(secrets: &BTreeMap<Name, Secret<'_>>) -> Result<(), RuleError> {
+    let mut files = BTreeMap::new();
+    for (name, secret) in secrets {
+        let file = &secret.definition.file;
+        // --manifest can give any path, unlike the Nix module.
+        if file
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+        {
+            return Err(RuleError::FileOutside {
+                name: name.clone(),
+                file: file.clone(),
+            });
+        }
+        if let Some(other) = files.insert(file.as_path(), name) {
+            return Err(RuleError::SameFile {
+                names: [other.clone(), name.clone()],
+                file: file.clone(),
+            });
+        }
+    }
+    for (file, name) in &files {
+        if let Some((folder, other)) = file
+            .ancestors()
+            .skip(1)
+            .find_map(|folder| files.get_key_value(folder))
+        {
+            return Err(RuleError::FileIsFolder {
+                names: [(*other).clone(), (*name).clone()],
+                file: folder.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn nix_eval(flake: &Path, apply: &str, write_lock: bool) -> Result<Output, ReadError> {
