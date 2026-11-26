@@ -23,10 +23,10 @@ let
   );
 
   textRecipeOptions = {
-    encoding = optional types.str "The encoding of the value: `alphanum`, `hex`, `base64`, `base64url` or `digits`.";
+    encoding = optional types.str "The encoding of the value: `alphanum`, `hex`, `base64`, `base64url`, `digits` or `raw`.";
     min = optional types.ints.positive "The least length of the value in characters, with its `prefix`.";
     max = optional types.ints.positive "The largest length of the value in characters, with its `prefix`.";
-    bytes = optional types.ints.positive "The fixed number of random bytes before `hex`, `base64` or `base64url` encoding, instead of `min` and `max`. The `prefix` comes before them and is not one of them.";
+    bytes = optional types.ints.positive "The fixed number of random bytes before `hex`, `base64` or `base64url` encoding, instead of `min` and `max`. `raw` takes only `bytes`, and writes them as they are, with no `prefix`. The `prefix` comes before them and is not one of them.";
     prefix = optional types.str "A fixed text that starts the value, for a service whose tokens have a known shape, such as `tk_` for ntfy. `min` and `max` count it, so it must be shorter than `min`. It counts toward `maxLength` and the padding step.";
   };
 
@@ -186,6 +186,7 @@ let
             hex = 4;
             base64 = 6;
             base64url = 6;
+            raw = 8;
           }
           .${recipe.encoding} or null;
       characters = (recipe.bytes * 8 + bits - 1) / bits;
@@ -255,6 +256,18 @@ let
       throw "sauce.secrets.\"${name}\" derives an htpasswd file with no user."
     else if secret.derive != null && badUsers != [ ] then
       throw "sauce.secrets.\"${name}\" has the htpasswd user ${builtins.toJSON (lib.head badUsers)}, and a user is visible ASCII with no `:` that does not start with `#`."
+    else if
+      recipe != null
+      && recipe.encoding == "raw"
+      && (
+        recipe.min != null
+        || recipe.max != null
+        || recipe.prefix != null
+        || recipe.bytes == null
+        || recipe.bytes > 65532
+      )
+    then
+      throw "sauce.secrets.\"${name}\" has the encoding raw, which takes `bytes` of at most 65532 and no `min`, `max` or `prefix`."
     else if recipe != null && recipe.min != null && prefixLength recipe >= recipe.min then
       throw "sauce.secrets.\"${name}\" has a prefix of ${toString (prefixLength recipe)} bytes and a min of ${toString recipe.min}, and min and max count the prefix, so no random characters are left."
     else if secret.maxLength != null && longest != null && longest > secret.maxLength then

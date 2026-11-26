@@ -8,10 +8,20 @@ use crate::manifest::{Definition, Generator, Once};
 /// Equals `longestOf` in `nix/module.nix`.
 const ED25519_BYTES: usize = 387;
 
+const EVERY_BYTE: [u8; 256] = {
+    let mut bytes = [0; 256];
+    let mut index = 0;
+    while index < bytes.len() {
+        bytes[index] = index.to_le_bytes()[0];
+        index += 1;
+    }
+    bytes
+};
+
 /// 4 bytes short of the largest step in `docs/spec/format.md`.
 pub const LARGEST: usize = 65_532;
 
-static ENCODINGS: [Encoding; 5] = [
+static ENCODINGS: [Encoding; 6] = [
     Encoding {
         name: "alphanum",
         alphabet: b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
@@ -35,6 +45,11 @@ static ENCODINGS: [Encoding; 5] = [
     Encoding {
         name: "digits",
         alphabet: b"0123456789",
+        padded: false,
+    },
+    Encoding {
+        name: "raw",
+        alphabet: &EVERY_BYTE,
         padded: false,
     },
 ];
@@ -64,7 +79,7 @@ pub enum Recipe {
 #[derive(Debug, thiserror::Error)]
 pub enum RecipeError {
     #[error(
-        "sauce cannot make `{0}`; use `min` and `max` with alphanum, hex, base64, base64url or digits, `bytes` with hex, base64 or base64url, or an ssh-ed25519 `generator` key pair"
+        "sauce cannot make `{0}`; use `min` and `max` with alphanum, hex, base64, base64url or digits, `bytes` with hex, base64, base64url or raw, or an ssh-ed25519 `generator` key pair"
     )]
     Unsupported(String),
     #[error("`{0}` makes values longer than the {LARGEST} bytes that a file holds")]
@@ -278,19 +293,22 @@ impl Recipe {
         prefix: Option<&str>,
     ) -> Option<Self> {
         let encoding = Encoding::find(encoding)?;
+        let unprefixed = prefix.is_none();
         let prefix = prefix.unwrap_or_default().to_owned();
         match (min, max, bytes) {
-            (Some(min), Some(max), None) if min <= max => Some(Self::Text {
+            (Some(min), Some(max), None) if min <= max && !encoding.raw() => Some(Self::Text {
                 prefix,
                 encoding,
                 min: usize::try_from(min).ok()?,
                 max: usize::try_from(max).ok()?,
             }),
-            (None, None, Some(bytes)) if encoding.decodes() => Some(Self::Bytes {
-                prefix,
-                encoding,
-                count: usize::try_from(bytes).ok()?,
-            }),
+            (None, None, Some(bytes)) if encoding.decodes() && (unprefixed || !encoding.raw()) => {
+                Some(Self::Bytes {
+                    prefix,
+                    encoding,
+                    count: usize::try_from(bytes).ok()?,
+                })
+            }
             _ => None,
         }
     }
@@ -303,6 +321,10 @@ impl Encoding {
 
     fn decodes(&self) -> bool {
         self.alphabet.len().is_power_of_two()
+    }
+
+    fn raw(&self) -> bool {
+        self.alphabet.len() == EVERY_BYTE.len()
     }
 
     fn bits(&self) -> usize {
@@ -390,6 +412,7 @@ mod tests {
             "base64" => byte.is_ascii_alphanumeric() || b"+/".contains(&byte),
             "base64url" => byte.is_ascii_alphanumeric() || b"-_".contains(&byte),
             "digits" => byte.is_ascii_digit(),
+            "raw" => true,
             _ => panic!("the test does not know the encoding {name}"),
         }
     }
@@ -402,18 +425,23 @@ mod tests {
                 .collect(),
             "base64" => STANDARD.decode(text).unwrap(),
             "base64url" => URL_SAFE_NO_PAD.decode(text).unwrap(),
+            "raw" => text.to_vec(),
             _ => panic!("the test cannot decode {name}"),
         }
     }
 
     #[test]
     fn each_encoding_makes_its_own_characters_in_range() {
-        for Encoding { name, alphabet, .. } in &ENCODINGS {
+        for encoding in &ENCODINGS {
+            let Encoding { name, alphabet, .. } = encoding;
             let mut alphabet = alphabet.to_vec();
             alphabet.sort_unstable();
             let expected: Vec<u8> = (0..=u8::MAX).filter(|byte| member(name, *byte)).collect();
             assert_eq!(alphabet, expected, "the alphabet of {name}");
 
+            if encoding.raw() {
+                continue;
+            }
             let recipe = recipe(&format!(
                 r#"{{ "encoding": "{name}", "min": 5, "max": 9 }}"#
             ))
@@ -468,6 +496,17 @@ mod tests {
         assert!(recipe(r#"{ "encoding": "digits", "bytes": 8 }"#).is_none());
         assert!(recipe(r#"{ "encoding": "base64url", "min": 8, "max": 8, "bytes": 8 }"#).is_none());
         assert!(recipe(r#"{ "encoding": "base64url", "min": 9, "max": 8 }"#).is_none());
+    }
+
+    #[test]
+    fn raw_takes_only_bytes_and_bounds_them_by_their_count() {
+        let raw = recipe(r#"{ "encoding": "raw", "bytes": 32 }"#).unwrap();
+        assert_eq!(raw.bound(), 32);
+        assert_eq!(raw.make().value.expose().len(), 32);
+        assert!(recipe(r#"{ "encoding": "raw", "min": 8, "max": 8 }"#).is_none());
+        assert!(recipe(r#"{ "encoding": "raw", "min": 8, "max": 8, "bytes": 8 }"#).is_none());
+        assert!(recipe(r#"{ "encoding": "raw", "bytes": 8, "prefix": "tk_" }"#).is_none());
+        assert!(recipe(r#"{ "encoding": "raw", "bytes": 8, "prefix": "" }"#).is_none());
     }
 
     #[test]

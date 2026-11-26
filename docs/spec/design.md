@@ -61,6 +61,7 @@ A shorter bound can prevent re-encryption of its existing value.
 | `base64` | `A-Z a-z 0-9 + /` | standard base64 with `=` padding, as `openssl rand -base64` |
 | `base64url` | `A-Z a-z 0-9 - _` | URL-safe base64 without padding, as RFC 4648 section 5 |
 | `digits` | `0-9` | not offered |
+| `raw` | every byte | the bytes as they are, for a key file that software reads as bytes; only with `bytes`, with no `prefix`, `min` or `max` |
 
 The bound of `bytes` is the encoded length, so the padding step of the file follows it.
 `sauce` refuses a declaration that mixes the two shapes, and `bytes` with an encoding that has no output for it.

@@ -138,6 +138,9 @@
               }).config.sauce.manifest
             else manifest name) exampleFlake.nixosConfigurations)
           );
+          rawManifests = notesManifests {
+            sauce.secrets."duplex/server-key".once = { encoding = "raw"; bytes = 32; };
+          };
           deriveManifests = notesManifests {
             sauce.secrets = {
               "radicale/luc" = { };
@@ -309,13 +312,15 @@
                 && !evaluates "notes" { "hedgedoc/session-secret".maxLength = 42; }
                 && evaluates "backup" { "backup/ssh-key".maxLength = 387; }
                 && !evaluates "backup" { "backup/ssh-key".maxLength = 386; }
+                && evaluates "notes" { "duplex/server-key" = { once = { encoding = "raw"; bytes = 32; }; maxLength = 32; }; }
+                && !evaluates "notes" { "duplex/server-key" = { once = { encoding = "raw"; bytes = 32; }; maxLength = 31; }; }
                 && evaluates "notes" {
                   "hedgedoc/db-password" = {
                     generator.bytes = 4;
                     maxLength = 1;
                   };
                 };
-              message = "maxLength next to a generator holds its longest value, max, the encoded length of bytes or the 387 bytes of an ssh-ed25519 key pair, or the evaluation fails.";
+              message = "maxLength next to a generator holds its longest value, max, the encoded length of bytes, the byte count of a raw value or the 387 bytes of an ssh-ed25519 key pair, or the evaluation fails.";
             }
             {
               ok =
@@ -347,6 +352,29 @@
                 && !evaluates { "ntfy/token" = { once = crowded; }; }
                 && evaluates { "ntfy/token" = { generator = roomy; }; };
               message = "The prefix of a generator or a once counts toward its longest value, so maxLength holds the prefix and the random part, min and max count the prefix, and the evaluation fails when maxLength is too short or the prefix leaves no random characters.";
+            }
+            {
+              ok =
+                let
+                  evaluates =
+                    recipe:
+                    (builtins.tryEval (
+                      builtins.deepSeq
+                        (exampleFlake.nixosConfigurations.notes.extendModules {
+                          modules = [ { sauce.secrets."duplex/server-key".once = recipe; } ];
+                        }).config.sauce.manifest
+                        true
+                    )).success;
+                  raw = { encoding = "raw"; bytes = 32; };
+                in
+                evaluates raw
+                && evaluates (raw // { bytes = 65532; })
+                && !evaluates (raw // { bytes = 65533; })
+                && !evaluates (raw // { prefix = "tk_"; })
+                && !evaluates (raw // { prefix = ""; })
+                && !evaluates { encoding = "raw"; min = 8; max = 8; }
+                && !evaluates { encoding = "raw"; };
+              message = "A raw recipe takes bytes of at most 65532 and no min, max or prefix, or the evaluation fails.";
             }
             {
               ok =
@@ -769,6 +797,15 @@
                 find example/secrets -type f | sort | xargs sha256sum > first
                 sauce generate $flags
                 find example/secrets -type f | sort | xargs sha256sum | diff first -
+
+                rawFlags="--manifest ${rawManifests}"
+                sauce generate $rawFlags
+                test -f example/secrets/duplex/server-key.sauce.yaml
+                [[ $(sauce get duplex/server-key --print $rawFlags --identity $keys/admin.key | wc -c) -eq 32 ]]
+                find example/secrets -type f | sort | xargs sha256sum > raw-first
+                sauce generate $rawFlags
+                find example/secrets -type f | sort | xargs sha256sum | diff raw-first -
+                rm -r example/secrets/duplex
 
                 value=$(sauce get hedgedoc/db-password --print $flags --identity $keys/admin.key)
                 [[ $value =~ ^[A-Za-z0-9]{40,48}$ ]]
