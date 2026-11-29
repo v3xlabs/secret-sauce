@@ -150,7 +150,7 @@ impl Derive {
                 Some("derived itself")
             } else if definition.issuer.is_some() {
                 Some("a token of an issuer")
-            } else if matches!(recipe, Some(Recipe::Ed25519)) {
+            } else if recipe.as_ref().is_some_and(Recipe::is_key_pair) {
                 Some("a key pair")
             } else {
                 None

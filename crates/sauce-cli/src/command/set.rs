@@ -375,7 +375,7 @@ impl<'a> Run<'a> {
             (plugin, declaration)
         });
         let bound = match Recipe::new(secret.definition) {
-            Ok(Some(Recipe::Ed25519)) => return Err(SetError::KeyPair(name.clone())),
+            Ok(Some(pair)) if pair.is_key_pair() => return Err(SetError::KeyPair(name.clone())),
             Ok(recipe) => secret.definition.bound(recipe.as_ref()),
             Err(source) => {
                 return Err(SetError::Recipe {

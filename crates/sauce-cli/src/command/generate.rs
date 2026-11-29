@@ -182,7 +182,7 @@ impl Creation<'_> {
     fn print(&self, root: &Path, out: &Paint) {
         let done = out.mark(Mark::Done);
         let shown = out.name(self.name.as_str());
-        if !matches!(self.recipe, Recipe::Ed25519) {
+        if !self.recipe.is_key_pair() {
             println!("{done} Created {shown}");
             return;
         }

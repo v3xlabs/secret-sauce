@@ -89,6 +89,26 @@ The prefix is a part of the declaration, so a changed prefix is a changed genera
 A value that you bring yourself for such a secret, with `sauce set`, `sauce edit` or `sauce import`, can differ from what the recipe makes: no prefix, with `min` and `max` a character that the encoding does not make or a length outside them, and with `bytes` anything but the one spelling of that many bytes in the encoding, padding and last character included.
 `sauce` warns about it and saves it, as "Making and changing secrets" says.
 
+A `generator` with `keypair` instead of `encoding`, `min`, `max`, `bytes` and `prefix` makes a key pair.
+`sauce generate` encrypts the private key in the `.sauce.yaml` file and writes the public key as plain text in `<name>.pub` beside it, and `sauce rotate` makes a new pair.
+The two files change together.
+
+| `keypair` | Private key | `<name>.pub` | Bound |
+|---|---|---|---|
+| `ssh-ed25519` | an OpenSSH private key | the OpenSSH public key line | 387 |
+| `wireguard` | a Curve25519 key in padded base64, clamped as `wg genkey` clamps it | the public key in padded base64, as `wg pubkey` prints it | 44 |
+
+`<name>.pub` ends in a line feed, for both types, as the output of `wg pubkey` does, so a Nix config that reads the public key with `builtins.readFile` removes it with `lib.removeSuffix "\n"`.
+The decrypted private value of a `wireguard` pair is exactly 44 bytes of base64 with no line feed, and `sauce get --print` and the `path` of the secret give those 44 bytes.
+The `.sauce.yaml` file is the encrypted envelope around that value, and the line feed of `<name>.pub` is not a part of it.
+
+```nix
+sauce.secrets."wg/home".generator.keypair = "wireguard";
+networking.wireguard.interfaces.wg0.privateKeyFile = config.sauce.secrets."wg/home".path;
+```
+
+`sauce set`, `sauce edit` and `sauce import` refuse a key pair for both types, because a private key that you bring would leave `<name>.pub` with the old public key.
+
 A secret with neither is one you bring yourself, such as an API token from a provider.
 You paste it in with `sauce set`.
 

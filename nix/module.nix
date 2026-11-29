@@ -32,7 +32,7 @@ let
 
   generator = types.submodule {
     options = textRecipeOptions // {
-      keypair = optional types.str "The type of a key pair, such as `ssh-ed25519`.";
+      keypair = optional types.str "The type of a key pair: `ssh-ed25519`, or `wireguard` for a private key as `wg genkey` prints it with its public key as `wg pubkey` prints it.";
     };
   };
 
@@ -193,16 +193,19 @@ let
       prefix = prefixLength recipe;
     in
     if (recipe.keypair or null) != null then
-      # `ED25519_BYTES` in `crates/sauce/src/manifest/recipe.rs`.
+      # `ED25519_BYTES` and `WIREGUARD_BYTES` in `crates/sauce/src/manifest/recipe.rs`.
       if
-        recipe.keypair == "ssh-ed25519"
-        && recipe.encoding == null
+        recipe.encoding == null
         && recipe.min == null
         && recipe.max == null
         && recipe.prefix == null
         && recipe.bytes == null
       then
-        387
+        {
+          ssh-ed25519 = 387;
+          wireguard = 44;
+        }
+        .${recipe.keypair} or null
       else
         null
     else if

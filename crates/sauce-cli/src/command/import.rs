@@ -266,7 +266,7 @@ impl<'a> Step<'a> {
             return Step::Refuse(format!("{key:?}: the value is empty"));
         }
         let bound = match Recipe::new(secret.definition) {
-            Ok(Some(Recipe::Ed25519)) => {
+            Ok(Some(recipe)) if recipe.is_key_pair() => {
                 return Step::Refuse(format!(
                     "{key:?}: {name} is a key pair, and sauce generate makes it with its public key"
                 ));

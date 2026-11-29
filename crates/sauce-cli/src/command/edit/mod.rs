@@ -566,7 +566,7 @@ impl<'a> Plan<'a> {
             name: name.clone(),
             source,
         })?;
-        if exact && matches!(recipe, Some(Recipe::Ed25519)) {
+        if exact && recipe.as_ref().is_some_and(Recipe::is_key_pair) {
             return Err(EditError::KeyPair(name.clone()));
         }
         let issuer = secret.definition.issuer.is_some();
@@ -608,7 +608,7 @@ impl<'a> Plan<'a> {
         if !declared {
             return Err(EditError::Readers(name.clone()));
         }
-        if matches!(recipe, Some(Recipe::Ed25519)) {
+        if recipe.as_ref().is_some_and(Recipe::is_key_pair) {
             return Ok(Self::LeaveOut(LeftOut::new(
                 name,
                 "key pair",

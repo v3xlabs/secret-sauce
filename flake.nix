@@ -141,6 +141,9 @@
           rawManifests = notesManifests {
             sauce.secrets."duplex/server-key".once = { encoding = "raw"; bytes = 32; };
           };
+          wireguardManifests = notesManifests {
+            sauce.secrets."wg/home".generator.keypair = "wireguard";
+          };
           deriveManifests = notesManifests {
             sauce.secrets = {
               "radicale/luc" = { };
@@ -312,6 +315,8 @@
                 && !evaluates "notes" { "hedgedoc/session-secret".maxLength = 42; }
                 && evaluates "backup" { "backup/ssh-key".maxLength = 387; }
                 && !evaluates "backup" { "backup/ssh-key".maxLength = 386; }
+                && evaluates "notes" { "wg/home" = { generator.keypair = "wireguard"; maxLength = 44; }; }
+                && !evaluates "notes" { "wg/home" = { generator.keypair = "wireguard"; maxLength = 43; }; }
                 && evaluates "notes" { "duplex/server-key" = { once = { encoding = "raw"; bytes = 32; }; maxLength = 32; }; }
                 && !evaluates "notes" { "duplex/server-key" = { once = { encoding = "raw"; bytes = 32; }; maxLength = 31; }; }
                 && evaluates "notes" {
@@ -320,7 +325,7 @@
                     maxLength = 1;
                   };
                 };
-              message = "maxLength next to a generator holds its longest value, max, the encoded length of bytes, the byte count of a raw value or the 387 bytes of an ssh-ed25519 key pair, or the evaluation fails.";
+              message = "maxLength next to a generator holds its longest value, max, the encoded length of bytes, the byte count of a raw value, the 387 bytes of an ssh-ed25519 key pair or the 44 characters of a wireguard private key, or the evaluation fails.";
             }
             {
               ok =
@@ -776,6 +781,7 @@
                 nativeBuildInputs = [
                   self.packages.${pkgs.stdenv.hostPlatform.system}.sauce
                   pkgs.util-linux
+                  pkgs.wireguard-tools
                 ];
               }
               ''
@@ -806,6 +812,19 @@
                 sauce generate $rawFlags
                 find example/secrets -type f | sort | xargs sha256sum | diff raw-first -
                 rm -r example/secrets/duplex
+
+                wgFlags="--manifest ${wireguardManifests}"
+                sauce generate $wgFlags
+                test -f example/secrets/wg/home.sauce.yaml
+                test -f example/secrets/wg/home.pub
+                test ! -e example/secrets/wg/home.sauce.pub
+                sauce get wg/home --print $wgFlags --identity $keys/admin.key > wg-private
+                [[ $(wc -c < wg-private) -eq 44 ]]
+                wg pubkey < wg-private | diff - example/secrets/wg/home.pub
+                find example/secrets -type f | sort | xargs sha256sum > wg-first
+                sauce generate $wgFlags
+                find example/secrets -type f | sort | xargs sha256sum | diff wg-first -
+                rm -r example/secrets/wg
 
                 value=$(sauce get hedgedoc/db-password --print $flags --identity $keys/admin.key)
                 [[ $value =~ ^[A-Za-z0-9]{40,48}$ ]]

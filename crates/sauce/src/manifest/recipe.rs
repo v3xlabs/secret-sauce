@@ -1,3 +1,5 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use curve25519_dalek::{MontgomeryPoint, Scalar};
 use rand::{Rng as _, RngCore as _, rngs::OsRng};
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 use zeroize::Zeroizing;
@@ -7,6 +9,9 @@ use crate::manifest::{Definition, Generator, Once};
 
 /// Equals `longestOf` in `nix/module.nix`.
 const ED25519_BYTES: usize = 387;
+
+/// The 44 characters of 32 bytes in padded base64. Equals `longestOf` in `nix/module.nix`.
+const WIREGUARD_BYTES: usize = 44;
 
 const EVERY_BYTE: [u8; 256] = {
     let mut bytes = [0; 256];
@@ -74,12 +79,13 @@ pub enum Recipe {
         count: usize,
     },
     Ed25519,
+    WireGuard,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecipeError {
     #[error(
-        "sauce cannot make `{0}`; use `min` and `max` with alphanum, hex, base64, base64url or digits, `bytes` with hex, base64, base64url or raw, or an ssh-ed25519 `generator` key pair"
+        "sauce cannot make `{0}`; use `min` and `max` with alphanum, hex, base64, base64url or digits, `bytes` with hex, base64, base64url or raw, or a `generator` key pair of ssh-ed25519 or wireguard"
     )]
     Unsupported(String),
     #[error("`{0}` makes values longer than the {LARGEST} bytes that a file holds")]
@@ -118,7 +124,7 @@ impl Recipe {
         let random = match &recipe {
             Self::Text { prefix, min, .. } => *min > prefix.len(),
             Self::Bytes { count, .. } => *count > 0,
-            Self::Ed25519 => true,
+            Self::Ed25519 | Self::WireGuard => true,
         };
         if !random {
             return Err(RecipeError::NoRandomPart(declaration()));
@@ -147,7 +153,14 @@ impl Recipe {
                 count,
             } => prefix.len().saturating_add(encoding.length(*count)),
             Self::Ed25519 => ED25519_BYTES,
+            Self::WireGuard => WIREGUARD_BYTES,
         }
+    }
+
+    /// A key pair writes a public key beside the secret, so no command takes a private key from outside.
+    #[must_use]
+    pub const fn is_key_pair(&self) -> bool {
+        matches!(self, Self::Ed25519 | Self::WireGuard)
     }
 
     pub fn make(&self) -> Made {
@@ -198,6 +211,19 @@ impl Recipe {
                     public: Some(public),
                 }
             }
+            Self::WireGuard => {
+                let mut private = Zeroizing::new([0_u8; 32]);
+                OsRng.fill_bytes(&mut *private);
+                clamp(&mut private);
+                let mut text = vec![0; WIREGUARD_BYTES];
+                STANDARD
+                    .encode_slice(private.as_slice(), &mut text)
+                    .expect("32 bytes fit in 44 characters of base64");
+                Made {
+                    value: Value::from(text),
+                    public: Some(wireguard_public(&private)),
+                }
+            }
         }
     }
 
@@ -245,7 +271,7 @@ impl Recipe {
                     ))
                 }
             }
-            Self::Ed25519 => Ok(()),
+            Self::Ed25519 | Self::WireGuard => Ok(()),
         }
     }
 
@@ -259,6 +285,14 @@ impl Recipe {
                 prefix: None,
                 keypair: Some(keypair),
             } if keypair == "ssh-ed25519" => Some(Self::Ed25519),
+            Generator {
+                encoding: None,
+                min: None,
+                max: None,
+                bytes: None,
+                prefix: None,
+                keypair: Some(keypair),
+            } if keypair == "wireguard" => Some(Self::WireGuard),
             Generator {
                 encoding: Some(encoding),
                 min,
@@ -387,6 +421,26 @@ impl Encoding {
     }
 }
 
+/// The clamping of `wg genkey`, which `wg pubkey` applies again.
+fn clamp(key: &mut [u8; 32]) {
+    key[0] &= 0xf8;
+    key[31] = (key[31] & 0x7f) | 0x40;
+}
+
+/// What `wg pubkey` prints for a private key.
+/// This function wipes the buffer `wide` and the `Scalar` that it owns. It does not wipe the copies that `curve25519-dalek` makes while it reduces and multiplies.
+/// The base point has prime order, so the scalar that `from_bytes_mod_order_wide` reduces gives the same point as the clamped bytes.
+fn wireguard_public(private: &[u8; 32]) -> String {
+    let mut wide = Zeroizing::new([0_u8; 64]);
+    let (low, _) = wide
+        .split_first_chunk_mut::<32>()
+        .expect("64 bytes hold 32");
+    low.copy_from_slice(private);
+    clamp(low);
+    let scalar = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
+    STANDARD.encode(MontgomeryPoint::mul_base(&scalar).to_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use base64::{
@@ -394,7 +448,7 @@ mod tests {
         engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     };
 
-    use super::{ENCODINGS, Encoding, Recipe, RecipeError};
+    use super::{ENCODINGS, Encoding, Recipe, RecipeError, wireguard_public};
     use crate::manifest::Definition;
 
     fn recipe(declaration: &str) -> Option<Recipe> {
@@ -612,5 +666,49 @@ mod tests {
         .unwrap();
 
         assert!(Recipe::new(&definition).is_err());
+    }
+
+    #[test]
+    fn wireguard_public_key_is_what_wg_pubkey_prints() {
+        // The keys of Alice and Bob in RFC 7748 section 6.1, which `wg pubkey` follows.
+        for (private, public) in [
+            (
+                b"77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+                b"8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+            ),
+            (
+                b"5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+                b"de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+            ),
+        ] {
+            let private: [u8; 32] = decode("hex", private).try_into().unwrap();
+            assert_eq!(
+                wireguard_public(&private),
+                STANDARD.encode(decode("hex", public))
+            );
+        }
+    }
+
+    #[test]
+    fn wireguard_pair_is_a_clamped_private_key_and_its_public_key_in_base64() {
+        let recipe = recipe(r#"{ "keypair": "wireguard" }"#).unwrap();
+        for _ in 0..50 {
+            let made = recipe.make();
+            let value = made.value.expose();
+            assert_eq!(value.len(), recipe.bound());
+            let private: [u8; 32] = STANDARD.decode(value).unwrap().try_into().unwrap();
+            assert_eq!(private[0] & 7, 0);
+            assert_eq!(private[31] & 0xc0, 0x40);
+            assert_eq!(made.public.unwrap(), wireguard_public(&private));
+            assert_eq!(recipe.inspect(value), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wireguard_takes_no_other_generator_key() {
+        assert!(recipe(r#"{ "keypair": "wireguard", "bytes": 32 }"#).is_none());
+        assert!(recipe(r#"{ "keypair": "wireguard", "prefix": "wg_" }"#).is_none());
+        assert!(recipe(r#"{ "keypair": "wireguard", "encoding": "base64" }"#).is_none());
+        assert!(recipe(r#"{ "keypair": "wireguard", "min": 44, "max": 44 }"#).is_none());
     }
 }
