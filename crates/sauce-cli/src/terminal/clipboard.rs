@@ -29,6 +29,12 @@ pub enum CopyError {
         #[source]
         source: io::Error,
     },
+    #[error("cannot write the value to {program}: {source}")]
+    Write {
+        program: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -69,16 +75,55 @@ fn run(program: &'static str, command: &mut Command, value: &Value) -> Result<()
         .stderr(Stdio::null())
         .spawn()
         .map_err(start)?;
-    child
+    let written = child
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(value.expose())
-        .map_err(start)?;
+        .write_all(value.expose());
     let status = child.wait().map_err(start)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(CopyError::Failed { program, status })
+    if !status.success() {
+        return Err(CopyError::Failed { program, status });
+    }
+    written.map_err(|source| CopyError::Write { program, source })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, process::Command};
+
+    use sauce::format::Value;
+
+    use super::{CopyError, run};
+
+    const MORE_THAN_A_PIPE_HOLDS: usize = 1 << 20;
+
+    fn value() -> Value {
+        Value::from(vec![b'x'; MORE_THAN_A_PIPE_HOLDS])
+    }
+
+    #[test]
+    fn a_tool_that_fails_before_it_reads_reports_its_exit_status() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 3"]);
+
+        let error = run("sh", &mut command, &value()).unwrap_err();
+
+        assert!(
+            matches!(&error, CopyError::Failed { status, .. } if status.code() == Some(3)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_tool_that_succeeds_before_it_reads_reports_the_failed_write() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+
+        let error = run("sh", &mut command, &value()).unwrap_err();
+
+        assert!(
+            matches!(&error, CopyError::Write { source, .. } if source.kind() == io::ErrorKind::BrokenPipe),
+            "{error}"
+        );
     }
 }

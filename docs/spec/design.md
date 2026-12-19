@@ -1142,6 +1142,7 @@ They are not signed or notarized, so a file that a browser saved needs `chmod +x
 
 `sauce edit` keeps its buffer in `$TMPDIR`, the folder of mode 0700 that macOS makes for each user, in place of `$XDG_RUNTIME_DIR`, and checks that folder and the folders above it in the same way.
 That folder is on the disk of the Mac and not in memory.
+`sauce edit` checks owner and mode bits, not ACLs.
 
 `sauce get --copy` copies with `pbcopy`, as it copies with `wl-copy` or `xclip` on Linux, and does not take the value off the clipboard again.
 

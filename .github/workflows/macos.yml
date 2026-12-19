@@ -10,9 +10,38 @@ permissions:
   contents: read
 
 jobs:
+  manifests:
+    name: example manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          github_access_token: ${{ github.token }}
+
+      - name: Evaluate the manifests of the example
+        working-directory: example
+        run: |
+          set -euo pipefail
+          nix eval --json --no-write-lock-file .#nixosConfigurations \
+            --apply 'machines: builtins.mapAttrs (_: machine: machine.config.sauce.manifest) machines' \
+            > "$RUNNER_TEMP/manifests.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifests
+          path: ${{ runner.temp }}/manifests.json
+          if-no-files-found: error
+
   binary:
     name: binary ${{ matrix.target }}
+    needs: manifests
     runs-on: ${{ matrix.runner }}
+    env:
+      AGE_VERSION: v1.4.0
     strategy:
       fail-fast: false
       matrix:
@@ -20,9 +49,13 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-26
             arch: arm64
+            age_arch: arm64
+            age_sha256: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
           - target: x86_64-apple-darwin
             runner: macos-26-intel
             arch: x86_64
+            age_arch: amd64
+            age_sha256: 1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,24 +78,33 @@ jobs:
             exit 1
           fi
 
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Install age
+        env:
+          AGE_ARCH: ${{ matrix.age_arch }}
+          AGE_SHA256: ${{ matrix.age_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="age-$AGE_VERSION-darwin-$AGE_ARCH.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --remote-name "https://github.com/FiloSottile/age/releases/download/$AGE_VERSION/$archive"
+          echo "$AGE_SHA256  $archive" | shasum -a 256 -c
+          tar -xzf "$archive" age/age-keygen
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          github_access_token: ${{ github.token }}
+          name: manifests
+          path: ${{ runner.temp }}/example-manifests
 
       - name: Run with a throwaway key
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
           sauce="$PWD/target/release/sauce"
           "$sauce" --version
-          brew install age
           age-keygen -pq=false -o "$RUNNER_TEMP/throwaway.key"
           public=$(age-keygen -y "$RUNNER_TEMP/throwaway.key")
-          (cd example && nix eval --json --no-write-lock-file .#nixosConfigurations \
-            --apply 'machines: builtins.mapAttrs (_: machine: machine.config.sauce.manifest) machines') \
-            | jq --arg key "$public" 'map_values(.adminRecipients = { age: [$key], pgp: [] })' > "$RUNNER_TEMP/manifests.json"
+          jq --arg key "$public" 'map_values(.adminRecipients = { age: [$key], pgp: [] })' \
+            "$RUNNER_TEMP/example-manifests/manifests.json" > "$RUNNER_TEMP/manifests.json"
           "$sauce" generate --manifest "$RUNNER_TEMP/manifests.json"
           value=$("$sauce" get hedgedoc/db-password --print --manifest "$RUNNER_TEMP/manifests.json" --identity "$RUNNER_TEMP/throwaway.key")
           [[ $value =~ ^[A-Za-z0-9]{40,48}$ ]]
