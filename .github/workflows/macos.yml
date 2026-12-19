@@ -1,0 +1,116 @@
+name: macos
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    name: binary ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-26
+            arch: arm64
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: cargo build --release --locked -p sauce-cli
+
+      - name: Check architecture and linked libraries
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [ "$(lipo -archs target/release/sauce)" = "$ARCH" ]
+          otool -L target/release/sauce
+          outside=$(otool -L target/release/sauce | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/usr/lib/|/System/)' || true)
+          if [ -n "$outside" ]; then
+            echo "linked outside /usr/lib and /System:"
+            echo "$outside"
+            exit 1
+          fi
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          github_access_token: ${{ github.token }}
+
+      - name: Run with a throwaway key
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          sauce="$PWD/target/release/sauce"
+          "$sauce" --version
+          brew install age
+          age-keygen -pq=false -o "$RUNNER_TEMP/throwaway.key"
+          public=$(age-keygen -y "$RUNNER_TEMP/throwaway.key")
+          (cd example && nix eval --json --no-write-lock-file .#nixosConfigurations \
+            --apply 'machines: builtins.mapAttrs (_: machine: machine.config.sauce.manifest) machines') \
+            | jq --arg key "$public" 'map_values(.adminRecipients = { age: [$key], pgp: [] })' > "$RUNNER_TEMP/manifests.json"
+          "$sauce" generate --manifest "$RUNNER_TEMP/manifests.json"
+          value=$("$sauce" get hedgedoc/db-password --print --manifest "$RUNNER_TEMP/manifests.json" --identity "$RUNNER_TEMP/throwaway.key")
+          [[ $value =~ ^[A-Za-z0-9]{40,48}$ ]]
+
+      - name: Name the binary
+        run: cp target/release/sauce "sauce-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sauce-${{ matrix.target }}
+          path: sauce-${{ matrix.target }}
+          if-no-files-found: error
+
+  flake:
+    name: nix build .#sauce
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          github_access_token: ${{ github.token }}
+
+      - run: nix build .#sauce --print-build-logs
+
+      - run: ./result/bin/sauce --version
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [binary, flake]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sauce-*-apple-darwin
+          path: dist
+          merge-multiple: true
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          gh release upload "$TAG" dist/sauce-* --clobber

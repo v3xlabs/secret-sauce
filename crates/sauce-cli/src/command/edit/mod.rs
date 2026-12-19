@@ -41,6 +41,16 @@ use buffer::{Buffer, Entry, Found, LeftOut, Problem, Saved};
 /// No swap, viminfo, backup or undo file may keep the value; `patchmode` keeps a backup even with `nobackup`.
 const VIM_OPTIONS: &str = " -n -i NONE -c 'set nobackup nowritebackup noundofile patchmode='";
 
+#[cfg(target_os = "linux")]
+const RUNTIME_VARIABLE: &str = "XDG_RUNTIME_DIR";
+#[cfg(target_os = "macos")]
+const RUNTIME_VARIABLE: &str = "TMPDIR";
+
+#[cfg(target_os = "linux")]
+const SHELL_PARENT: &str = "read -r _ _ _ parent _ < /proc/$$/stat";
+#[cfg(target_os = "macos")]
+const SHELL_PARENT: &str = "parent=$(ps -o ppid= -p $$ | tr -d ' ')";
+
 const GROUP_AND_OTHER: u32 = 0o077;
 const BUFFER_FILE: &str = "sauce-edit.yaml";
 
@@ -90,9 +100,12 @@ pub enum EditError {
     Readers(Name),
     #[error("EDITOR is not set, and sauce edit opens the values in it")]
     NoEditor,
-    #[error("XDG_RUNTIME_DIR is not set, and sauce edit keeps the values in a folder in it")]
+    #[error(
+        "{} is not set, and sauce edit keeps the values in a folder in it",
+        RUNTIME_VARIABLE
+    )]
     NoRuntimeDir,
-    #[error("XDG_RUNTIME_DIR {} is not safe for the values: {reason}", path.display())]
+    #[error("{} {} is not safe for the values: {reason}", RUNTIME_VARIABLE, path.display())]
     UnsafeRuntimeDir { path: PathBuf, reason: String },
     #[error("cannot make the buffer {}: {source}", path.display())]
     Buffer {
@@ -264,10 +277,13 @@ impl Session {
         let editor = env::var_os("EDITOR")
             .filter(|editor| !editor.is_empty())
             .ok_or(EditError::NoEditor)?;
-        let runtime = env::var_os("XDG_RUNTIME_DIR")
+        let runtime = env::var_os(RUNTIME_VARIABLE)
             .filter(|folder| !folder.is_empty())
             .ok_or(EditError::NoRuntimeDir)?;
         let runtime = PathBuf::from(runtime);
+        // The per-user temporary folder of macOS lies behind the `/var` link, which root owns.
+        #[cfg(target_os = "macos")]
+        let runtime = fs::canonicalize(&runtime).unwrap_or(runtime);
         let unsafe_runtime = |reason: String| EditError::UnsafeRuntimeDir {
             path: runtime.clone(),
             reason,
@@ -315,12 +331,12 @@ impl Session {
         let folder = Folder::create(&self.runtime)?;
         folder.write(text)?;
         // On a signal, the shell outlives sauce and removes the buffer after the editor.
+        // The parent of the shell changes as soon as sauce ends, even before it is reaped.
         let mut script = OsString::from("trap : HUP INT TERM; ");
         script.push(self.editor.command());
-        // The parent in `/proc/$$/stat` changes as soon as sauce ends, even before it is reaped.
-        script.push(
-            r#" "$1"; status=$?; read -r _ _ _ parent _ < /proc/$$/stat; [ "$parent" = "$3" ] || { rm -f "$1"; rmdir "$2"; }; exit $status"#,
-        );
+        script.push(r#" "$1"; status=$?; "#);
+        script.push(SHELL_PARENT);
+        script.push(r#"; [ "$parent" = "$3" ] || { rm -f "$1"; rmdir "$2"; }; exit $status"#);
         let mut command = Command::new("sh");
         sauce::identity::without_key(&mut command);
         command

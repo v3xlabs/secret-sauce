@@ -219,7 +219,7 @@ enum Command {
         /// Write the value to stdout, and nothing else.
         #[arg(long, conflicts_with = "copy")]
         print: bool,
-        /// Put the value on the clipboard, and take it off again after 30 seconds.
+        /// Put the value on the clipboard, and leave it there.
         #[arg(long)]
         copy: bool,
         #[command(flatten)]

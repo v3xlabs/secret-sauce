@@ -97,6 +97,7 @@ impl Staged {
             let to = CString::new(self.path.as_os_str().as_bytes())?;
             // The standard library has no rename that refuses to replace.
             // SAFETY: both paths are NUL-terminated strings that live through the call.
+            #[cfg(target_os = "linux")]
             let result = unsafe {
                 libc::renameat2(
                     libc::AT_FDCWD,
@@ -106,6 +107,8 @@ impl Staged {
                     libc::RENAME_NOREPLACE,
                 )
             };
+            #[cfg(target_os = "macos")]
+            let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
             if result == 0 {
                 Ok(Swapped::Created)
             } else {

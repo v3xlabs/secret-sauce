@@ -346,6 +346,7 @@ When another writer changed a secret while the editor was open, that secret keep
 
 `sauce edit` writes the buffer to a file with mode 0600, in a folder of its own in `$XDG_RUNTIME_DIR`, and removes the folder when the editor closes.
 It refuses to start when another user can change `$XDG_RUNTIME_DIR` or a folder above it.
+On macOS the folder is in `$TMPDIR`.
 
 When the first word of `$EDITOR` is `vim` or `nvim`, by its file name, and `$EDITOR` has no quote, `sauce` starts the editor with no swap file, no backup, no undo file, no `patchmode` file and no viminfo or shada file, so a vimrc that keeps them in your home folder does not get the value.
 An `$EDITOR` with a quote or that starts with a variable assignment, such as `VIM=/opt/vim vim`, a wrapper script and any other editor get no options from `sauce`.
@@ -377,10 +378,10 @@ sauce get ddclient/api-token --copy
 ```
 
 ```
-Copied ddclient/api-token to the clipboard for 30 seconds. A clipboard history of the desktop keeps a copy of its own.
+Copied ddclient/api-token to the clipboard.
 ```
 
-It needs `wl-copy` or `xclip`.
+It needs `wl-copy` or `xclip`, and `pbcopy` on macOS.
 Over SSH with no display it stops with an error and puts the value nowhere.
 
 ## Issued tokens

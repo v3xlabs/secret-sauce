@@ -98,10 +98,7 @@ pub fn get(
             return Ok(io::stdout().write_all(value.expose())?);
         }
         clipboard::copy(&value)?;
-        eprintln!(
-            "Copied {name} to the clipboard for {} seconds. A clipboard history of the desktop keeps a copy of its own.",
-            clipboard::CLEAR_SECONDS
-        );
+        eprintln!("Copied {name} to the clipboard.");
         return Ok(());
     }
 

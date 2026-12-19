@@ -1128,6 +1128,23 @@ Only someone who can already write secrets can give such a value, and the value 
 `x509-cert` also refuses a certificate with a `notBefore` or `notAfter` before 1970, so such a certificate gives no date.
 `sauce status` warns before the date.
 
+## On macOS
+
+`sauce` runs on Apple Silicon and Intel Macs.
+`sauce-install`, the NixOS option and the checks stay on Linux.
+
+`nix shell github:v3xlabs/secret-sauce` gives `sauce` on Apple Silicon.
+The nixpkgs of the flake no longer supports Intel Macs, so the flake has no `x86_64-darwin` output and an Intel Mac uses the downloaded binary.
+
+Each release on GitHub carries `sauce-aarch64-apple-darwin` and `sauce-x86_64-apple-darwin`.
+Cargo builds them on a macOS runner, and they link only the libraries of `/usr/lib` and `/System`, so they need no Nix.
+They are not signed or notarized, so a file that a browser saved needs `chmod +x` and `xattr -d com.apple.quarantine` once.
+
+`sauce edit` keeps its buffer in `$TMPDIR`, the folder of mode 0700 that macOS makes for each user, in place of `$XDG_RUNTIME_DIR`, and checks that folder and the folders above it in the same way.
+That folder is on the disk of the Mac and not in memory.
+
+`sauce get --copy` copies with `pbcopy`, as it copies with `wl-copy` or `xclip` on Linux, and does not take the value off the clipboard again.
+
 ## What it is not
 
 - Not a home-manager module.

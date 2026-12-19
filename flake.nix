@@ -6,17 +6,18 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [
+      linux = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      darwin = [ "aarch64-darwin" ];
+      forSystems = systems: f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       python = pkgs: pkgs.python3.withPackages (ps: [ ps.bech32 ps.cryptography ]);
     in
     {
       nixosModules.default = ./nix/module.nix;
 
-      packages = forSystems (pkgs: {
+      packages = forSystems (linux ++ darwin) (pkgs: {
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.sauce;
         sauce = pkgs.rustPlatform.buildRustPackage {
           pname = "sauce";
@@ -44,7 +45,7 @@
         };
       });
 
-      devShells = forSystems (pkgs: {
+      devShells = forSystems (linux ++ darwin) (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
             cargo
@@ -56,7 +57,7 @@
         };
       });
 
-      checks = forSystems (
+      checks = forSystems linux (
         pkgs:
         let
           cargoCheck =
